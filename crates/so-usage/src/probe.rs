@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use so_accounts::{HostEnv, build_launch, resolve_binary};
+use so_accounts::{HostEnv, build_launch};
 use so_core::{AccountFile, Config, Harness, Headroom, HeadroomSource};
 use so_store::{FlagRow, Store};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -451,19 +451,19 @@ impl UsageService {
         Ok(readings)
     }
 
-    /// agy needs no bwrap for `/usage` (ADR-0005): `--gemini_dir` selects the account.
+    /// agy needs no bwrap for `/usage` (ADR-0005): `--gemini_dir` and
+    /// `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` from `build_launch` select the account.
     async fn probe_agy(&self, account: &AccountFile) -> Result<Vec<WindowReading>> {
-        let program = resolve_binary(&account.binary, self.host.path_var.as_deref())?;
-        let home = self.host.expand(&account.home)?;
+        let launch = build_launch(account, &self.host)?
+            .with_default_pass_env(&self.config.accounts.pass_env);
+        let mut args = launch.argv_prefix.clone();
+        args.extend(launch.extra_args.clone());
+        args.extend(["--print".into(), "/usage".into()]);
         let req = ProbeRequest {
-            pass_env: account.effective_pass_env(&self.config.accounts.pass_env),
-            program,
-            args: vec![
-                format!("--gemini_dir={}", home.join(".gemini").display()),
-                "--print".into(),
-                "/usage".into(),
-            ],
-            env: Vec::new(),
+            pass_env: launch.pass_env,
+            program: launch.program,
+            args,
+            env: launch.vars,
             stdin_lines: Vec::new(),
             wait_for: ResponseMatcher::Eof,
             timeout: AGY_TIMEOUT,
@@ -557,6 +557,9 @@ mod tests {
             fake,
         );
         let home = format!("~/.{bin}-acc");
+        if harness == Harness::Agy {
+            std::fs::create_dir_all(d.path().join(format!(".{bin}-acc/.gemini"))).unwrap();
+        }
         let acct = AccountFile::new(&format!("{bin}-acc"), harness, &home, bin).unwrap();
         (d, svc, acct)
     }
@@ -658,6 +661,13 @@ mod tests {
         let h = svc.refresh_at(&acct, false, Utc::now()).await.unwrap();
         let call = fake.calls.lock().unwrap()[0].clone();
         assert_eq!(call.pass_env, ["SO_ACCOUNT_VAR", "SO_GLOBAL_VAR"]);
+        assert_eq!(
+            call.env,
+            vec![(
+                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+                "1".to_string()
+            )]
+        );
         assert_eq!(
             call.args,
             [
