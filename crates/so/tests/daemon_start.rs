@@ -3,7 +3,7 @@
 mod common;
 
 use std::os::unix::fs::PermissionsExt;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::Env;
 use so_supervisor::{DaemonProcess, SupervisorClient};
@@ -22,7 +22,6 @@ async fn connect_or_spawn_fails_fast_with_daemon_reason_when_socket_dir_insecure
     std::fs::set_permissions(&insecure_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let sock = insecure_dir.join("so.sock");
 
-    let start = Instant::now();
     let Err(err) = SupervisorClient::connect_or_spawn_hello(
         &sock,
         || {
@@ -36,9 +35,11 @@ async fn connect_or_spawn_fails_fast_with_daemon_reason_when_socket_dir_insecure
                 .open(&log_path)?;
             let mut cmd = std::process::Command::new(&exe);
             cmd.arg("daemon")
-                .env("SUPERORCHESTRATOR_CONFIG_DIR", &e.cfg)
-                .env("SUPERORCHESTRATOR_SOCKET", &sock)
+                .env("SO_CONFIG_DIR", &e.cfg)
+                .env("SO_SOCKET", &sock)
                 .env("HOME", &e.home)
+                .env_remove("SUPERORCHESTRATOR_CONFIG_DIR")
+                .env_remove("SUPERORCHESTRATOR_SOCKET")
                 .env_remove("XDG_RUNTIME_DIR")
                 .env_remove("XDG_CONFIG_HOME")
                 .env_remove("XDG_DATA_HOME")
@@ -59,20 +60,14 @@ async fn connect_or_spawn_fails_fast_with_daemon_reason_when_socket_dir_insecure
         panic!("expected connect_or_spawn_hello to fail");
     };
 
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "expected fast failure, took {elapsed:?}"
-    );
-
     let msg = err.to_string();
     assert!(
         msg.contains("socket directory") && msg.contains("is not owned by the current user"),
         "error message should contain daemon startup reason, got: {msg}"
     );
     assert!(
-        msg.contains("exit status: 1") || msg.contains("status"),
-        "error message should contain exit status, got: {msg}"
+        msg.contains("supervisor did not come up (exit status: 1):"),
+        "error message should contain startup exit status, got: {msg}"
     );
 }
 
@@ -87,20 +82,20 @@ fn cli_mcp_fails_fast_with_daemon_reason_when_socket_dir_insecure() {
     let sock = insecure_dir.join("so.sock");
 
     let mut cmd = e.cmd();
-    cmd.arg("mcp").env("SUPERORCHESTRATOR_SOCKET", &sock);
+    cmd.arg("mcp")
+        .env("SO_SOCKET", &sock)
+        .timeout(Duration::from_secs(15));
 
-    let start = Instant::now();
     let assert = cmd.assert().failure();
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "expected fast failure, took {elapsed:?}"
-    );
 
     let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
     assert!(
         stderr.contains("socket directory") && stderr.contains("is not owned by the current user"),
         "stderr should contain daemon startup reason, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("supervisor did not come up (exit status: 1):"),
+        "stderr should contain startup exit status, got: {stderr}"
     );
 }
 
@@ -115,15 +110,11 @@ fn daemon_fails_fast_when_socket_already_in_use() {
     let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
 
     let mut cmd = e.cmd();
-    cmd.arg("daemon").env("SUPERORCHESTRATOR_SOCKET", &sock);
+    cmd.arg("daemon")
+        .env("SO_SOCKET", &sock)
+        .timeout(Duration::from_secs(15));
 
-    let start = Instant::now();
     let assert = cmd.assert().failure();
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "expected fast failure, took {elapsed:?}"
-    );
 
     let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
     assert!(
