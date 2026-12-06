@@ -139,11 +139,11 @@ fn dry_run_is_the_default_prints_the_plan_and_changes_nothing() {
     let s = stdout(&out);
     assert!(s.contains("dry run"), "{s}");
     for want in [
-        "codex-acc1",
-        "codex-acc2",
-        "agy-acc1",
-        "opencode-acc1",
-        "claude-acc1",
+        "codex-1",
+        "codex-2",
+        "agy-1",
+        "opencode-1",
+        "claude-1",
         "orchestrator-state.json",
         "orchestrator-state-2.json",
         "coding-agent-management",
@@ -161,8 +161,8 @@ fn dry_run_is_the_default_prints_the_plan_and_changes_nothing() {
     assert!(s.contains("+- "), "{s}");
     // Only the live cooldown is planned.
     let line = |words: &[&str]| s.lines().any(|l| words.iter().all(|w| l.contains(w)));
-    assert!(line(&["cooldown", "flag", "agy-acc1", "until"]), "{s}");
-    assert!(!line(&["flag", "codex-acc2"]), "{s}");
+    assert!(line(&["cooldown", "flag", "agy-1", "until"]), "{s}");
+    assert!(!line(&["flag", "codex-2"]), "{s}");
     assert!(line(&["rules", "update", "CLAUDE.md"]), "{s}");
     assert!(s.contains("--- ~/.claude/CLAUDE.md"), "{s}");
     assert_eq!(before, snapshot(&e), "dry run changed files");
@@ -182,7 +182,7 @@ fn dry_run_json_describes_the_plan() {
     let items = v["items"].as_array().unwrap();
     assert!(items.iter().any(|i| i["step"] == "accounts"
         && i["action"] == "import"
-        && i["target"].as_str().unwrap().contains("codex-acc2")));
+        && i["target"].as_str().unwrap().contains("codex-2")));
     assert!(v["diff"].as_str().unwrap().contains("orchestrate"));
     assert_eq!(v["legacy"], true);
     // Nothing was backed up, so no backup directory is reported.
@@ -201,13 +201,7 @@ fn apply_performs_every_step_with_backups() {
     let h = &e.home;
 
     // 2. accounts imported, wrappers rewritten (old one replaced).
-    for n in [
-        "codex-acc1",
-        "codex-acc2",
-        "agy-acc1",
-        "opencode-acc1",
-        "claude-acc1",
-    ] {
+    for n in ["codex-1", "codex-2", "agy-1", "opencode-1", "claude-1"] {
         assert!(e.cfg.join(format!("accounts/{n}.toml")).is_file(), "{n}");
         assert!(h.join(format!(".local/bin/{n}")).is_file(), "wrapper {n}");
     }
@@ -216,12 +210,12 @@ fn apply_performs_every_step_with_backups() {
 
     // 3. only the live cooldown becomes a flag.
     let store = e.store();
-    let agy = so_core::AccountFile::load(&e.cfg.join("accounts/agy-acc1.toml")).unwrap();
+    let agy = so_core::AccountFile::load(&e.cfg.join("accounts/agy-1.toml")).unwrap();
     for pool in &agy.pools {
-        let f = store.get_flag("agy-acc1", pool).unwrap().unwrap();
+        let f = store.get_flag("agy-1", pool).unwrap().unwrap();
         assert_eq!(f.reason, "migrated");
     }
-    assert!(store.get_flag("codex-acc2", "default").unwrap().is_none());
+    assert!(store.get_flag("codex-2", "default").unwrap().is_none());
 
     // 4. old tooling is gone, unrelated entries stay.
     for gone in [
@@ -287,6 +281,111 @@ fn apply_performs_every_step_with_backups() {
     assert!(leaked.is_empty(), "{leaked:?}");
     // Credential homes are untouched.
     assert_eq!(read(&h.join(".codex/auth.json")), SECRET);
+}
+
+#[test]
+fn migrate_maps_legacy_cooldowns_to_new_names_without_replacing_an_occupied_wrapper() {
+    let e = Env::new();
+    let h = &e.home;
+    let managed = ".config/orca/codex-accounts/managed/home";
+    let auth = r#"{"tokens":{"account_id":"shared"}}"#;
+    write(&h.join(".codex-acc4/auth.json"), auth);
+    write(&h.join(managed).join("auth.json"), auth);
+    write(
+        &h.join(".agent-farm/profiles/agy_worker_6/.gemini/oauth_creds.json"),
+        SECRET,
+    );
+    e.init();
+    for (name, harness) in [
+        ("codex-1", "codex"),
+        ("codex-acc4", "codex"),
+        ("agy-1", "codex"),
+    ] {
+        let home = format!("~/{name}-unrelated");
+        std::fs::create_dir_all(h.join(format!("{name}-unrelated"))).unwrap();
+        cmd(&e)
+            .args([
+                "account",
+                "import",
+                name,
+                "--harness",
+                harness,
+                "--home",
+                &home,
+            ])
+            .assert()
+            .success();
+    }
+    let occupied_wrapper = h.join(".local/bin/codex-acc4");
+    let occupied = read(&occupied_wrapper);
+    for legacy in ["codex-acc4", "agy-acc6"] {
+        write(
+            &h.join(format!(
+                ".local/state/coding-agent/.state/legacy-bucket/{legacy}.meta"
+            )),
+            &format!("exhausted_until={}\n", future_epoch()),
+        );
+    }
+    let out = cmd(&e)
+        .args(["migrate", "--apply", "--yes"])
+        .assert()
+        .success();
+    let output = stdout(&out);
+    for (name, target) in [
+        ("codex-2", "~/.config/orca/codex-accounts/managed/home"),
+        ("agy-2", "~/.agent-farm/profiles/agy_worker_6"),
+    ] {
+        assert!(output.contains(name), "{output}");
+        let account = so_core::AccountFile::load(&e.paths().account_file(name)).unwrap();
+        assert_eq!(account.home, target);
+        for pool in account.pools {
+            let flag = e.store().get_flag(name, &pool).unwrap().unwrap();
+            assert_eq!(flag.reason, "migrated");
+        }
+    }
+    assert_eq!(read(&occupied_wrapper), occupied);
+    for name in ["codex-1", "codex-acc4", "agy-1"] {
+        assert!(
+            e.store().get_flag(name, "default").unwrap().is_none(),
+            "{name}"
+        );
+    }
+    cmd(&e)
+        .args(["migrate", "--apply", "--yes"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("nothing to migrate"));
+}
+
+#[test]
+fn cooldown_without_a_scanned_source_uses_an_existing_exact_name_in_any_state_directory() {
+    let e = Env::new();
+    e.init();
+    std::fs::create_dir_all(e.home.join("custom-codex")).unwrap();
+    cmd(&e)
+        .args([
+            "account",
+            "import",
+            "custom",
+            "--harness",
+            "codex",
+            "--home",
+            "~/custom-codex",
+        ])
+        .assert()
+        .success();
+    write(
+        &e.home
+            .join(".local/state/coding-agent/.state/legacy-bucket/custom.meta"),
+        &format!("exhausted_until={}\n", future_epoch()),
+    );
+    let out = cmd(&e)
+        .args(["migrate", "--apply", "--yes"])
+        .assert()
+        .success();
+    let flag = e.store().get_flag("custom", "default").unwrap();
+    assert!(flag.is_some(), "{}", stdout(&out));
+    assert_eq!(flag.unwrap().reason, "migrated");
 }
 
 #[test]
@@ -421,6 +520,10 @@ fn a_symlinked_foreign_wrapper_never_touches_the_file_it_points_at() {
     assert_eq!(read(&e.home.join(".codex-acc2/auth.json")), SECRET);
     let w = read(&e.home.join(".local/bin/codex-acc2"));
     assert!(w.contains("managed-by: so"), "{w}");
+    assert_eq!(
+        std::fs::read_link(e.home.join(".local/bin/codex-acc2")).unwrap(),
+        Path::new("codex-1")
+    );
     assert!(!tree_has_secret(&backup_dirs(&e)[0]));
 }
 
@@ -465,7 +568,8 @@ fn a_broken_config_is_an_error_item_while_the_other_steps_still_run() {
         );
         // The rest was done.
         assert!(!e.home.join(".local/bin/check-account-usage").exists());
-        assert!(e.cfg.join("accounts/codex-acc2.toml").is_file());
+        let account = so_core::AccountFile::load(&e.paths().account_file("codex-1")).unwrap();
+        assert_eq!(account.home, "~/.codex-acc2");
         assert!(!read(&e.home.join(".claude/CLAUDE.md")).contains("`orchestrate`"));
         // The broken file was left alone.
         assert_eq!(read(&e.home.join(".config/opencode/opencode.json")), broken);
@@ -574,7 +678,7 @@ fn installing_the_skill_does_not_create_a_claude_account_on_the_next_run() {
     let s = stdout(&out);
     assert!(s.contains("nothing to migrate"), "{s}");
     assert_eq!(before, snapshot(&e));
-    assert!(!e.cfg.join("accounts/claude-acc1.toml").exists());
+    assert!(!e.cfg.join("accounts/claude-1.toml").exists());
 }
 
 #[test]

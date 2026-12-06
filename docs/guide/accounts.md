@@ -125,7 +125,9 @@ so setup --yes --codex 3 --opencode 2 --no-login
 
 No level lists a Claude model by default, so auto routing does not use Claude accounts unless a level lists one. `setup` adds no Claude account by default (`--claude N` adds them) unless `--orchestrator codex`. To let routing use one as a last resort, run `so config edit` and list a Claude ref such as `claude/claude-sonnet-5-5/medium` on a level. Without a terminal and without `--yes`, `setup` prints what it would do and changes nothing.
 
-`--scan` looks for `~/.codex`, `~/.codex-accN`, `~/.agent-farm/profiles/agy_worker_N/.gemini`, `~/.local/share/opencode` and `~/.claude`. `--scan` offers homes you have signed in to: a home counts only when it holds the harness's auth file (checked by existence, never read). Directories that `install` or a harness probe leave behind, such as `~/.claude/backups` or `~/.local/share/opencode/log`, are not offered. Claude may keep its login in the keychain, so `~/.claude` also counts when it has a `projects` directory.
+`--scan` discovers Orca-managed Codex and Claude accounts using `orca-ide account list --json`, with a fallback to the homes under `~/.config/orca/codex-accounts` and `~/.config/orca/claude-profiles`. It also checks `~/.codex`, `~/.codex-accN`, `~/.agent-farm/profiles/agy_worker_N/.gemini`, `~/.local/share/opencode` and `~/.claude`. Sign-in evidence comes from the harness's auth file or, for Claude when credentials may be in the keychain, a `projects` directory.
+
+The scan uses provider identity and Codex plan metadata to prefer Orca homes over local copies and skip free Codex accounts. New accounts use the lowest available `<harness>-N` names, starting at 1, and link directly to their credential homes. When an existing account uses a separate local copy, the scan shows the matching Orca home for manual review. JSON output includes these matches in `duplicates`.
 
 ## Logging in, per harness
 
@@ -159,7 +161,7 @@ The check only tests that the harness's auth file exists:
 - opencode: `auth.json` or `data/opencode/auth.json`
 - agy: a file under `.gemini/` such as `antigravity-cli/antigravity-oauth-token`
 
-For Claude on macOS, and for the default `~/.claude`, credentials may live in the system keyring. The state is then `unknown` and the account stays usable. Auth file contents are never read, logged or served.
+For Claude on macOS, and for the default `~/.claude`, credentials may live in the system keyring. The state is then `unknown` and the account stays usable.
 
 ## Reserved accounts
 

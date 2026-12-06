@@ -19,8 +19,9 @@
 //! absolute path. Legacy trees (`~/.claude/orchestrator/`, ...) are backed up **as they
 //! are**, with whatever they contain; symlinks are backed up as symlinks and never
 //! followed. Credential homes are never copied: accounts are imported by linking the home,
-//! and auth files are never opened. The one file not backed up is Claude Code's own
-//! `~/.claude.json`, which `claude mcp add` edits itself and which holds account data.
+//! and the scan reads only identity and plan metadata from auth data. The one file not
+//! backed up is Claude Code's own `~/.claude.json`, which `claude mcp add` edits itself
+//! and which holds account data.
 //!
 //! # The `CLAUDE.md` heuristic (SPEC 19.2 step 5)
 //!
@@ -32,6 +33,7 @@
 //! unchanged and listed as a note, for the user to edit. The replaced line keeps its bullet,
 //! indent and line ending (CRLF files stay CRLF).
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -40,7 +42,10 @@ use chrono::{DateTime, Utc};
 use dialoguer::Confirm;
 use serde::Serialize;
 use serde_json::json;
-use so_accounts::{HostEnv, SELF_EXE, is_managed, manage, scan, scan_new, write_wrapper};
+use so_accounts::{
+    HostEnv, ImportCandidate, SELF_EXE, ScanReport, is_managed, manage, scan_new_report,
+    write_wrapper,
+};
 use so_core::{AccountFile, Config};
 use so_store::Store;
 use so_supervisor::services::accounts::{FlagAction, apply_flag};
@@ -357,82 +362,211 @@ fn remove_path(w: &Writer, path: &Path) -> Result<Vec<PathBuf>> {
     Ok(skipped)
 }
 
-/// Step 2: import the scanned accounts and rewrite their wrappers. Returns the names of
-/// the accounts that exist (or, in a dry run, will exist) afterwards.
+/// Step 2: import scanned accounts and map legacy IDs to their SO accounts.
+/// A mapping of `None` blocks exact-name fallback for an ambiguous or failed import.
 fn import_accounts(
     ctx: &Ctx,
     cfg: &Config,
     host: &HostEnv,
     w: &Writer,
     r: &mut Report,
-) -> Vec<String> {
+) -> HashMap<String, Option<String>> {
     const STEP: &str = "accounts";
-    let all = scan(host);
-    let new = match scan_new(&ctx.paths, host) {
-        Ok(n) => n,
+    let ScanReport {
+        candidates,
+        mut legacy_accounts,
+        ..
+    } = match scan_new_report(&ctx.paths, host) {
+        Ok(report) => report,
         Err(e) => {
             r.error(STEP, "scan", &e.into());
-            return Vec::new();
+            return HashMap::new();
         }
     };
     let wdir = match host.expand(&cfg.accounts.wrapper_dir) {
         Ok(d) => d,
         Err(e) => {
             r.error(STEP, "wrapper_dir", &e.into());
-            return Vec::new();
+            return HashMap::new();
         }
     };
-    let mut present = Vec::new();
-    for c in &all {
-        let is_new = new.iter().any(|n| n.name == c.name);
-        if !is_new && !ctx.paths.account_file(&c.name).exists() {
-            continue; // its home already belongs to an account with another name
+
+    // Multiple spellings of a numbered home can yield the same old account ID.
+    // Only carry its state forward when the target is unambiguous.
+    let mut targets = HashMap::new();
+    for a in &legacy_accounts {
+        let target = targets
+            .entry(a.legacy_name.clone())
+            .or_insert_with(|| Some(a.name.clone()));
+        if target.as_ref() != Some(&a.name) {
+            *target = None;
         }
+    }
+    legacy_accounts
+        .retain(|a| targets.get(&a.legacy_name).and_then(Option::as_ref) == Some(&a.name));
+    legacy_accounts.dedup();
+
+    let mut names: HashSet<_> = candidates.iter().map(|c| c.name.clone()).collect();
+    let mut actions: Vec<_> = candidates.into_iter().map(|c| (c, true)).collect();
+    for a in &legacy_accounts {
+        if !names.insert(a.name.clone()) {
+            continue;
+        }
+        let existing = AccountFile::load(&ctx.paths.account_file(&a.name))
+            .map_err(anyhow::Error::from)
+            .and_then(|account| {
+                Ok(ImportCandidate {
+                    name: account.name,
+                    harness: account.harness,
+                    home: host.expand(&account.home)?,
+                })
+            });
+        match existing {
+            Ok(c) => actions.push((c, false)),
+            Err(e) => r.error(STEP, &a.name, &e),
+        }
+    }
+
+    let mut present = HashSet::new();
+    for (c, is_new) in actions {
         let wrapper = wdir.join(&c.name);
-        let foreign = wrapper.symlink_metadata().is_ok() && !is_managed(&wrapper);
-        let missing = wrapper.symlink_metadata().is_err();
+        if !is_new && is_managed(&wrapper) {
+            present.insert(c.name);
+            continue;
+        }
         let desc = format!("{} ({}) at {}", c.name, c.harness, host.tildify(&c.home));
-        let result = (|| -> Result<Option<(&'static str, String)>> {
-            if !is_new && !foreign && !missing {
-                return Ok(None);
-            }
-            if foreign {
-                // `write_wrapper` also parks the old file in `wrappers.bak`.
-                backup_tree(w, &wrapper)?;
-            }
+        let result = replace_account_wrapper(w, &wrapper, || {
             if is_new {
-                if !w.dry_run {
-                    manage::import(
-                        &ctx.paths,
-                        cfg,
-                        host,
-                        &c.name,
-                        c.harness,
-                        &host.tildify(&c.home),
-                    )?;
-                }
-                Ok(Some(("import", desc.clone())))
+                manage::import(
+                    &ctx.paths,
+                    cfg,
+                    host,
+                    &c.name,
+                    c.harness,
+                    &host.tildify(&c.home),
+                )?;
             } else {
-                if !w.dry_run {
-                    write_wrapper(&wdir, &ctx.paths.wrappers_bak_dir(), &c.name, SELF_EXE)?;
-                }
-                Ok(Some((
-                    "rewrite",
-                    format!("wrapper {}", host.tildify(&wrapper)),
-                )))
+                write_wrapper(&wdir, &ctx.paths.wrappers_bak_dir(), &c.name, SELF_EXE)?;
             }
-        })();
+            Ok(())
+        });
         match result {
-            Ok(done) => {
-                if let Some((action, target)) = done {
-                    r.add(STEP, action, target);
+            Ok(()) => {
+                if is_new {
+                    r.add(STEP, "import", desc);
+                } else {
+                    r.add(
+                        STEP,
+                        "rewrite",
+                        format!("wrapper {}", host.tildify(&wrapper)),
+                    );
                 }
-                present.push(c.name.clone());
+                present.insert(c.name);
             }
             Err(e) => r.error(STEP, desc, &e),
         }
     }
-    present
+
+    legacy_accounts.retain(|a| present.contains(&a.name));
+    for a in &legacy_accounts {
+        if names.contains(&a.legacy_name)
+            || ctx
+                .paths
+                .account_file(&a.legacy_name)
+                .symlink_metadata()
+                .is_ok()
+        {
+            continue;
+        }
+        let alias = wdir.join(&a.legacy_name);
+        match replace_legacy_wrapper(w, &wdir, &alias, &a.name) {
+            Ok(true) => r.add(
+                STEP,
+                "rewrite",
+                format!("wrapper {} for {}", host.tildify(&alias), a.name),
+            ),
+            Ok(false) => {}
+            Err(e) => r.error(STEP, host.tildify(&alias), &e),
+        }
+    }
+    for target in targets.values_mut() {
+        if target.as_ref().is_some_and(|name| !present.contains(name)) {
+            *target = None;
+        }
+    }
+    targets
+}
+
+fn replace_account_wrapper(
+    w: &Writer,
+    wrapper: &Path,
+    replace: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if w.dry_run {
+        return Ok(());
+    }
+    let Ok(meta) = wrapper.symlink_metadata() else {
+        return replace();
+    };
+    if !is_managed(wrapper) {
+        backup_tree(w, wrapper)?;
+    }
+    if !meta.is_symlink() {
+        return replace();
+    }
+
+    // Prevent the wrapper writer's cross-filesystem backup from following the old link.
+    let original = std::fs::read_link(wrapper)?;
+    std::fs::remove_file(wrapper)?;
+    if let Err(error) = replace() {
+        std::os::unix::fs::symlink(original, wrapper)
+            .with_context(|| format!("{error:#}; could not restore {}", wrapper.display()))?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Retains a legacy command only if it existed and its new wrapper has been installed.
+fn replace_legacy_wrapper(w: &Writer, dir: &Path, alias: &Path, name: &str) -> Result<bool> {
+    so_core::validate_account_name(name)?;
+    let Ok(meta) = alias.symlink_metadata() else {
+        return Ok(false);
+    };
+    if !meta.is_file() && !meta.is_symlink() {
+        return Ok(false);
+    }
+    let target = Path::new(name);
+    if std::fs::read_link(alias).is_ok_and(|p| p == target) {
+        return Ok(false);
+    }
+    if !w.dry_run {
+        if !is_managed(&dir.join(target)) {
+            bail!("missing SO wrapper for {name}");
+        }
+        backup_tree(w, alias)?;
+        let filename = alias
+            .file_name()
+            .context("legacy wrapper has no file name")?;
+        for attempt in 0.. {
+            let staged = dir.join(format!(
+                ".{}.tmp.{}.{attempt}",
+                filename.to_string_lossy(),
+                std::process::id(),
+            ));
+            match std::os::unix::fs::symlink(target, &staged) {
+                Ok(()) => {
+                    if let Err(error) = std::fs::rename(&staged, alias) {
+                        let _ = std::fs::remove_file(&staged);
+                        return Err(error.into());
+                    }
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn parse_exhausted_until(text: &str) -> Option<DateTime<Utc>> {
@@ -446,7 +580,13 @@ fn parse_exhausted_until(text: &str) -> Option<DateTime<Utc>> {
 }
 
 /// Step 3: legacy cooldowns still in the future become flags.
-fn cooldowns(ctx: &Ctx, host: &HostEnv, w: &Writer, accounts: &[String], r: &mut Report) {
+fn cooldowns(
+    ctx: &Ctx,
+    host: &HostEnv,
+    w: &Writer,
+    accounts: &HashMap<String, Option<String>>,
+    r: &mut Report,
+) {
     const STEP: &str = "cooldown";
     let root = host.home.join(".local/state/coding-agent/.state");
     let mut metas: Vec<PathBuf> = Vec::new();
@@ -474,7 +614,7 @@ fn cooldowns(ctx: &Ctx, host: &HostEnv, w: &Writer, accounts: &[String], r: &mut
     };
     let now = Utc::now();
     for meta in metas {
-        let Some(name) = meta.file_stem().and_then(|s| s.to_str()).map(String::from) else {
+        let Some(legacy_name) = meta.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
         // Only a status line is read from the meta file, never credentials.
@@ -487,7 +627,15 @@ fn cooldowns(ctx: &Ctx, host: &HostEnv, w: &Writer, accounts: &[String], r: &mut
         if until <= now {
             continue;
         }
-        let file = ctx.paths.account_file(&name);
+        let name = match accounts.get(legacy_name) {
+            Some(Some(name)) => name,
+            Some(None) => {
+                r.add_note(STEP, "skip", legacy_name, "no unambiguous migrated account");
+                continue;
+            }
+            None => legacy_name,
+        };
+        let file = ctx.paths.account_file(name);
         // `None` pools: the account is about to be imported (dry run only).
         let pools: Option<Vec<String>> = if file.exists() {
             match AccountFile::load(&file) {
@@ -497,7 +645,7 @@ fn cooldowns(ctx: &Ctx, host: &HostEnv, w: &Writer, accounts: &[String], r: &mut
                     continue;
                 }
             }
-        } else if accounts.contains(&name) && w.dry_run {
+        } else if w.dry_run && accounts.contains_key(legacy_name) {
             None
         } else {
             r.add_note(STEP, "skip", name, "no such account");
@@ -513,7 +661,7 @@ fn cooldowns(ctx: &Ctx, host: &HostEnv, w: &Writer, accounts: &[String], r: &mut
             .filter(|p| {
                 store
                     .as_ref()
-                    .and_then(|s| s.get_flag(&name, p).ok().flatten())
+                    .and_then(|s| s.get_flag(name, p).ok().flatten())
                     .is_none_or(|f| f.until < until)
             })
             .cloned()
@@ -523,7 +671,7 @@ fn cooldowns(ctx: &Ctx, host: &HostEnv, w: &Writer, accounts: &[String], r: &mut
         }
         let target = format!("{name} until {}", until.to_rfc3339());
         if let (false, Some(s)) = (w.dry_run, &store) {
-            let flagged = apply_flag(s, &name, &stale, FlagAction::Until(until), Some("migrated"));
+            let flagged = apply_flag(s, name, &stale, FlagAction::Until(until), Some("migrated"));
             if let Err(e) = flagged {
                 r.error(STEP, name, &e.into());
                 continue;

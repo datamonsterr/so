@@ -16,7 +16,9 @@ pub use host::HostEnv;
 pub use manage::{
     LoginPlan, SELF_EXE, add, check_single_agy, import, login_command, remove, set_enabled,
 };
-pub use scan::{ImportCandidate, scan, scan_new};
+pub use scan::{
+    ImportCandidate, LegacyAccount, ScanDuplicate, ScanReport, scan, scan_new, scan_new_report,
+};
 pub use signin::{SignIn, sign_in_state};
 pub use wrapper::{is_managed, remove_wrapper, write_wrapper};
 

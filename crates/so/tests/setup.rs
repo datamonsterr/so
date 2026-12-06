@@ -305,15 +305,9 @@ fn a_second_setup_does_not_import_homes_that_install_and_probes_created() {
     assert!(e.home.join(".local/share/opencode/log").is_dir());
     let out = cmd(&e).args(args).assert().success();
     assert_eq!(accounts(&e), first);
-    assert!(
-        !first.iter().any(|n| n.ends_with("-acc1")),
-        "unexpected imports: {first:?}"
-    );
+    assert_eq!(first, ["opencode-1"]);
     let t = stdout(&out);
-    assert!(
-        !t.contains("claude-acc1") && !t.contains("opencode-acc1"),
-        "{t}"
-    );
+    assert!(!t.contains("imported"), "{t}");
 }
 
 #[test]
