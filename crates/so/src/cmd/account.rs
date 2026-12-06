@@ -9,7 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use dialoguer::{Confirm, Input};
 use serde_json::{Value, json};
 use so_accounts::tooling::{SystemExec, ToolState, check_account, prepare_account};
-use so_accounts::{HostEnv, ImportCandidate, manage};
+use so_accounts::{HostEnv, ImportCandidate, ScanReport, manage, scan_new_report};
 use so_core::{AccountFile, Config, Harness, Paths};
 use so_store::Store;
 use so_supervisor::services::accounts::{FlagAction, apply_flag, flag_pools};
@@ -251,36 +251,71 @@ pub(crate) fn ask_and_import(
 }
 
 pub fn import_scan(ctx: &Ctx, cfg: &Config, host: &HostEnv) -> Result<ExitCode> {
-    let found = so_accounts::scan_new(&ctx.paths, host)?;
+    let ScanReport {
+        candidates: found,
+        duplicates,
+        ..
+    } = scan_new_report(&ctx.paths, host)?;
     let candidates = |found: &[ImportCandidate]| -> Vec<Value> {
         found
             .iter()
             .map(|c| json!({ "name": c.name, "harness": c.harness.as_str(), "home": host.tildify(&c.home) }))
             .collect()
     };
+    let write_hints = |w: &mut dyn Write| {
+        duplicates.iter().try_for_each(|d| {
+            writeln!(
+                w,
+                "  {} ({}) at {} matches Orca at {}. You can update the SO account home to share credentials.",
+                d.name,
+                d.harness,
+                host.tildify(&d.current_home),
+                host.tildify(&d.orca_home),
+            )
+        })
+    };
+    let duplicate_json: Vec<_> = duplicates
+        .iter()
+        .map(|d| {
+            json!({
+                "name": d.name,
+                "harness": d.harness.as_str(),
+                "current_home": host.tildify(&d.current_home),
+                "orca_home": host.tildify(&d.orca_home),
+            })
+        })
+        .collect();
     if found.is_empty() || (!ctx.yes && !interactive()) {
         ctx.emit(
-            &json!({ "ok": true, "imported": [], "candidates": candidates(&found) }),
+            &json!({
+                "ok": true, "imported": [], "candidates": candidates(&found), "duplicates": duplicate_json,
+            }),
             |w| {
                 if found.is_empty() {
-                    return writeln!(w, "no new accounts found");
+                    writeln!(w, "no new accounts found")?;
+                } else {
+                    writeln!(
+                        w,
+                        "found {} importable account(s); pass --yes to import them:",
+                        found.len()
+                    )?;
+                    found
+                        .iter()
+                        .try_for_each(|c| writeln!(w, "  {}", describe(c, host)))?;
                 }
-                writeln!(
-                    w,
-                    "found {} importable account(s); pass --yes to import them:",
-                    found.len()
-                )?;
-                found
-                    .iter()
-                    .try_for_each(|c| writeln!(w, "  {}", describe(c, host)))
+                write_hints(w)
             },
         )?;
         return Ok(ExitCode::SUCCESS);
     }
     let Imported { names, failed } = ask_and_import(ctx, cfg, host, &found)?;
-    ctx.emit(&json!({ "ok": !failed, "imported": names }), |w| {
-        names.iter().try_for_each(|n| writeln!(w, "imported {n}"))
-    })?;
+    ctx.emit(
+        &json!({ "ok": !failed, "imported": names, "duplicates": duplicate_json }),
+        |w| {
+            names.iter().try_for_each(|n| writeln!(w, "imported {n}"))?;
+            write_hints(w)
+        },
+    )?;
     Ok(if failed {
         ExitCode::FAILURE
     } else {

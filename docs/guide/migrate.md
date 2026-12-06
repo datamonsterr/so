@@ -19,12 +19,8 @@ so migrate --apply
 ## What it does
 
 1. Backs up everything it touches to `~/.config/so/legacy-backup/<timestamp>/`, mirroring the original paths.
-2. Imports the existing accounts by linking their homes, then rewrites their wrappers:
-   - `codex-acc1` at `~/.codex`
-   - `codex-acc2` to `codex-acc5` at `~/.codex-accN`
-   - `agy-acc1` to `agy-acc5` at `~/.agent-farm/profiles/agy_worker_N/.gemini`
-   - the OpenCode and Claude defaults
-3. Imports cooldowns from `~/.local/state/coding-agent/.state/*/*.meta` as flags.
+2. Links credential homes found by [account scan](accounts.md#setup) to the lowest available `<harness>-N` names. It rewrites wrappers for those accounts and redirects existing legacy wrappers when their legacy command names are available.
+3. Imports cooldowns from `~/.local/state/coding-agent/.state/*/*.meta` as flags on the accounts associated with the legacy homes. With no known source mapping, it checks for an existing SO account with the same name.
 4. Removes `~/.claude/orchestrator/`, `~/.claude/orchestrator-state*.json`, `~/.claude/skills/coding-agent-management/`, `~/.local/bin/check-account-usage`, `~/.local/bin/add-agy-worker`, and the `jev-router-mcp` entries in the Codex, agy and OpenCode configs.
 5. Rewrites the delegation rule in `~/.claude/CLAUDE.md`, so implementation goes through the SO tools and skill, not the `orchestrate` skill. Only the first line that names the old skill is replaced. Other such lines stay and are listed for you to edit. Lines with a prohibition ("never", "don't") are left alone. A diff is shown first.
 
@@ -32,7 +28,7 @@ If it finds any legacy artifact, it also runs `init` and `install`. On a clean m
 
 ## Safety
 
-- Credential homes are never copied, and auth files are never opened.
+- Accounts link directly to their credential homes. The scan reads identity and plan metadata for account matching and filtering.
 - Claude Code's own `~/.claude.json` is not backed up, because `claude mcp add` edits it and it holds account data.
 - A second `--apply` finds nothing to do and writes nothing.
 

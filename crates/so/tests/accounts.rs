@@ -149,17 +149,19 @@ fn import_scan_lists_without_yes_and_imports_with_yes() {
     }
     let out = e
         .cmd()
+        .env("PATH", &e.bin)
         .args(["account", "import", "--scan"])
         .assert()
         .success();
     let s = stdout(&out);
-    assert!(s.contains("codex-acc1") && s.contains("claude-acc1"), "{s}");
+    assert!(s.contains("codex-1") && s.contains("claude-1"), "{s}");
     assert!(
         list_json(&e).is_empty(),
         "non-tty without --yes must not import"
     );
 
     e.cmd()
+        .env("PATH", &e.bin)
         .args(["account", "import", "--scan", "--yes"])
         .assert()
         .success();
@@ -167,12 +169,157 @@ fn import_scan_lists_without_yes_and_imports_with_yes() {
         .iter()
         .map(|r| r["name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(names, ["claude-acc1", "codex-acc1", "codex-acc2"]);
+    assert_eq!(names, ["claude-1", "codex-1", "codex-2"]);
     e.cmd()
+        .env("PATH", &e.bin)
         .args(["account", "import", "--scan"])
         .assert()
         .success()
         .stdout(predicate::str::contains("no new accounts"));
+}
+
+#[test]
+fn import_scan_warns_about_local_copies_and_links_new_orca_homes() {
+    use serde_json::json;
+    let e = Env::new();
+    e.init();
+    let codex_managed = ".config/orca/codex-accounts";
+    let claude_managed = ".config/orca/claude-profiles";
+    let files = [
+        (
+            ".codex/auth.json".into(),
+            r#"{"tokens":{"account_id":"same-codex"}}"#,
+        ),
+        (".claude/.credentials.json".into(), "{}"),
+        (
+            ".claude/.claude.json".into(),
+            r#"{"oauthAccount":{"emailAddress":"CLAUDE@example.test"}}"#,
+        ),
+        (format!("{codex_managed}/duplicate/home/auth.json"), "{}"),
+        (format!("{codex_managed}/new/home/auth.json"), "{}"),
+        (
+            format!("{claude_managed}/duplicate/home/.credentials.json"),
+            "{}",
+        ),
+        (format!("{claude_managed}/new/home/.credentials.json"), "{}"),
+    ];
+    for (rel, value) in &files {
+        let path = e.home.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, value).unwrap();
+    }
+    for (name, harness, home) in [
+        ("codex-1", so_core::Harness::Codex, "~/.codex"),
+        ("claude-1", so_core::Harness::Claude, "~/.claude"),
+    ] {
+        so_core::AccountFile::new(name, harness, home, harness.as_str())
+            .unwrap()
+            .save(&e.paths())
+            .unwrap();
+    }
+    let original = ["codex-1", "claude-1"].map(|name| {
+        let path = e.paths().account_file(name);
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    let response = json!({"ok":true,"result":{
+        "codex":{"accounts":[{"id":"duplicate","providerAccountId":"same-codex"},{"id":"new","providerAccountId":"new-codex"}]},
+        "claude":{"accounts":[{"id":"duplicate","email":"claude@example.test"},{"id":"new","organizationUuid":"new-org"}]}
+    }});
+    e.script("orca-ide", &format!(
+        "[ \"$#\" = 3 ] && [ \"$1\" = account ] && [ \"$2\" = list ] && [ \"$3\" = --json ] || exit 64\nprintf '%s' '{response}'"
+    ));
+    let out = e
+        .cmd()
+        .args(["account", "import", "--scan", "--json"])
+        .assert()
+        .success();
+    let preview: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        preview["candidates"],
+        json!([
+            {"name":"codex-2","harness":"codex","home":format!("~/{codex_managed}/new/home")},
+            {"name":"claude-2","harness":"claude","home":format!("~/{claude_managed}/new/home")}
+        ])
+    );
+    let duplicates = json!([
+        {"name":"codex-1","harness":"codex","current_home":"~/.codex","orca_home":format!("~/{codex_managed}/duplicate/home")},
+        {"name":"claude-1","harness":"claude","current_home":"~/.claude","orca_home":format!("~/{claude_managed}/duplicate/home")}
+    ]);
+    assert_eq!(preview["duplicates"], duplicates);
+    assert_eq!(list_json(&e).len(), 2);
+
+    let out = e
+        .cmd()
+        .args(["account", "import", "--scan", "--yes", "--json"])
+        .assert()
+        .success();
+    let applied: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(applied["imported"], json!(["codex-2", "claude-2"]));
+    assert_eq!(applied["duplicates"], duplicates);
+    for (name, home) in [
+        ("codex-2", format!("~/{codex_managed}/new/home")),
+        ("claude-2", format!("~/{claude_managed}/new/home")),
+    ] {
+        let account = so_core::AccountFile::load(&e.paths().account_file(name)).unwrap();
+        assert_eq!(account.home, home);
+    }
+    let out = e
+        .cmd()
+        .args(["account", "import", "--scan", "--yes"])
+        .assert()
+        .success();
+    let human = stdout(&out);
+    assert!(human.contains("no new accounts"), "{human}");
+    for (name, rel) in [("codex-1", codex_managed), ("claude-1", claude_managed)] {
+        assert!(
+            human
+                .lines()
+                .any(|line| line.contains("Orca") && line.contains(name) && line.contains(rel)),
+            "{human}"
+        );
+    }
+    for (path, contents) in original {
+        assert_eq!(std::fs::read(path).unwrap(), contents);
+    }
+    for (rel, value) in files {
+        assert_eq!(std::fs::read_to_string(e.home.join(rel)).unwrap(), value);
+    }
+}
+
+#[test]
+fn import_scan_emits_duplicate_hint_even_when_no_accounts_can_be_imported() {
+    use serde_json::json;
+    let e = Env::new();
+    e.init();
+    let managed = ".config/orca/codex-accounts/managed/home";
+    for home in [".codex", managed] {
+        let dir = e.home.join(home);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            r#"{"tokens":{"account_id":"same-id"}}"#,
+        )
+        .unwrap();
+    }
+    so_core::AccountFile::new("codex-1", so_core::Harness::Codex, "~/.codex", "codex")
+        .unwrap()
+        .save(&e.paths())
+        .unwrap();
+    let out = e
+        .cmd()
+        .env("PATH", &e.bin)
+        .args(["account", "import", "--scan", "--yes", "--json"])
+        .assert()
+        .success();
+    let report: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        report["duplicates"],
+        json!([
+            {"name":"codex-1", "harness":"codex", "current_home":"~/.codex", "orca_home":format!("~/{managed}")}
+        ])
+    );
+    assert_eq!(report["imported"], json!([]));
 }
 
 fn import_one(e: &Env, name: &str) {
