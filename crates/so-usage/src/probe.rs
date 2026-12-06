@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use so_accounts::{HostEnv, build_launch, resolve_binary};
+use so_accounts::{HostEnv, build_launch, build_launch_vars, resolve_binary};
 use so_core::{AccountFile, Config, Harness, Headroom, HeadroomSource};
 use so_store::{FlagRow, Store};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -451,10 +451,12 @@ impl UsageService {
         Ok(readings)
     }
 
-    /// agy needs no bwrap for `/usage` (ADR-0005): `--gemini_dir` selects the account.
+    /// agy needs no bwrap for `/usage` (ADR-0005): `--gemini_dir` and
+    /// `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` from `build_launch_vars` select the account.
     async fn probe_agy(&self, account: &AccountFile) -> Result<Vec<WindowReading>> {
         let program = resolve_binary(&account.binary, self.host.path_var.as_deref())?;
         let home = self.host.expand(&account.home)?;
+        let env = build_launch_vars(account, &self.host)?;
         let req = ProbeRequest {
             pass_env: account.effective_pass_env(&self.config.accounts.pass_env),
             program,
@@ -463,7 +465,7 @@ impl UsageService {
                 "--print".into(),
                 "/usage".into(),
             ],
-            env: Vec::new(),
+            env,
             stdin_lines: Vec::new(),
             wait_for: ResponseMatcher::Eof,
             timeout: AGY_TIMEOUT,
@@ -658,6 +660,13 @@ mod tests {
         let h = svc.refresh_at(&acct, false, Utc::now()).await.unwrap();
         let call = fake.calls.lock().unwrap()[0].clone();
         assert_eq!(call.pass_env, ["SO_ACCOUNT_VAR", "SO_GLOBAL_VAR"]);
+        assert_eq!(
+            call.env,
+            vec![(
+                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+                "1".to_string()
+            )]
+        );
         assert_eq!(
             call.args,
             [

@@ -63,10 +63,7 @@ pub fn claude_default_home(host: &HostEnv) -> PathBuf {
 }
 
 /// Environment variables for the harness, without resolving any binary.
-pub(crate) fn build_launch_vars(
-    account: &AccountFile,
-    host: &HostEnv,
-) -> Result<Vec<(String, String)>> {
+pub fn build_launch_vars(account: &AccountFile, host: &HostEnv) -> Result<Vec<(String, String)>> {
     let home = host.expand(&account.home)?;
     Ok(harness_vars(account, host, &home))
 }
@@ -85,6 +82,10 @@ fn harness_vars(account: &AccountFile, host: &HostEnv, home: &Path) -> Vec<(Stri
         Harness::Claude if !same_path(home, &claude_default_home(host)) => {
             vec![("CLAUDE_CONFIG_DIR".into(), s(home))]
         }
+        // Force agy to store OAuth tokens under `<gemini_dir>/antigravity-cli/`
+        // instead of the shared OS keyring so accounts stay isolated and
+        // `sign_in_state` detects the per-account token file.
+        Harness::Agy => vec![("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into())],
         _ => Vec::new(),
     }
 }
@@ -204,7 +205,14 @@ mod tests {
         let l = build_launch(&a, &h).unwrap();
         assert_eq!(l.program, agy);
         assert!(l.argv_prefix.is_empty(), "no bwrap, no --bind");
-        assert!(l.vars.is_empty(), "HOME must stay unchanged");
+        assert_eq!(
+            l.vars,
+            vec![(
+                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+                "1".to_string()
+            )],
+            "force per-account file token storage; HOME must stay unchanged"
+        );
         assert_eq!(
             l.extra_args,
             [format!("--gemini_dir={}/.agy2/.gemini", d.path().display())]
@@ -220,6 +228,13 @@ mod tests {
             let l = build_launch(&real, &host(d.path(), p)).unwrap();
             assert_eq!(l.program, agy);
             assert!(l.argv_prefix.is_empty());
+            assert_eq!(
+                l.vars,
+                vec![(
+                    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+                    "1".to_string()
+                )]
+            );
             assert_eq!(
                 l.extra_args,
                 [format!("--gemini_dir={}/.gemini", d.path().display())]

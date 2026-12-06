@@ -19,6 +19,7 @@ printf '%s\n' '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":32,"wind
 sleep 5
 "#);
     e.script("agy", r#"
+[ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 ] || exit 1
 case "$1" in --gemini_dir=*/.gemini) ;; *) exit 1;; esac
 [ "$2" = --print ] && [ "$3" = /usage ] || exit 1
 printf 'Gemini Models\tFive Hour Limit Remaining\t91%%\t\nGemini Models\tWeekly Limit Remaining\t85%%\t\nClaude and GPT models\tFive Hour Limit Remaining\tdisabled\t\nClaude and GPT models\tWeekly Limit Remaining\t0%%\t\n'
