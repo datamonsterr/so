@@ -10,7 +10,7 @@ pub mod signin;
 pub mod tooling;
 pub mod wrapper;
 
-pub use env::{Launch, build_launch, resolve_binary};
+pub use env::{Launch, build_launch, build_launch_vars, resolve_binary};
 pub use error::{AccountsError, Result};
 pub use host::HostEnv;
 pub use manage::{

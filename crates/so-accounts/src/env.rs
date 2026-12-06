@@ -63,10 +63,7 @@ pub fn claude_default_home(host: &HostEnv) -> PathBuf {
 }
 
 /// Environment variables for the harness, without resolving any binary.
-pub(crate) fn build_launch_vars(
-    account: &AccountFile,
-    host: &HostEnv,
-) -> Result<Vec<(String, String)>> {
+pub fn build_launch_vars(account: &AccountFile, host: &HostEnv) -> Result<Vec<(String, String)>> {
     let home = host.expand(&account.home)?;
     Ok(harness_vars(account, host, &home))
 }
