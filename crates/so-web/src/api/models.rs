@@ -5,9 +5,10 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::State;
 use so_core::proto::{RouteParams, RouteResult};
-use so_router::Catalog;
 use so_supervisor::handlers::route::route_for;
-use so_supervisor::services::models::{ModelsError, last_refresh, refresh_and_save};
+use so_supervisor::services::models::{
+    ModelCatalogView, ModelsError, catalog_view, list_catalog, refresh_and_save,
+};
 
 use crate::error::{ApiError, ApiResult};
 use crate::extract::ApiJson;
@@ -17,23 +18,19 @@ use crate::types::{ModelCatalog, ModelRow};
 /// A refresh runs harness binaries and a network fetch; it gets this long.
 pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn view(
-    catalog: &Catalog,
-    refreshed_at: Option<chrono::DateTime<chrono::Utc>>,
-    report: Option<serde_json::Value>,
-) -> ModelCatalog {
+fn view(catalog: ModelCatalogView, report: Option<serde_json::Value>) -> ModelCatalog {
     ModelCatalog {
-        refreshed_at,
+        refreshed_at: catalog.refreshed_at,
         models: catalog
-            .entries()
+            .models
             .into_iter()
-            .map(|(h, m)| ModelRow {
-                harness: h,
-                id: m.id.clone(),
-                tier: m.tier.as_str().to_string(),
-                cost: m.cost.as_str().to_string(),
-                pool: m.pool.clone(),
-                efforts: m.efforts.clone(),
+            .map(|m| ModelRow {
+                harness: m.harness,
+                id: m.id,
+                tier: m.tier,
+                cost: m.cost,
+                pool: m.pool,
+                efforts: m.efforts,
             })
             .collect(),
         report,
@@ -43,11 +40,11 @@ fn view(
 pub async fn list(State(st): State<AppState>) -> ApiResult<Json<ModelCatalog>> {
     st.clone()
         .blocking(move || {
-            let catalog = Catalog::load(&st.sup.paths).map_err(|e| {
+            let catalog = list_catalog(&st.sup.paths).map_err(|e| {
                 tracing::warn!("model catalog unreadable: {e}");
                 ApiError::internal("the model catalog could not be read")
             })?;
-            Ok(Json(view(&catalog, last_refresh(&st.sup.paths), None)))
+            Ok(Json(view(catalog, None)))
         })
         .await
 }
@@ -72,8 +69,7 @@ pub async fn refresh(State(st): State<AppState>) -> ApiResult<Json<ModelCatalog>
             }
         })?;
     Ok(Json(view(
-        &catalog,
-        Some(at),
+        catalog_view(&catalog, Some(at)),
         serde_json::to_value(&report).ok(),
     )))
 }

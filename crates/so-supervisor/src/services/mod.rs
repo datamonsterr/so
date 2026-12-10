@@ -1,12 +1,16 @@
 //! Operations shared by the CLI and the web API, so neither duplicates the other.
 
 pub mod accounts;
+pub mod agents;
 pub mod clairic;
+pub mod config;
 pub mod decider;
 pub mod insights;
 pub mod models;
+pub mod runs;
 pub mod sessions;
 pub mod usage;
+pub mod workflows;
 pub mod worktrees;
 
 /// Serializes supervisor transactions that update config.toml and associated files.

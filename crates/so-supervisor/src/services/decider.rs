@@ -174,6 +174,11 @@ fn mask(secret: &str) -> String {
     format!("…{}", chars[chars.len() - 4..].iter().collect::<String>())
 }
 
+/// Describes where the key comes from using the process environment.
+pub fn process_key_view(cfg: &Jev) -> KeyView {
+    key_view(cfg, &jev::process_env)
+}
+
 /// Describes where the key comes from, using `env` for process environment lookups.
 pub fn key_view(cfg: &Jev, env: &impl Fn(&str) -> Option<String>) -> KeyView {
     let env_key = env(&cfg.key_env)

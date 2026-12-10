@@ -1,7 +1,6 @@
 //! Runs: detail, events, transcript, route decision, cancel and join.
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -13,9 +12,9 @@ use so_core::proto::{
 };
 use so_core::redact::redact;
 use so_core::{Event, EventType};
-use so_harness::TranscriptWriter;
 use so_store::EventQuery;
 use so_supervisor::ConnCtx;
+use so_supervisor::services::runs::read_transcript;
 
 use super::{run_view_public, runs_view_public};
 use crate::error::{ApiError, ApiResult};
@@ -23,8 +22,7 @@ use crate::extract::{ApiJson, ApiQuery, OptionalJson};
 use crate::page::clamp_limit;
 use crate::state::AppState;
 use crate::types::{
-    ForkBody, JoinView, Page, RejectBody, RunViewPublic, SendMessageBody, TranscriptLine,
-    TranscriptPage, TranscriptRole, TranscriptTool,
+    ForkBody, JoinView, Page, RejectBody, RunViewPublic, SendMessageBody, TranscriptPage,
 };
 
 #[derive(Debug, Deserialize)]
@@ -143,155 +141,21 @@ pub struct TranscriptQuery {
     limit: Option<usize>,
 }
 
-/// Longest text of one transcript line.
-const MAX_TEXT: usize = 64 * 1024;
-/// Longest transcript entry read; a longer one is skipped.
-const MAX_LINE: u64 = 1024 * 1024;
-/// Most bytes one transcript request reads.
-const MAX_BYTES: u64 = 4 * 1024 * 1024;
-
-fn clip(text: &str) -> String {
-    let mut t = redact(text);
-    if t.len() > MAX_TEXT {
-        let mut cut = MAX_TEXT;
-        while !t.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        t.truncate(cut);
-        t.push('…');
-    }
-    t
-}
-
-/// Normalised lines of one transcript entry. `raw` is never read.
-fn lines_of(entry: &Value, offset: u64) -> Vec<TranscriptLine> {
-    let ts = entry["ts"].as_str().map(str::to_string);
-    let events: Vec<&Value> = match &entry["event"] {
-        Value::Array(a) => a.iter().collect(),
-        Value::Null => Vec::new(),
-        one => vec![one],
-    };
-    let line = |role, text: String, tool| TranscriptLine {
-        offset,
-        role,
-        text,
-        tool,
-        ts: ts.clone(),
-    };
-    events
-        .into_iter()
-        .filter_map(|e| {
-            let s = |k: &str| e[k].as_str().unwrap_or_default();
-            Some(match e["type"].as_str()? {
-                "assistant_message" => line(TranscriptRole::Assistant, clip(s("text")), None),
-                "tool_call_started" => line(
-                    TranscriptRole::Tool,
-                    clip(s("name")),
-                    Some(TranscriptTool {
-                        name: s("name").to_string(),
-                        ok: None,
-                    }),
-                ),
-                "tool_call_finished" => line(
-                    TranscriptRole::Tool,
-                    clip(s("name")),
-                    Some(TranscriptTool {
-                        name: s("name").to_string(),
-                        ok: e["ok"].as_bool(),
-                    }),
-                ),
-                "turn_finished" => {
-                    let text = if e["is_error"].as_bool() == Some(true) {
-                        s("error_text")
-                    } else {
-                        s("result_text")
-                    };
-                    if text.is_empty() {
-                        return None;
-                    }
-                    line(TranscriptRole::Assistant, clip(text), None)
-                }
-                "error" => line(TranscriptRole::System, clip(s("message")), None),
-                "exited" => line(
-                    TranscriptRole::System,
-                    format!("harness exited (code {})", e["code"]),
-                    None,
-                ),
-                _ => return None,
-            })
-        })
-        .collect()
-}
-
 pub async fn transcript(
     State(st): State<AppState>,
     Path(id): Path<String>,
     ApiQuery(q): ApiQuery<TranscriptQuery>,
 ) -> ApiResult<Json<TranscriptPage>> {
     let row = st.sup.runs.resolve_run(&id).await?;
-    let path = TranscriptWriter::path(&st.sup.paths.run_dir(&row.id));
     let start = q.offset.unwrap_or(0);
     let limit = clamp_limit(q.limit);
-    st.blocking(move || {
-        let Ok(file) = std::fs::File::open(&path) else {
-            return Ok(Json(TranscriptPage {
-                lines: Vec::new(),
-                next_offset: Some(start),
-                total_bytes: 0,
-            }));
-        };
-        let total = file.metadata().map_err(ApiError::internal)?.len();
-        let mut rd = BufReader::new(file);
-        rd.seek(SeekFrom::Start(start))
-            .map_err(ApiError::internal)?;
-        let (mut pos, mut lines, mut buf) = (start, Vec::new(), Vec::new());
-        while lines.len() < limit && pos - start < MAX_BYTES {
-            buf.clear();
-            let n = (&mut rd)
-                .take(MAX_LINE + 1)
-                .read_until(b'\n', &mut buf)
-                .map_err(ApiError::internal)? as u64;
-            if n == 0 {
-                break;
-            }
-            if buf.ends_with(b"\n") {
-                if n <= MAX_LINE
-                    && let Ok(entry) = serde_json::from_slice::<Value>(&buf)
-                {
-                    lines.extend(lines_of(&entry, pos));
-                }
-                pos += n;
-            } else if n > MAX_LINE {
-                // Too long to hold: skip to the end of the entry.
-                let mut skipped = n;
-                loop {
-                    buf.clear();
-                    let m = (&mut rd)
-                        .take(MAX_LINE)
-                        .read_until(b'\n', &mut buf)
-                        .map_err(ApiError::internal)? as u64;
-                    skipped += m;
-                    if m == 0 || buf.ends_with(b"\n") {
-                        break;
-                    }
-                }
-                if buf.ends_with(b"\n") {
-                    pos += skipped;
-                } else {
-                    break;
-                }
-            } else {
-                // A line without its newline is still being written.
-                break;
-            }
-        }
-        Ok(Json(TranscriptPage {
-            lines,
-            next_offset: Some(pos),
-            total_bytes: total,
-        }))
-    })
-    .await
+    st.clone()
+        .blocking(move || {
+            read_transcript(&st.sup.paths, &row.id, start, limit)
+                .map(Json)
+                .map_err(ApiError::internal)
+        })
+        .await
 }
 
 /// Actions on a run happen in the run's session, as the person at the UI.
@@ -398,29 +262,4 @@ pub async fn fork(
         .await
         .map_err(action_error)?;
     Ok((axum::http::StatusCode::ACCEPTED, Json(out)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn transcript_lines_are_normalised_and_redacted_and_raw_is_dropped() {
-        let entry = json!({
-            "ts": "2026-01-01T00:00:00Z", "dir": "in", "channel": "stdout",
-            "raw": "{\"secret\":\"sk-rawrawrawraw1234\"}",
-            "event": [
-                {"type": "assistant_message", "text": "key sk-abcdef1234567890 ok"},
-                {"type": "tool_call_finished", "name": "bash", "ok": true},
-                {"type": "usage", "input_tokens": 1, "output_tokens": 1},
-            ],
-        });
-        let lines = lines_of(&entry, 7);
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].text, "key [REDACTED] ok");
-        assert_eq!(lines[1].tool.as_ref().unwrap().ok, Some(true));
-        assert!(lines.iter().all(|l| l.offset == 7));
-        assert!(!serde_json::to_string(&lines).unwrap().contains("rawraw"));
-    }
 }
