@@ -49,7 +49,7 @@ export interface Arrow {
   at: number
   msgKind: string
 }
-export type MarkerKind = 'stall' | 'nudge' | 'escalated' | 'question' | 'check' | 'review' | 'join'
+export type MarkerKind = 'stall' | 'nudge' | 'escalated' | 'question' | 'check' | 'review' | 'join' | 'advisor'
 export interface Marker {
   kind: MarkerKind
   runId: string

@@ -43,6 +43,52 @@ impl Store {
         Ok(e.id.clone())
     }
 
+    /// Appends `e` only while its run has fewer than `max` events of its type, in one
+    /// statement; returns the run's new count of that type, or `None` when the cap was reached.
+    pub fn append_event_if_fewer(&self, e: &Event, max: u32) -> Result<Option<u32>> {
+        let data = serde_json::to_string(&e.data)?;
+        let ty = enum_to_sql(&e.event_type);
+        let conn = self.conn();
+        let n = conn.execute(
+            &format!(
+                "INSERT INTO events ({COLS}) SELECT ?1,?2,?3,?4,?5,?6 WHERE \
+                 (SELECT COUNT(*) FROM events WHERE run_id = ?3 AND type = ?5) < ?7"
+            ),
+            params![
+                e.id,
+                e.session_id,
+                e.run_id,
+                ts_to_sql(&e.ts),
+                ty,
+                data,
+                i64::from(max)
+            ],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE run_id = ?1 AND type = ?2",
+            params![e.run_id, ty],
+            |r| r.get(0),
+        )?;
+        Ok(Some(count as u32))
+    }
+
+    /// How many events of `event_type` `run_id` has.
+    pub fn count_events_of_type(
+        &self,
+        run_id: &str,
+        event_type: so_core::EventType,
+    ) -> Result<u32> {
+        let n: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM events WHERE run_id = ?1 AND type = ?2",
+            params![run_id, enum_to_sql(&event_type)],
+            |r| r.get(0),
+        )?;
+        Ok(n as u32)
+    }
+
     /// Events of a session in `(ts, id)` order. `after` is an exclusive cursor, normally the
     /// `(ts, id)` of the last event already seen.
     pub fn list_events_by_session(
@@ -202,6 +248,29 @@ mod tests {
             event_type: EventType::Progress,
             data: serde_json::json!({"step": 1}),
         }
+    }
+
+    #[test]
+    fn append_if_fewer_caps_events_per_run_and_type() {
+        let s = Store::open_in_memory().unwrap();
+        let mk = |run| {
+            let mut e = ev("s", Some(run), Utc::now());
+            e.event_type = EventType::AdvisorRequested;
+            e
+        };
+        assert_eq!(s.append_event_if_fewer(&mk("r"), 2).unwrap(), Some(1));
+        assert_eq!(s.append_event_if_fewer(&mk("r"), 2).unwrap(), Some(2));
+        assert_eq!(s.append_event_if_fewer(&mk("r"), 2).unwrap(), None);
+        assert_eq!(s.append_event_if_fewer(&mk("other"), 2).unwrap(), Some(1));
+        assert_eq!(
+            s.count_events_of_type("r", EventType::AdvisorRequested)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            s.count_events_of_type("r", EventType::Escalated).unwrap(),
+            0
+        );
     }
 
     #[test]

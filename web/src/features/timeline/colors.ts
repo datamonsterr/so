@@ -55,7 +55,7 @@ export interface MarkerStyle {
   label: string
   description: string
 }
-export const MARKER_ORDER: MarkerKind[] = ['stall', 'nudge', 'escalated', 'question', 'check', 'review', 'join']
+export const MARKER_ORDER: MarkerKind[] = ['stall', 'nudge', 'escalated', 'question', 'check', 'review', 'join', 'advisor']
 export const MARKER_STYLES: Record<MarkerKind, MarkerStyle> = {
   stall: { label: 'Stall', description: 'Stall detected' },
   nudge: { label: 'Nudge', description: 'Nudge sent' },
@@ -64,6 +64,7 @@ export const MARKER_STYLES: Record<MarkerKind, MarkerStyle> = {
   check: { label: 'Check', description: 'Check result' },
   review: { label: 'Review', description: 'Review accepted or rejected' },
   join: { label: 'Join', description: 'Join command issued' },
+  advisor: { label: 'Advisor', description: 'Advisor hint answered or failed' },
 }
 
 export const LEGEND = {

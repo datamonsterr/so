@@ -18,6 +18,7 @@ use so_store::{RunPatch, RunRow};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+use super::advisor::Trigger;
 use super::ci_summary;
 use super::clairic;
 use super::lifecycle::{Outcome, excerpt};
@@ -597,6 +598,16 @@ impl RunManager {
             for f in &failed {
                 text.push_str(&format!("- {}: {}\n", f.name, f.detail));
             }
+            if n == self.config().advisor.check_trigger_after {
+                tokio::select! {
+                    advice = self.consult(run_id, Trigger::Checks, &text) => {
+                        if let Ok(hint) = advice {
+                            text.push_str(&format!("\nAdvisor hint: {hint}\n"));
+                        }
+                    }
+                    () = self.cancelled(run_id) => return Gate::Entered,
+                }
+            }
             if control.send(&text).await.is_ok() {
                 let (id, t) = (run_id.to_string(), text.clone());
                 let _ = self.db(move |s| s.set_run_turn_prompt(&id, &t)).await;
@@ -977,8 +988,31 @@ impl RunManager {
             .await?
         {
             Resumed::Skipped => Err(rpc(INVALID_REQUEST, "the run changed state; try again")),
-            Resumed::Started | Resumed::Queued => Ok(AckResult { ok: true }),
+            Resumed::Started | Resumed::Queued => {
+                self.advise_after_reject(&row.id, &p.feedback).await;
+                Ok(AckResult { ok: true })
+            }
         }
+    }
+
+    /// On the `advisor.reject_trigger`-th rejection, consults the advisor in the background
+    /// and sends its hint to the run as a message, so `reject_run` does not wait for it.
+    async fn advise_after_reject(&self, run_id: &str, feedback: &str) {
+        let id = run_id.to_string();
+        let rejected = self
+            .db(move |s| s.count_events_of_type(&id, EventType::ReviewRejected))
+            .await
+            .unwrap_or(0);
+        if rejected != self.config().advisor.reject_trigger {
+            return;
+        }
+        let (mgr, id) = (self.clone(), run_id.to_string());
+        let detail = format!("Rejected in review {rejected} times. Latest feedback:\n{feedback}");
+        tokio::spawn(async move {
+            if let Ok(hint) = mgr.consult(&id, Trigger::Rejected, &detail).await {
+                mgr.send_advisor_hint(&id, &hint).await;
+            }
+        });
     }
 
     /// After an accepted review a kept worktree is removed once its branch is merged or
