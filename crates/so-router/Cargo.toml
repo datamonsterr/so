@@ -31,3 +31,4 @@ sha2 = "0.11"
 [dev-dependencies]
 axum.workspace = true
 tempfile.workspace = true
+so-testkit = { path = "../so-testkit" }
