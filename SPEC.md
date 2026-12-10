@@ -123,7 +123,7 @@ Rules:
 
 An account is one login for one harness. It is defined by `~/.config/so/accounts/<name>.toml`:
 
-```toml
+```toml not-config
 name = "codex-acc2"
 harness = "codex"            # codex | agy | opencode | claude
 home = "~/.codex-acc2"       # credential home
