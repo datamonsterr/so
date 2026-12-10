@@ -3,31 +3,36 @@
 //! Writes are atomic (a temp file renamed into place), never go through a symlink, and an
 //! agent that no longer parses can still be read, replaced and removed.
 
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use so_agents::{
     AgentDef, AgentError, AgentSource, HarnessPref, MAX_AGENT_FILE, discover, gaps, parse_agent,
     read_source_of, search_dirs, validate_agent_name,
 };
 use so_core::Paths;
+use so_core::fsutil::write_atomic_with_mode;
 use so_core::proto::{CAP_EXCEEDED, INTERNAL_ERROR, INVALID_PARAMS, NOT_FOUND, RpcError};
 use so_core::redact::redact;
 
+use super::{core_err, io_err};
 use crate::server::SupervisorState;
 
-/// Full details of a custom agent for reading or editing.
-#[derive(Debug, Clone)]
+// Full details of a custom agent for reading or editing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentDetail {
     pub name: String,
     pub description: String,
     pub path: String,
+    /// The raw `AGENT.md`.
     pub source: String,
-    pub redacted: bool,
+    /// `user`, `superorchestrator` or `claude`.
     pub origin: String,
+    /// Imported from `.claude/agents`: cannot be edited or removed here.
     pub read_only: bool,
+    /// Secret-looking values were replaced in `source`; saving it as is is refused.
+    pub redacted: bool,
 }
 
 /// Regenerates the installed skill after accounts, choices or agents changed (SPEC 19.1).
@@ -38,11 +43,6 @@ pub fn refresh_skill(state: &SupervisorState) {
     for e in so_agents::skill::refresh(&state.paths, &host.home).errors {
         tracing::warn!("{e}");
     }
-}
-
-fn io_err(path: &Path, source: &std::io::Error) -> RpcError {
-    tracing::warn!(path = %path.display(), "filesystem error: {source}");
-    RpcError::new(INTERNAL_ERROR, "a filesystem operation failed")
 }
 
 fn agent_err(e: AgentError) -> RpcError {
@@ -66,6 +66,12 @@ struct Target {
     source: AgentSource,
     /// `None` when the file does not parse.
     def: Option<AgentDef>,
+}
+
+/// Whether the agent file or its enclosing directory is a symlink.
+pub(crate) fn is_symlinked(file: &Path, dir: Option<&Path>) -> bool {
+    let link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());
+    link(file) || dir.is_some_and(link)
 }
 
 impl Target {
@@ -94,8 +100,7 @@ impl Target {
 
     /// Symlinked agents are not managed here: they may point outside the agents dir.
     fn ensure_regular(&self) -> Result<(), RpcError> {
-        let link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());
-        if link(&self.file) || self.dir.as_deref().is_some_and(link) {
+        if is_symlinked(&self.file, self.dir.as_deref()) {
             return Err(RpcError::new(
                 INVALID_PARAMS,
                 format!("`{}` is a symlink and cannot be managed here", self.name),
@@ -189,34 +194,6 @@ fn parse_for(
     Ok(def)
 }
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Writes `bytes` to a new temp file next to `file`, then renames it over `file`. The
-/// rename replaces a symlink itself rather than writing through it.
-fn write_atomic(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = file.parent().unwrap_or_else(|| Path::new("."));
-    let name = file
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".{name}.tmp.{}.{n}", std::process::id()));
-    let result = (|| {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, file)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
-
 fn internal_io(e: std::io::Error) -> RpcError {
     tracing::warn!("internal error: {e}");
     RpcError::new(
@@ -265,9 +242,9 @@ pub fn create(state: &SupervisorState, name: &str, source: &str) -> Result<Vec<S
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(exists()),
         Err(e) => return Err(internal_io(e)),
     }
-    if let Err(e) = write_atomic(&file, source.as_bytes()) {
+    if let Err(e) = write_atomic_with_mode(&file, source.as_bytes(), 0o644) {
         let _ = std::fs::remove_dir_all(&folder);
-        return Err(internal_io(e));
+        return Err(core_err(e));
     }
     refresh_skill(state);
     Ok(warnings(&def))
@@ -285,7 +262,7 @@ pub fn update(
     t.ensure_regular()?;
     refuse_redacted(source)?;
     let def = parse_for(name, source, &t.file, t.dir.clone(), t.source)?;
-    write_atomic(&t.file, source.as_bytes()).map_err(internal_io)?;
+    write_atomic_with_mode(&t.file, source.as_bytes(), 0o644).map_err(core_err)?;
     refresh_skill(state);
     Ok(warnings(&def))
 }

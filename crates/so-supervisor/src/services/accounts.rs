@@ -7,9 +7,10 @@ use so_accounts::{AccountsError, HostEnv, manage};
 use so_core::proto::{
     AccountView, CAP_EXCEEDED, INTERNAL_ERROR, INVALID_PARAMS, NOT_FOUND, RpcError, UNAVAILABLE,
 };
-use so_core::{AccountFile, Config, CoreError, Harness, validate_account_name};
+use so_core::{AccountFile, Config, Harness, validate_account_name};
 use so_store::{FlagRow, Store, StoreError};
 
+use super::{core_err, io_err};
 use crate::handlers::harnesses_view;
 use crate::runs::display_argv;
 use crate::server::SupervisorState;
@@ -37,28 +38,6 @@ pub struct AccountPatch {
 pub struct LoginCommand {
     pub command: String,
     pub note: Option<String>,
-}
-
-fn io_err(path: &Path, source: &std::io::Error) -> RpcError {
-    tracing::warn!(path = %path.display(), "filesystem error: {source}");
-    RpcError::new(INTERNAL_ERROR, "a filesystem operation failed")
-}
-
-fn core_err(e: CoreError) -> RpcError {
-    match e {
-        CoreError::InvalidAccountName(_)
-        | CoreError::InvalidConfigKey(_)
-        | CoreError::InvalidValue { .. }
-        | CoreError::InvalidDuration(_)
-        | CoreError::UnknownValue { .. }
-        | CoreError::UnknownHarness(_) => RpcError::new(INVALID_PARAMS, e.to_string()),
-        CoreError::Io { path, source } => io_err(&path, &source),
-        other => {
-            let m = other.to_string();
-            tracing::warn!("internal error: {m}");
-            RpcError::new(INTERNAL_ERROR, m.lines().next().unwrap_or_default())
-        }
-    }
 }
 
 fn account_err(e: AccountsError) -> RpcError {

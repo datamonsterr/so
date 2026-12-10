@@ -6,45 +6,23 @@ use axum::Json;
 use axum::extract::State;
 use so_core::proto::{RouteParams, RouteResult};
 use so_supervisor::handlers::route::route_for;
-use so_supervisor::services::models::{
-    ModelCatalogView, ModelsError, catalog_view, list_catalog, refresh_and_save,
-};
+use so_supervisor::services::models::{ModelsError, catalog_view, list_catalog, refresh_and_save};
 
 use crate::error::{ApiError, ApiResult};
 use crate::extract::ApiJson;
 use crate::state::AppState;
-use crate::types::{ModelCatalog, ModelRow};
+use crate::types::ModelCatalog;
 
 /// A refresh runs harness binaries and a network fetch; it gets this long.
 pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn view(catalog: ModelCatalogView, report: Option<serde_json::Value>) -> ModelCatalog {
-    ModelCatalog {
-        refreshed_at: catalog.refreshed_at,
-        models: catalog
-            .models
-            .into_iter()
-            .map(|m| ModelRow {
-                harness: m.harness,
-                id: m.id,
-                tier: m.tier,
-                cost: m.cost,
-                pool: m.pool,
-                efforts: m.efforts,
-            })
-            .collect(),
-        report,
-    }
-}
-
 pub async fn list(State(st): State<AppState>) -> ApiResult<Json<ModelCatalog>> {
     st.clone()
         .blocking(move || {
-            let catalog = list_catalog(&st.sup.paths).map_err(|e| {
+            list_catalog(&st.sup.paths).map(Json).map_err(|e| {
                 tracing::warn!("model catalog unreadable: {e}");
                 ApiError::internal("the model catalog could not be read")
-            })?;
-            Ok(Json(view(catalog, None)))
+            })
         })
         .await
 }
@@ -68,8 +46,9 @@ pub async fn refresh(State(st): State<AppState>) -> ApiResult<Json<ModelCatalog>
                 ApiError::internal("the model catalog could not be updated")
             }
         })?;
-    Ok(Json(view(
-        catalog_view(&catalog, Some(at)),
+    Ok(Json(catalog_view(
+        &catalog,
+        Some(at),
         serde_json::to_value(&report).ok(),
     )))
 }

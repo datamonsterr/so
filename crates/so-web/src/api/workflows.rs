@@ -16,18 +16,7 @@ use crate::types::{Page, RunWorkflowBody, WorkflowSummary};
 
 pub async fn list(State(st): State<AppState>) -> ApiResult<Json<Vec<WorkflowSummary>>> {
     st.clone()
-        .blocking(move || {
-            Ok(Json(
-                list_saved(&st.sup.paths, &st.project_cwd())
-                    .into_iter()
-                    .map(|w| WorkflowSummary {
-                        name: w.name,
-                        path: w.path,
-                        source: w.source.to_string(),
-                    })
-                    .collect(),
-            ))
-        })
+        .blocking(move || Ok(Json(list_saved(&st.sup.paths, &st.project_cwd()))))
         .await
 }
 

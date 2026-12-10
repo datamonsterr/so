@@ -27,18 +27,7 @@ pub async fn get(
     Path(name): Path<String>,
 ) -> ApiResult<Json<AgentDetail>> {
     st.clone()
-        .blocking(move || {
-            let d = svc::get(&st.project_cwd(), &st.sup.paths, &name)?;
-            Ok(Json(AgentDetail {
-                name: d.name,
-                description: d.description,
-                path: d.path,
-                source: d.source,
-                redacted: d.redacted,
-                origin: d.origin,
-                read_only: d.read_only,
-            }))
-        })
+        .blocking(move || Ok(Json(svc::get(&st.project_cwd(), &st.sup.paths, &name)?)))
         .await
 }
 

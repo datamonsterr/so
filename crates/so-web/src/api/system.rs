@@ -222,9 +222,6 @@ pub async fn config_patch(
     State(st): State<AppState>,
     ApiJson(body): ApiJson<Value>,
 ) -> ApiResult<Json<ConfigView>> {
-    if !body.is_object() {
-        return Err(ApiError::invalid("expected a JSON object"));
-    }
     let s = st.clone();
     st.blocking(move || Ok(Json(to_config_view(patch_config(&s.sup, body)?))))
         .await
@@ -257,10 +254,6 @@ pub async fn levels_put(
     State(st): State<AppState>,
     ApiJson(b): ApiJson<LevelsBody>,
 ) -> ApiResult<Json<LevelsView>> {
-    if b.levels.is_empty() {
-        // `[]` would leave nothing routable and does not bring back the default tiers.
-        return Err(ApiError::invalid("needs at least one level"));
-    }
     let s = st.clone();
     st.blocking(move || {
         Ok(Json(to_levels_view(put_levels(
@@ -275,20 +268,7 @@ pub async fn levels_put(
 // --------------------------------------------------------------- worktrees
 
 pub async fn worktrees_list(State(st): State<AppState>) -> ApiResult<Json<Vec<WorktreeView>>> {
-    st.db(|s| {
-        Ok(wt::list_worktrees(s)?
-            .into_iter()
-            .map(|w| WorktreeView {
-                path: w.path,
-                branch: w.branch,
-                run_id: w.run_id,
-                orphaned: w.orphaned,
-                size_bytes: w.size_bytes,
-            })
-            .collect())
-    })
-    .await
-    .map(Json)
+    st.db(wt::list_worktrees).await.map(Json)
 }
 
 pub async fn worktrees_prune(
@@ -296,13 +276,7 @@ pub async fn worktrees_prune(
     OptionalJson(b): OptionalJson<PruneRequest>,
 ) -> ApiResult<Json<PruneResult>> {
     let keep_target_dirs = st.sup.config.worktrees.keep_target_dirs;
-    st.db(move |s| {
-        let out = wt::prune_worktrees(s, b.ids.as_deref(), b.dry_run, keep_target_dirs)?;
-        Ok(PruneResult {
-            removed: out.removed,
-            skipped: out.skipped,
-        })
-    })
-    .await
-    .map(Json)
+    st.db(move |s| wt::prune_worktrees(s, b.ids.as_deref(), b.dry_run, keep_target_dirs))
+        .await
+        .map(Json)
 }

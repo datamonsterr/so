@@ -227,15 +227,7 @@ pub struct RouteRecord {
     pub result: RouteResult,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct WorktreeView {
-    pub path: String,
-    pub branch: Option<String>,
-    pub run_id: String,
-    pub size_bytes: u64,
-    /// The run is finished but its worktree is still on disk.
-    pub orphaned: bool,
-}
+pub use so_supervisor::services::worktrees::{PruneResult, WorktreeView};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PruneRequest {
@@ -247,13 +239,9 @@ pub struct PruneRequest {
     pub ids: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct PruneResult {
-    /// Ids of the runs whose worktrees were (or, with `dry_run`, would be) removed.
-    pub removed: Vec<String>,
-    /// Requested `ids` that were not pruned: unknown, not finished, no worktree on disk, or failed.
-    pub skipped: Vec<String>,
-}
+pub use so_supervisor::services::models::{ModelCatalog, ModelRow};
+
+pub use so_supervisor::services::agents::AgentDetail;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LevelsView {
@@ -442,39 +430,7 @@ pub struct ForkBody {
     pub prompt: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ModelRow {
-    pub harness: Harness,
-    pub id: String,
-    pub tier: String,
-    pub cost: String,
-    pub pool: Option<String>,
-    pub efforts: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ModelCatalog {
-    /// When `models.toml` was last written.
-    pub refreshed_at: Option<DateTime<Utc>>,
-    pub models: Vec<ModelRow>,
-    /// The refresh report (sources, added models, unused models); only after a refresh.
-    pub report: Option<Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct AgentDetail {
-    pub name: String,
-    pub description: String,
-    pub path: String,
-    /// The raw `AGENT.md`.
-    pub source: String,
-    /// `user`, `superorchestrator` or `claude`.
-    pub origin: String,
-    /// Imported from `.claude/agents`: cannot be edited or removed here.
-    pub read_only: bool,
-    /// Secret-looking values were replaced in `source`; saving it as is is refused.
-    pub redacted: bool,
-}
+pub use so_supervisor::services::workflows::WorkflowSummary;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -503,12 +459,4 @@ pub struct RunWorkflowBody {
     /// Passed to the script as `args`.
     #[serde(default)]
     pub args: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct WorkflowSummary {
-    pub name: String,
-    pub path: String,
-    /// `project` or `config`.
-    pub source: String,
 }

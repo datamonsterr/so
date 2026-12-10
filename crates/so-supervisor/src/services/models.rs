@@ -3,15 +3,17 @@
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use so_accounts::HostEnv;
 use so_core::{AccountFile, Config, Harness, Paths};
 use so_router::Catalog;
 use so_router::catalog::{RefreshEnv, RefreshReport, refresh};
 use so_usage::TokioProbeRunner;
 
-/// One model entry from the catalog.
-#[derive(Debug, Clone)]
-pub struct ModelEntryView {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelRow {
     pub harness: Harness,
     pub id: String,
     pub tier: String,
@@ -20,21 +22,27 @@ pub struct ModelEntryView {
     pub efforts: Vec<String>,
 }
 
-/// Snapshot of the model catalog and its last refresh timestamp.
-#[derive(Debug, Clone)]
-pub struct ModelCatalogView {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelCatalog {
+    /// When `models.toml` was last written.
     pub refreshed_at: Option<DateTime<Utc>>,
-    pub models: Vec<ModelEntryView>,
+    pub models: Vec<ModelRow>,
+    /// The refresh report (sources, added models, unused models); only after a refresh.
+    pub report: Option<Value>,
 }
 
-/// Converts a [`Catalog`] into a [`ModelCatalogView`].
-pub fn catalog_view(catalog: &Catalog, refreshed_at: Option<DateTime<Utc>>) -> ModelCatalogView {
-    ModelCatalogView {
+/// Converts a [`Catalog`] into a [`ModelCatalog`].
+pub fn catalog_view(
+    catalog: &Catalog,
+    refreshed_at: Option<DateTime<Utc>>,
+    report: Option<Value>,
+) -> ModelCatalog {
+    ModelCatalog {
         refreshed_at,
         models: catalog
             .entries()
             .into_iter()
-            .map(|(h, m)| ModelEntryView {
+            .map(|(h, m)| ModelRow {
                 harness: h,
                 id: m.id.clone(),
                 tier: m.tier.as_str().to_string(),
@@ -43,13 +51,14 @@ pub fn catalog_view(catalog: &Catalog, refreshed_at: Option<DateTime<Utc>>) -> M
                 efforts: m.efforts.clone(),
             })
             .collect(),
+        report,
     }
 }
 
 /// Loads the model catalog and its last refresh timestamp from `paths`.
-pub fn list_catalog(paths: &Paths) -> Result<ModelCatalogView, ModelsError> {
+pub fn list_catalog(paths: &Paths) -> Result<ModelCatalog, ModelsError> {
     let catalog = Catalog::load(paths).map_err(io)?;
-    Ok(catalog_view(&catalog, last_refresh(paths)))
+    Ok(catalog_view(&catalog, last_refresh(paths), None))
 }
 
 /// Why a refresh failed.

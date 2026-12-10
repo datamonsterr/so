@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use so_core::{Event, EventType, new_id};
 use so_store::{RunRow, SessionFilter, Store};
@@ -80,20 +82,21 @@ pub fn prune_one(
     Ok(())
 }
 
-/// Summary of an existing run worktree on disk.
-#[derive(Debug, Clone)]
-pub struct WorktreeEntry {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorktreeView {
     pub path: String,
     pub branch: Option<String>,
     pub run_id: String,
-    pub orphaned: bool,
     pub size_bytes: u64,
+    /// The run is finished but its worktree is still on disk.
+    pub orphaned: bool,
 }
 
-/// Result of pruning orphaned worktrees.
-#[derive(Debug, Clone)]
-pub struct PruneOutcome {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PruneResult {
+    /// Ids of the runs whose worktrees were (or, with `dry_run`, would be) removed.
     pub removed: Vec<String>,
+    /// Requested `ids` that were not pruned: unknown, not finished, no worktree on disk, or failed.
     pub skipped: Vec<String>,
 }
 
@@ -121,14 +124,14 @@ fn dir_size(path: &Path) -> u64 {
 }
 
 /// Lists all existing run worktrees on disk with their size and orphan status.
-pub fn list_worktrees(store: &Store) -> so_store::Result<Vec<WorktreeEntry>> {
+pub fn list_worktrees(store: &Store) -> so_store::Result<Vec<WorktreeView>> {
     let rows = runs_with_worktree(store)?;
     Ok(rows
         .iter()
         .filter(|r| exists(r))
         .map(|r| {
             let path = r.worktree_path.clone().unwrap_or_default();
-            WorktreeEntry {
+            WorktreeView {
                 size_bytes: dir_size(Path::new(&path)),
                 path,
                 branch: r.branch.clone(),
@@ -145,7 +148,7 @@ pub fn prune_worktrees(
     ids: Option<&[String]>,
     dry_run: bool,
     keep_target_dirs: bool,
-) -> so_store::Result<PruneOutcome> {
+) -> so_store::Result<PruneResult> {
     let mut targets = prune_targets(runs_with_worktree(store)?);
     let mut skipped = Vec::new();
     if let Some(ids) = ids {
@@ -173,7 +176,7 @@ pub fn prune_worktrees(
             }
         }
     }
-    Ok(PruneOutcome { removed, skipped })
+    Ok(PruneResult { removed, skipped })
 }
 
 #[cfg(test)]

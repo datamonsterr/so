@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::Serialize;
 use so_core::Config;
-use so_core::proto::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
+use so_core::proto::{INTERNAL_ERROR, RpcError};
 use so_router::{
     Catalog,
     catalog::{ModelRef, unassigned_models},
@@ -56,23 +56,7 @@ pub fn load_insights_report(
     state: &SupervisorState,
     now: DateTime<Utc>,
 ) -> Result<InsightsReport, RpcError> {
-    let config = Config::load(&state.paths).map_err(|e| match e {
-        so_core::CoreError::InvalidAccountName(_)
-        | so_core::CoreError::InvalidConfigKey(_)
-        | so_core::CoreError::InvalidValue { .. }
-        | so_core::CoreError::InvalidDuration(_)
-        | so_core::CoreError::UnknownValue { .. }
-        | so_core::CoreError::UnknownHarness(_) => RpcError::new(INVALID_PARAMS, e.to_string()),
-        so_core::CoreError::Io { path, source } => {
-            tracing::warn!(path = %path.display(), "filesystem error: {source}");
-            RpcError::new(INTERNAL_ERROR, "a filesystem operation failed")
-        }
-        other => {
-            let m = other.to_string();
-            tracing::warn!("internal error: {m}");
-            RpcError::new(INTERNAL_ERROR, m.lines().next().unwrap_or_default())
-        }
-    })?;
+    let config = Config::load(&state.paths).map_err(super::core_err)?;
     let catalog = Catalog::load(&state.paths).map_err(|e| {
         tracing::warn!("model catalog unreadable: {e}");
         RpcError::new(INTERNAL_ERROR, "the model catalog could not be read")

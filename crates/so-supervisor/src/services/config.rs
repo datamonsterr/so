@@ -3,8 +3,9 @@
 use serde_json::Value;
 use so_core::config::Level;
 use so_core::proto::{INTERNAL_ERROR, INVALID_PARAMS, RpcError};
-use so_core::{Config, CoreError, Platform};
+use so_core::{Config, Platform};
 
+use super::core_err;
 use crate::server::SupervisorState;
 use crate::services::config_write_lock;
 use crate::services::decider::{KeyView, process_key_view};
@@ -25,26 +26,6 @@ pub struct LevelsSnapshot {
     pub levels: Vec<Level>,
     pub routing_instruction: String,
     pub restart_required: bool,
-}
-
-fn core_err(e: CoreError) -> RpcError {
-    match e {
-        CoreError::InvalidAccountName(_)
-        | CoreError::InvalidConfigKey(_)
-        | CoreError::InvalidValue { .. }
-        | CoreError::InvalidDuration(_)
-        | CoreError::UnknownValue { .. }
-        | CoreError::UnknownHarness(_) => RpcError::new(INVALID_PARAMS, e.to_string()),
-        CoreError::Io { path, source } => {
-            tracing::warn!(path = %path.display(), "filesystem error: {source}");
-            RpcError::new(INTERNAL_ERROR, "a filesystem operation failed")
-        }
-        other => {
-            let m = other.to_string();
-            tracing::warn!("internal error: {m}");
-            RpcError::new(INTERNAL_ERROR, m.lines().next().unwrap_or_default())
-        }
-    }
 }
 
 fn flatten(prefix: &str, v: &Value, out: &mut Vec<(String, Value)>) {
