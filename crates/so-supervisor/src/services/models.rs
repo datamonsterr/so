@@ -3,11 +3,63 @@
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use so_accounts::HostEnv;
-use so_core::{AccountFile, Config, Paths};
+use so_core::{AccountFile, Config, Harness, Paths};
 use so_router::Catalog;
 use so_router::catalog::{RefreshEnv, RefreshReport, refresh};
 use so_usage::TokioProbeRunner;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelRow {
+    pub harness: Harness,
+    pub id: String,
+    pub tier: String,
+    pub cost: String,
+    pub pool: Option<String>,
+    pub efforts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelCatalog {
+    /// When `models.toml` was last written.
+    pub refreshed_at: Option<DateTime<Utc>>,
+    pub models: Vec<ModelRow>,
+    /// The refresh report (sources, added models, unused models); only after a refresh.
+    pub report: Option<Value>,
+}
+
+/// Converts a [`Catalog`] into a [`ModelCatalog`].
+pub fn catalog_view(
+    catalog: &Catalog,
+    refreshed_at: Option<DateTime<Utc>>,
+    report: Option<Value>,
+) -> ModelCatalog {
+    ModelCatalog {
+        refreshed_at,
+        models: catalog
+            .entries()
+            .into_iter()
+            .map(|(h, m)| ModelRow {
+                harness: h,
+                id: m.id.clone(),
+                tier: m.tier.as_str().to_string(),
+                cost: m.cost.as_str().to_string(),
+                pool: m.pool.clone(),
+                efforts: m.efforts.clone(),
+            })
+            .collect(),
+        report,
+    }
+}
+
+/// Loads the model catalog and its last refresh timestamp from `paths`.
+pub fn list_catalog(paths: &Paths) -> Result<ModelCatalog, ModelsError> {
+    let catalog = Catalog::load(paths).map_err(io)?;
+    Ok(catalog_view(&catalog, last_refresh(paths), None))
+}
 
 /// Why a refresh failed.
 #[derive(Debug, thiserror::Error)]

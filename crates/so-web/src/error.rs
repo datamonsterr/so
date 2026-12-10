@@ -4,7 +4,6 @@ use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
-use so_accounts::AccountsError;
 use so_core::CoreError;
 use so_core::proto::{
     CAP_EXCEEDED, DECIDER_UNREACHABLE, DEPTH_LIMIT, INTERNAL_ERROR, INVALID_PARAMS,
@@ -189,43 +188,6 @@ impl From<CoreError> for ApiError {
     }
 }
 
-impl From<so_agents::AgentError> for ApiError {
-    fn from(e: so_agents::AgentError) -> Self {
-        use so_agents::AgentError as E;
-        match e {
-            E::NotFound(_) => Self::not_found(e.to_string()),
-            // Parse errors quote the file on later lines; only the first goes out.
-            E::Parse { .. } | E::InvalidName(_) => {
-                Self::invalid(e.to_string().lines().next().unwrap_or_default())
-            }
-            E::Io { path, source } => Self::io(&path, &source),
-        }
-    }
-}
-
-impl From<AccountsError> for ApiError {
-    fn from(e: AccountsError) -> Self {
-        match e {
-            AccountsError::NotFound(_) => Self::not_found(e.to_string()),
-            AccountsError::AlreadyExists(_) => Self::conflict(e.to_string()),
-            AccountsError::Core(c) => c.into(),
-            AccountsError::Io { path, source } => Self::io(&path, &source),
-            AccountsError::AgyMultiAccountUnsupported(_)
-            | AccountsError::AgySecondAccount { .. }
-            | AccountsError::BinaryNotFound(_)
-            | AccountsError::HomeMissing(_)
-            | AccountsError::InvalidName(_)
-            | AccountsError::OverlappingHome { .. }
-            | AccountsError::UnsafePurge { .. }
-            | AccountsError::ShadowsCommand { .. }
-            | AccountsError::WrapperIsSelf { .. }
-            | AccountsError::InvalidJson { .. }
-            | AccountsError::CommandFailed { .. }
-            | AccountsError::ContextTool { .. } => Self::invalid(e.to_string()),
-        }
-    }
-}
-
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let i = *self.0;
@@ -266,14 +228,10 @@ mod tests {
     #[test]
     fn filesystem_errors_do_not_carry_paths() {
         let io = || std::io::Error::other("boom");
-        let errs = [
-            ApiError::from(so_agents::AgentError::Io {
-                path: "/secret/dir/AGENT.md".into(),
-                source: io(),
-            }),
-            ApiError::from(CoreError::io("/secret/dir/config.toml", io())),
-            ApiError::from(AccountsError::io("/secret/dir/acc.toml", io())),
-        ];
+        let errs = [ApiError::from(CoreError::io(
+            "/secret/dir/config.toml",
+            io(),
+        ))];
         for e in errs {
             assert_eq!(e.0.status, StatusCode::INTERNAL_SERVER_ERROR);
             assert!(!format!("{e:?}").contains("secret"), "{e:?}");

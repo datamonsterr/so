@@ -5,12 +5,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use chrono::{Duration, Utc};
 use serde::Deserialize;
-use so_accounts::{HostEnv, manage};
 use so_core::proto::{AccountView, AckResult, SignInState};
-use so_core::{AccountFile, Config, validate_account_name};
 use so_supervisor::harnesses_view;
-use so_supervisor::runs::display_argv;
-use so_supervisor::services::accounts::{FlagAction, apply_flag, flag_pools};
+use so_supervisor::services::accounts::{self as svc, AccountPatch, FlagAction};
 
 use crate::error::{ApiError, ApiResult};
 use crate::extract::{ApiJson, ApiQuery, OptionalJson};
@@ -21,44 +18,10 @@ use crate::types::{
     SignInMode, SignInProgress, SignInStart, SignInStatus,
 };
 
-fn host(st: &AppState) -> ApiResult<HostEnv> {
-    st.sup
-        .host
-        .clone()
-        .ok_or_else(|| ApiError::unavailable("the host environment (HOME) is not available"))
-}
-
-/// Rejects names that are not valid account names (path separators, `..`, ...) before they
-/// reach a file path.
-fn valid_name(name: &str) -> ApiResult<()> {
-    validate_account_name(name).map_err(|e| ApiError::invalid(e.to_string()))
-}
-
-fn load(st: &AppState, name: &str) -> ApiResult<AccountFile> {
-    valid_name(name)?;
-    let file = st.sup.paths.account_file(name);
-    if !file.exists() {
-        return Err(ApiError::not_found(format!("account `{name}` not found")));
-    }
-    AccountFile::load(&file)
-        .map_err(|e| ApiError::internal(format!("account `{name}` could not be loaded: {e}")))
-}
-
-fn view_of(st: &AppState, name: &str) -> ApiResult<AccountView> {
-    valid_name(name)?;
-    harnesses_view(&st.sup)
-        .map_err(ApiError::unavailable)?
-        .accounts
-        .into_iter()
-        .find(|a| a.name == name)
-        .ok_or_else(|| ApiError::not_found(format!("account `{name}` not found")))
-}
-
-/// Fresh view of `name`, also pushed to SSE clients.
-fn publish_view(st: &AppState, name: &str) -> ApiResult<AccountView> {
-    let v = view_of(st, name)?;
-    publish_account(&st.hub, &v);
-    Ok(v)
+/// Pushes a fresh [`AccountView`] to SSE clients and returns it.
+fn publish(st: &AppState, view: AccountView) -> AccountView {
+    publish_account(&st.hub, &view);
+    view
 }
 
 pub async fn list(State(st): State<AppState>) -> ApiResult<Json<Vec<AccountView>>> {
@@ -79,19 +42,8 @@ pub async fn add(
 ) -> ApiResult<(StatusCode, Json<AccountView>)> {
     let s = st.clone();
     s.blocking(move || {
-        valid_name(&b.name)?;
-        let cfg = Config::load(&st.sup.paths)?;
-        let host = host(&st)?;
-        manage::add(
-            &st.sup.paths,
-            &cfg,
-            &host,
-            b.harness,
-            &b.name,
-            b.home.as_deref(),
-        )?;
-        st.refresh_skill();
-        Ok((StatusCode::CREATED, Json(publish_view(&st, &b.name)?)))
+        let view = svc::add(&st.sup, b.harness, &b.name, b.home.as_deref())?;
+        Ok((StatusCode::CREATED, Json(publish(&st, view))))
     })
     .await
 }
@@ -102,12 +54,8 @@ pub async fn import(
 ) -> ApiResult<(StatusCode, Json<AccountView>)> {
     let s = st.clone();
     s.blocking(move || {
-        valid_name(&b.name)?;
-        let cfg = Config::load(&st.sup.paths)?;
-        let host = host(&st)?;
-        manage::import(&st.sup.paths, &cfg, &host, &b.name, b.harness, &b.home)?;
-        st.refresh_skill();
-        Ok((StatusCode::CREATED, Json(publish_view(&st, &b.name)?)))
+        let view = svc::import(&st.sup, b.harness, &b.name, &b.home)?;
+        Ok((StatusCode::CREATED, Json(publish(&st, view))))
     })
     .await
 }
@@ -115,13 +63,12 @@ pub async fn import(
 pub async fn scan(State(st): State<AppState>) -> ApiResult<Json<Vec<ImportCandidate>>> {
     let s = st.clone();
     s.blocking(move || {
-        let host = host(&st)?;
-        let found = so_accounts::scan_new(&st.sup.paths, &host)?;
+        let found = svc::scan(&st.sup)?;
         Ok(Json(
             found
                 .into_iter()
                 .map(|c| ImportCandidate {
-                    home: host.tildify(&c.home),
+                    home: c.home,
                     name: c.name,
                     harness: c.harness,
                 })
@@ -138,28 +85,17 @@ pub async fn patch(
 ) -> ApiResult<Json<AccountView>> {
     let s = st.clone();
     s.blocking(move || {
-        let mut a = load(&st, &name)?;
-        if let Some(cap) = b.cap {
-            a.cap = cap;
-        }
-        if let Some(p) = b.priority {
-            a.priority = p;
-        }
-        if let Some(e) = b.enabled {
-            if e && !a.enabled {
-                manage::check_single_agy(&st.sup.paths, &host(&st)?, &a.name, a.harness)?;
-            }
-            a.enabled = e;
-        }
-        if let Some(pools) = b.pools {
-            if pools.iter().any(|p| p.trim().is_empty()) {
-                return Err(ApiError::invalid("pool names must not be empty"));
-            }
-            a.pools = pools;
-        }
-        a.save(&st.sup.paths)?;
-        st.refresh_skill();
-        Ok(Json(publish_view(&st, &name)?))
+        let view = svc::patch(
+            &st.sup,
+            &name,
+            AccountPatch {
+                cap: b.cap,
+                priority: b.priority,
+                enabled: b.enabled,
+                pools: b.pools,
+            },
+        )?;
+        Ok(Json(publish(&st, view)))
     })
     .await
 }
@@ -177,10 +113,7 @@ pub async fn remove(
 ) -> ApiResult<Json<AckResult>> {
     let s = st.clone();
     s.blocking(move || {
-        valid_name(&name)?;
-        let cfg = Config::load(&st.sup.paths)?;
-        manage::remove(&st.sup.paths, &cfg, &host(&st)?, &name, q.purge)?;
-        st.refresh_skill();
+        svc::remove(&st.sup, &name, q.purge)?;
         Ok(Json(AckResult { ok: true }))
     })
     .await
@@ -193,15 +126,6 @@ pub async fn flag(
 ) -> ApiResult<Json<AccountView>> {
     let s = st.clone();
     s.blocking(move || {
-        let account = load(&st, &name)?;
-        if let Some(p) = &b.pool
-            && !account.pools.contains(p)
-        {
-            return Err(ApiError::invalid(format!(
-                "account `{name}` has no pool `{p}`"
-            )));
-        }
-        let pools = flag_pools(&account, b.pool.as_deref());
         let action = if b.clear {
             FlagAction::Clear
         } else {
@@ -217,9 +141,14 @@ pub async fn flag(
                 }
             }
         };
-        apply_flag(&st.sup.store, &name, &pools, action, b.reason.as_deref())
-            .map_err(ApiError::from)?;
-        Ok(Json(publish_view(&st, &name)?))
+        let view = svc::flag(
+            &st.sup,
+            &name,
+            b.pool.as_deref(),
+            action,
+            b.reason.as_deref(),
+        )?;
+        Ok(Json(publish(&st, view)))
     })
     .await
 }
@@ -233,19 +162,9 @@ pub async fn login_start(
 ) -> ApiResult<Json<SignInStart>> {
     let s = st.clone();
     s.blocking(move || {
-        let account = load(&st, &name)?;
-        let plan = manage::login_command(&account, &host(&st)?, false)?;
-        // `env` makes each K=V a regular argument, so quoting the entire assignment
-        // preserves both shell safety and environment-assignment semantics.
-        let mut argv = Vec::new();
-        if !plan.env.is_empty() {
-            argv.push("env".to_string());
-            argv.extend(plan.env.iter().map(|(k, v)| format!("{k}={v}")));
-        }
-        argv.extend(plan.argv);
-        let command = display_argv(&argv);
+        let plan = svc::login_command(&st.sup, &name)?;
         Ok(Json(SignInStart::Manual {
-            command,
+            command: plan.command,
             cwd: None,
             note: plan.note,
         }))
@@ -260,7 +179,7 @@ pub async fn login_status(
 ) -> ApiResult<Json<SignInStatus>> {
     let s = st.clone();
     s.blocking(move || {
-        let view = view_of(&st, &name)?;
+        let view = svc::view_of(&st.sup, &name)?;
         let (state, message) = match view.signed_in {
             SignInState::SignedIn => (SignInProgress::Done, None),
             SignInState::SignedOut => (SignInProgress::Pending, None),

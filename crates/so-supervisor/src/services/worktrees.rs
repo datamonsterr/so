@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use so_core::{Event, EventType, new_id};
 use so_store::{RunRow, SessionFilter, Store};
@@ -78,6 +80,103 @@ pub fn prune_one(
     // Nothing left to resume in: drop the run's checks and resume intent too.
     let _ = store.delete_run_meta(&run.id);
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorktreeView {
+    pub path: String,
+    pub branch: Option<String>,
+    pub run_id: String,
+    pub size_bytes: u64,
+    /// The run is finished but its worktree is still on disk.
+    pub orphaned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PruneResult {
+    /// Ids of the runs whose worktrees were (or, with `dry_run`, would be) removed.
+    pub removed: Vec<String>,
+    /// Requested `ids` that were not pruned: unknown, not finished, no worktree on disk, or failed.
+    pub skipped: Vec<String>,
+}
+
+/// Size of a directory tree, without following symlinks; bounded.
+fn dir_size(path: &Path) -> u64 {
+    let (mut total, mut stack, mut seen) = (0u64, vec![path.to_path_buf()], 0usize);
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > 200_000 {
+                return total;
+            }
+            let Ok(md) = e.metadata() else { continue };
+            if md.is_dir() {
+                stack.push(e.path());
+            } else if md.is_file() {
+                total += md.len();
+            }
+        }
+    }
+    total
+}
+
+/// Lists all existing run worktrees on disk with their size and orphan status.
+pub fn list_worktrees(store: &Store) -> so_store::Result<Vec<WorktreeView>> {
+    let rows = runs_with_worktree(store)?;
+    Ok(rows
+        .iter()
+        .filter(|r| exists(r))
+        .map(|r| {
+            let path = r.worktree_path.clone().unwrap_or_default();
+            WorktreeView {
+                size_bytes: dir_size(Path::new(&path)),
+                path,
+                branch: r.branch.clone(),
+                run_id: r.id.clone(),
+                orphaned: r.state.is_terminal(),
+            }
+        })
+        .collect())
+}
+
+/// Prunes orphaned worktrees (all, or filtered to `ids`), optionally as a dry run.
+pub fn prune_worktrees(
+    store: &Store,
+    ids: Option<&[String]>,
+    dry_run: bool,
+    keep_target_dirs: bool,
+) -> so_store::Result<PruneResult> {
+    let mut targets = prune_targets(runs_with_worktree(store)?);
+    let mut skipped = Vec::new();
+    if let Some(ids) = ids {
+        // Only what the caller confirmed, and only if it is still prunable now.
+        targets.retain(|(run, _)| ids.contains(&run.id));
+        skipped = ids
+            .iter()
+            .filter(|id| !targets.iter().any(|(r, _)| &r.id == *id))
+            .cloned()
+            .collect();
+    }
+    let mut removed = Vec::new();
+    for (run, c) in &targets {
+        if dry_run {
+            removed.push(run.id.clone());
+        } else {
+            match prune_one(store, run, c, keep_target_dirs) {
+                Ok(()) => removed.push(run.id.clone()),
+                Err(e) => {
+                    tracing::warn!(path = %c.path.display(), "could not prune: {e}");
+                    if ids.is_some() {
+                        skipped.push(run.id.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(PruneResult { removed, skipped })
 }
 
 #[cfg(test)]

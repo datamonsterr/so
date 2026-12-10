@@ -20,12 +20,11 @@ pub fn agents_view(cwd: &Path, paths: &Paths) -> AgentsView {
     for (path, msg) in &d.problems {
         tracing::warn!(path = %path.display(), "skipped agent: {}", msg.lines().next().unwrap_or_default());
     }
-    let link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());
     AgentsView {
         agents: d
             .agents
             .iter()
-            .filter(|a| !(link(&a.file) || a.dir.as_deref().is_some_and(link)))
+            .filter(|a| !crate::services::agents::is_symlinked(&a.file, a.dir.as_deref()))
             .map(|a| AgentView {
                 name: a.name.clone(),
                 description: a.description.clone(),

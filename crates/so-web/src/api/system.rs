@@ -1,18 +1,20 @@
 //! Status, dashboard, usage, doctor, harnesses, routing log, config, levels and worktrees.
 
-use std::path::Path;
-
 use axum::Json;
 use axum::extract::State;
 use chrono::{Duration, Utc};
 use serde::Deserialize;
 use serde_json::Value;
+use so_core::EventType;
 use so_core::proto::{AccountView, HarnessesView};
-use so_core::{Config, EventType, Platform};
 use so_store::EventQuery;
 use so_supervisor::doctor::{DoctorReport, run_checks};
 use so_supervisor::harnesses_view;
+use so_supervisor::services::config::{
+    ConfigSnapshot, LevelsSnapshot, get_config, get_levels, patch_config, put_levels,
+};
 use so_supervisor::services::decider::KeySource;
+use so_supervisor::services::insights::load_insights_report;
 use so_supervisor::services::worktrees as wt;
 
 use super::{redact_event, runs_view_public};
@@ -177,103 +179,42 @@ pub async fn routing_insights(
     State(st): State<AppState>,
 ) -> ApiResult<Json<so_supervisor::services::insights::InsightsReport>> {
     let s = st.clone();
-    st.blocking(move || {
-        let config = Config::load(&s.sup.paths)?;
-        let catalog = so_router::Catalog::load(&s.sup.paths).map_err(|e| {
-            tracing::warn!("model catalog unreadable: {e}");
-            ApiError::internal("the model catalog could not be read")
-        })?;
-        // Read history on a short-lived read-only connection so the supervisor's shared
-        // store stays free; fall back to it when the state DB file cannot be opened.
-        let db = s.sup.paths.state_db();
-        let ro = if db.exists() {
-            so_store::Store::open_read_only(&db).ok()
-        } else {
-            None
-        };
-        let store = ro.as_ref().unwrap_or(&s.sup.store);
-        Ok(Json(so_supervisor::services::insights::insights_report(
-            store,
-            &config,
-            &catalog,
-            Utc::now(),
-        )?))
-    })
-    .await
+    st.blocking(move || Ok(Json(load_insights_report(&s.sup, Utc::now())?)))
+        .await
 }
 
 // ------------------------------------------------------------------ config
 
-fn restart_required(st: &AppState, disk: &Config) -> bool {
-    *disk != st.sup.config
-}
-
-fn secret_sources(cfg: &Config) -> (SecretSource, SecretSource) {
-    let ui = SecretSource {
-        source: if cfg.ui.token.is_some() {
+fn to_config_view(snap: ConfigSnapshot) -> ConfigView {
+    let ui_token = SecretSource {
+        source: if snap.ui_token_set {
             SecretOrigin::File
         } else {
             SecretOrigin::Unset
         },
         name: None,
     };
-    let decider_key =
-        so_supervisor::services::decider::key_view(&cfg.router.jev, &so_router::jev::process_env);
-    let key = SecretSource {
-        source: match decider_key.source {
+    let openrouter_key = SecretSource {
+        source: match snap.decider_key.source {
             KeySource::Env => SecretOrigin::Env,
             KeySource::File => SecretOrigin::File,
             KeySource::Unset => SecretOrigin::Unset,
         },
-        name: decider_key.name,
+        name: snap.decider_key.name,
     };
-    (ui, key)
-}
-
-fn config_view(st: &AppState) -> ApiResult<ConfigView> {
-    let disk = Config::load(&st.sup.paths)?;
-    let (ui_token, openrouter_key) = secret_sources(&disk);
-    let restart_required = restart_required(st, &disk);
-    let mut config = disk;
-    config.ui.token = None;
-    Ok(ConfigView {
-        config,
+    ConfigView {
+        config: snap.config,
         ui_token,
         openrouter_key,
-        platform: match Platform::current() {
-            Platform::MacOs => "macos",
-            Platform::Linux => "linux",
-        }
-        .to_string(),
-        restart_required,
-    })
+        platform: snap.platform.to_string(),
+        restart_required: snap.restart_required,
+    }
 }
 
 pub async fn config_get(State(st): State<AppState>) -> ApiResult<Json<ConfigView>> {
     let s = st.clone();
-    st.blocking(move || Ok(Json(config_view(&s)?))).await
-}
-
-fn flatten(prefix: &str, v: &Value, out: &mut Vec<(String, Value)>) {
-    match v {
-        Value::Object(o) => {
-            for (k, v) in o {
-                let key = if prefix.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{prefix}.{k}")
-                };
-                flatten(&key, v, out);
-            }
-        }
-        other => out.push((prefix.to_string(), other.clone())),
-    }
-}
-
-/// A JSON leaf as the TOML text `Config::set` reads.
-fn toml_text(key: &str, v: &Value) -> ApiResult<String> {
-    let t = toml::Value::try_from(v).map_err(|e| ApiError::invalid(format!("`{key}`: {e}")))?;
-    Ok(t.to_string())
+    st.blocking(move || Ok(Json(to_config_view(get_config(&s.sup)?))))
+        .await
 }
 
 /// `PATCH /config`: a partial config object; every leaf is a dotted key like `config set`.
@@ -281,45 +222,23 @@ pub async fn config_patch(
     State(st): State<AppState>,
     ApiJson(body): ApiJson<Value>,
 ) -> ApiResult<Json<ConfigView>> {
-    if !body.is_object() {
-        return Err(ApiError::invalid("expected a JSON object"));
-    }
     let s = st.clone();
-    st.blocking(move || {
-        let _guard = so_supervisor::services::config_write_lock();
-        let mut leaves = Vec::new();
-        flatten("", &body, &mut leaves);
-        let mut trial = Config::load(&s.sup.paths)?;
-        let mut sets = Vec::new();
-        for (key, v) in leaves {
-            if key == "ui.token" {
-                return Err(ApiError::invalid("ui.token cannot be set over the API"));
-            }
-            let text = toml_text(&key, &v)?;
-            trial.set(&key, &text)?;
-            sets.push((key, text));
-        }
-        let entries: Vec<(&str, &str)> =
-            sets.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        Config::set_many_in_file(&s.sup.paths, &entries)?;
-        s.refresh_skill();
-        Ok(Json(config_view(&s)?))
-    })
-    .await
+    st.blocking(move || Ok(Json(to_config_view(patch_config(&s.sup, body)?))))
+        .await
 }
 
-fn levels_view(st: &AppState) -> ApiResult<LevelsView> {
-    let disk = Config::load(&st.sup.paths)?;
-    Ok(LevelsView {
-        restart_required: restart_required(st, &disk),
-        levels: disk.router.levels,
-        routing_instruction: disk.router.instruction,
-    })
+fn to_levels_view(snap: LevelsSnapshot) -> LevelsView {
+    LevelsView {
+        restart_required: snap.restart_required,
+        levels: snap.levels,
+        routing_instruction: snap.routing_instruction,
+    }
 }
 
 pub async fn levels_get(State(st): State<AppState>) -> ApiResult<Json<LevelsView>> {
     let s = st.clone();
-    st.blocking(move || Ok(Json(levels_view(&s)?))).await
+    st.blocking(move || Ok(Json(to_levels_view(get_levels(&s.sup)?))))
+        .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -335,112 +254,29 @@ pub async fn levels_put(
     State(st): State<AppState>,
     ApiJson(b): ApiJson<LevelsBody>,
 ) -> ApiResult<Json<LevelsView>> {
-    if b.levels.is_empty() {
-        // `[]` would leave nothing routable and does not bring back the default tiers.
-        return Err(ApiError::invalid("needs at least one level"));
-    }
     let s = st.clone();
     st.blocking(move || {
-        let _guard = so_supervisor::services::config_write_lock();
-        let levels = toml::Value::try_from(&b.levels)
-            .map_err(ApiError::internal)?
-            .to_string();
-        let instruction = toml::Value::String(b.routing_instruction).to_string();
-        Config::set_many_in_file(
-            &s.sup.paths,
-            &[
-                ("router.levels", levels.as_str()),
-                ("router.instruction", instruction.as_str()),
-            ],
-        )?;
-        s.refresh_skill();
-        Ok(Json(levels_view(&s)?))
+        Ok(Json(to_levels_view(put_levels(
+            &s.sup,
+            b.levels,
+            b.routing_instruction,
+        )?)))
     })
     .await
 }
 
 // --------------------------------------------------------------- worktrees
 
-/// Size of a directory tree, without following symlinks; bounded.
-fn dir_size(path: &Path) -> u64 {
-    let (mut total, mut stack, mut seen) = (0u64, vec![path.to_path_buf()], 0usize);
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            seen += 1;
-            if seen > 200_000 {
-                return total;
-            }
-            let Ok(md) = e.metadata() else { continue };
-            if md.is_dir() {
-                stack.push(e.path());
-            } else if md.is_file() {
-                total += md.len();
-            }
-        }
-    }
-    total
-}
-
 pub async fn worktrees_list(State(st): State<AppState>) -> ApiResult<Json<Vec<WorktreeView>>> {
-    st.db(|s| {
-        let rows = wt::runs_with_worktree(s)?;
-        Ok(rows
-            .iter()
-            .filter(|r| wt::exists(r))
-            .map(|r| {
-                let path = r.worktree_path.clone().unwrap_or_default();
-                WorktreeView {
-                    size_bytes: dir_size(Path::new(&path)),
-                    path,
-                    branch: r.branch.clone(),
-                    run_id: r.id.clone(),
-                    orphaned: r.state.is_terminal(),
-                }
-            })
-            .collect())
-    })
-    .await
-    .map(Json)
+    st.db(wt::list_worktrees).await.map(Json)
 }
 
 pub async fn worktrees_prune(
     State(st): State<AppState>,
     OptionalJson(b): OptionalJson<PruneRequest>,
 ) -> ApiResult<Json<PruneResult>> {
-    let store = st.sup.store.clone();
     let keep_target_dirs = st.sup.config.worktrees.keep_target_dirs;
-    st.blocking(move || {
-        let mut targets = wt::prune_targets(wt::runs_with_worktree(&store)?);
-        let mut skipped = Vec::new();
-        if let Some(ids) = &b.ids {
-            // Only what the caller confirmed, and only if it is still prunable now.
-            targets.retain(|(run, _)| ids.contains(&run.id));
-            skipped = ids
-                .iter()
-                .filter(|id| !targets.iter().any(|(r, _)| &r.id == *id))
-                .cloned()
-                .collect();
-        }
-        let mut removed = Vec::new();
-        for (run, c) in &targets {
-            if b.dry_run {
-                removed.push(run.id.clone());
-            } else {
-                match wt::prune_one(&store, run, c, keep_target_dirs) {
-                    Ok(()) => removed.push(run.id.clone()),
-                    Err(e) => {
-                        tracing::warn!(path = %c.path.display(), "could not prune: {e}");
-                        if b.ids.is_some() {
-                            skipped.push(run.id.clone());
-                        }
-                    }
-                }
-            }
-        }
-        Ok(Json(PruneResult { removed, skipped }))
-    })
-    .await
+    st.db(move |s| wt::prune_worktrees(s, b.ids.as_deref(), b.dry_run, keep_target_dirs))
+        .await
+        .map(Json)
 }
