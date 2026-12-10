@@ -119,6 +119,14 @@ _Avoid_: Level scorecard
 A deterministic proposed change to the full level configuration, with a stable id, rationale and diff, validated before it is offered.
 _Avoid_: Recommendation
 
+**Advisor run**:
+A short, read-only internal run on the highest level's model (or `[advisor] model`) that the supervisor starts when a run needs help. Its answer, the hint, is delivered to the stuck run, which keeps its own model.
+_Avoid_: Helper, escalation (escalation hands the problem to the parent)
+
+**Consult**:
+One request for an advisor run's hint, with the consult packet (brief, trigger, recent activity, diff, failing output). A run gets at most `advisor.max_consults`.
+_Avoid_: Advice call, hint request
+
 **bad outcome**:
 A rejected or failed run, or a run that escalated or failed over.
 _Avoid_: Unsuccessful outcome

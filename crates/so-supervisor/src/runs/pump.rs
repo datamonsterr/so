@@ -17,6 +17,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use so_core::{MessageKind, RunState};
 
 use super::RunManager;
+use super::advisor::Trigger;
 use super::lifecycle::{Limit, Outcome, excerpt};
 use super::review::Gate;
 
@@ -48,6 +49,8 @@ enum Stage {
     #[default]
     Active,
     Stalled,
+    /// Unanswered nudges: an advisor consult is under way (ADR-0018).
+    Advising,
     Escalated,
 }
 
@@ -64,6 +67,8 @@ struct State {
     stderr_tail: std::collections::VecDeque<String>,
     stage: Stage,
     nudges: u32,
+    /// The stall consult: `true` once its hint was sent, `false` when it failed.
+    advice: Option<tokio::sync::oneshot::Receiver<bool>>,
     /// When the harness last said the window it ran out of resets.
     reset: Option<chrono::DateTime<Utc>>,
     /// Times the review checks failed and were sent back to the run.
@@ -313,23 +318,79 @@ impl RunManager {
                 self.nudge(pc, st, control).await;
             }
             Stage::Stalled if st.nudges < MAX_NUDGES => self.nudge(pc, st, control).await,
-            Stage::Stalled => {
-                if !self
-                    .move_state(
-                        &pc.run_id,
-                        RunState::Stalled,
-                        RunState::Escalated,
-                        "no reply to nudges",
-                    )
-                    .await
-                {
+            Stage::Stalled if st.advice.is_none() => {
+                st.stage = Stage::Advising;
+                st.advice = Some(self.advise_stalled(pc, control, idle_ms));
+            }
+            Stage::Advising => {
+                let delivered = match st.advice.as_mut().map(|rx| rx.try_recv()) {
+                    Some(Err(tokio::sync::oneshot::error::TryRecvError::Empty)) => return,
+                    Some(Ok(sent)) => sent,
+                    _ => false,
+                };
+                // A hint gets one more stall window to take effect; a failed consult
+                // escalates now.
+                st.stage = Stage::Stalled;
+                if delivered {
                     return;
                 }
-                st.stage = Stage::Escalated;
-                self.escalated(pc).await;
+                self.escalate_stalled(pc, st).await;
             }
+            Stage::Stalled => self.escalate_stalled(pc, st).await,
             Stage::Escalated => {}
         }
+    }
+
+    /// Consults the advisor for a run that ignored its nudges and sends it the hint.
+    fn advise_stalled(
+        &self,
+        pc: &PumpCtx,
+        control: &RunControl,
+        idle_ms: u64,
+    ) -> tokio::sync::oneshot::Receiver<bool> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (mgr, control) = (self.clone(), control.clone());
+        let (run_id, session_id) = (pc.run_id.clone(), pc.session_id.clone());
+        tokio::spawn(async move {
+            let detail =
+                format!("No output for {idle_ms} ms and no reply to {MAX_NUDGES} status nudges.");
+            let sent = match mgr.consult(&run_id, Trigger::Stall, &detail).await {
+                Ok(hint) => {
+                    let text = format!("Advisor hint: {hint}");
+                    let ok = control.send(&text).await.is_ok();
+                    let _ = mgr
+                        .store_message(
+                            &session_id,
+                            None,
+                            Some(&run_id),
+                            MessageKind::Nudge,
+                            &text,
+                            true,
+                        )
+                        .await;
+                    ok
+                }
+                Err(_) => false,
+            };
+            let _ = tx.send(sent);
+        });
+        rx
+    }
+
+    async fn escalate_stalled(&self, pc: &PumpCtx, st: &mut State) {
+        if !self
+            .move_state(
+                &pc.run_id,
+                RunState::Stalled,
+                RunState::Escalated,
+                "no reply to nudges",
+            )
+            .await
+        {
+            return;
+        }
+        st.stage = Stage::Escalated;
+        self.escalated(pc).await;
     }
 
     async fn nudge(&self, pc: &PumpCtx, st: &mut State, control: &RunControl) {
@@ -394,7 +455,7 @@ impl RunManager {
     /// A harness event after a stall: back to `running`.
     async fn recover(&self, pc: &PumpCtx, st: &mut State) {
         let from = match st.stage {
-            Stage::Stalled => RunState::Stalled,
+            Stage::Stalled | Stage::Advising => RunState::Stalled,
             Stage::Escalated => RunState::Escalated,
             Stage::Active => return,
         };
@@ -402,6 +463,7 @@ impl RunManager {
             .await;
         st.stage = Stage::Active;
         st.nudges = 0;
+        st.advice = None;
         st.stderr_tail.clear();
     }
 
@@ -448,8 +510,21 @@ impl RunManager {
                 match self.prepare_resume_after_death(pc).await {
                     Ok(row) => {
                         // Resumed on another task: `go_live` starts a pump, and a pump
-                        // that awaited it would be a future containing itself.
-                        self.request_resume(row, RESUME_AFTER_DEATH);
+                        // that awaited it would be a future containing itself. The advisor
+                        // gets a look first; without a hint the resume goes ahead as is.
+                        let mut detail = text.clone();
+                        for line in &st.stderr_tail {
+                            detail.push('\n');
+                            detail.push_str(line);
+                        }
+                        let mgr = self.clone();
+                        tokio::spawn(async move {
+                            let prompt = match mgr.consult(&row.id, Trigger::Error, &detail).await {
+                                Ok(hint) => format!("{RESUME_AFTER_DEATH}\n\nAdvisor hint: {hint}"),
+                                Err(_) => RESUME_AFTER_DEATH.to_string(),
+                            };
+                            mgr.request_resume(row, &prompt);
+                        });
                         return;
                     }
                     Err(why) => {

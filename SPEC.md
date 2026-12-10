@@ -297,6 +297,19 @@ When a run is `stalled`:
 2. Up to 3 nudges are sent, `stall_ms` apart.
 3. After that the run is `escalated`: the parent gets a message, the UI highlights the run, and a notification fires.
 
+### 7.6.1 Advisor
+
+A run that needs help gets a hint from an **advisor run** ([ADR-0018](docs/adr/0018-advisor-consults-top-level-model.md), config `[advisor]`). The advisor is an internal run named `advisor: <run name>`, a child of the stuck run, in the stuck run's worktree (`isolation: none`), told to stay read-only, with a prose result and `advisor.timeout`. Its model is `advisor.model`, or the first model of the highest level (by `max`) that starts; routing and reserved accounts apply as for any run. Advisor runs cannot consult an advisor.
+
+Triggers, each counted against `advisor.max_consults` per run (a failed consult counts too):
+- **Stall**: after the 3rd unanswered nudge the run stays `stalled`, the advisor is consulted, and its hint is sent as an `Advisor hint: …` nudge. Still no event one `stall_ms` later, or the consult failed: `escalated` as above.
+- **Checks**: when failed checks reach `advisor.check_trigger_after` attempts and attempts remain, the hint is appended to the check-failure message.
+- **Rejected**: on the `advisor.reject_trigger`-th `reject_run` the feedback is sent at once; the hint follows as a message when it arrives.
+- **Error**: a process that died is resumed once after a consult, with the hint in the resume prompt.
+- **Asked**: the child tool `ask_advisor(question)` blocks (state `waiting`) and returns `{hint}`, or an error when the advisor is disabled, has no model or the consults are used up.
+
+Each consult emits `advisor_requested{trigger, detail}` and then `advisor_answered{advisor_run, chars}` or `advisor_failed{advisor_run?, reason}`, and the parent gets a one-line message. Without an answer the behaviour is as if there were no advisor.
+
 A run whose process died unexpectedly is resumed once from its native session, if the harness supports resume. Otherwise it is marked `failed`.
 
 ### 7.7 Limits
@@ -580,6 +593,7 @@ Every observable fact is appended to `events(id, session_id, run_id, ts, type, d
 - Usage: `usage{input_tokens, output_tokens, cost?, rate_limits?}`
 - Join: `user_joined`, `user_left`, `join_command_issued`
 - Stalls: `stall_detected`, `nudge_sent`, `escalated`
+- Advisor: `advisor_requested{trigger, detail}`, `advisor_answered{advisor_run, chars}`, `advisor_failed{advisor_run?, reason}`
 - Worktree and review: `worktree_created{path, branch}`, `worktree_removed`, `check_result{name, ok}`, `review_accepted`, `review_rejected`
 
 Full transcripts are stored as files under `runs/<run_id>/transcript.jsonl`, in normalised form plus the raw harness lines. Events refer to them by offset.

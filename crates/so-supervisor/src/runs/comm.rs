@@ -3,12 +3,14 @@
 use chrono::Utc;
 use serde_json::json;
 use so_core::proto::{
-    AckResult, AskParentParams, AskParentResult, INVALID_PARAMS, INVALID_REQUEST, MessageView,
-    ReadMessagesResult, ReportProgressParams, SendMessageParams, UNAVAILABLE,
+    AckResult, AskAdvisorParams, AskAdvisorResult, AskParentParams, AskParentResult,
+    INVALID_PARAMS, INVALID_REQUEST, MessageView, ReadMessagesResult, ReportProgressParams,
+    SendMessageParams, UNAVAILABLE,
 };
 use so_core::{EventType, MessageKind, RunState, new_id};
 use so_store::{MessageRow, RunRow};
 
+use super::advisor::Trigger;
 use super::lifecycle::excerpt;
 use super::{LockKind, R, RunManager, lock, rpc};
 use crate::dispatch::ConnCtx;
@@ -343,6 +345,34 @@ impl RunManager {
         Ok(AckResult { ok: true })
     }
 
+    /// Stores the advisor's hint as a message to `run_id` and delivers it like `send_message`.
+    pub(crate) async fn send_advisor_hint(&self, run_id: &str, hint: &str) {
+        let Ok(row) = self.resolve_run(run_id).await else {
+            return;
+        };
+        // An accepted, failed or cancelled run is done with; a hint must not resume it.
+        if row.state.is_terminal() {
+            return;
+        }
+        let text = format!("Advisor hint: {hint}");
+        let Ok(msg) = self
+            .store_message(
+                &row.session_id,
+                None,
+                Some(&row.id),
+                MessageKind::Message,
+                &text,
+                false,
+            )
+            .await
+        else {
+            return;
+        };
+        if let Err(e) = self.deliver(&row, &msg, "advisor").await {
+            tracing::debug!(run_id, error = %e.message, "could not deliver the advisor hint");
+        }
+    }
+
     async fn deliver(&self, row: &RunRow, msg: &MessageRow, actor: &'static str) -> R<()> {
         match row.state {
             RunState::Queued | RunState::Starting => Ok(()),
@@ -475,6 +505,21 @@ impl RunManager {
 
     /// `ask_parent`: the run is `waiting` until the parent answers
     /// (`send_message` kind `answer`) or `runs.ask_timeout` passes.
+    /// `ask_advisor`: a run asks the advisor for a hint and blocks until it answers.
+    pub async fn ask_advisor(&self, ctx: &ConnCtx, p: AskAdvisorParams) -> R<AskAdvisorResult> {
+        let run_id = Self::caller_run(ctx, "ask_advisor")?;
+        let row = self.resolve_run(&run_id).await?;
+        Self::same_session(ctx, &row)?;
+        if p.question.trim().is_empty() || p.question.chars().count() > 4000 {
+            return Err(rpc(INVALID_PARAMS, "question must be 1 to 4000 characters"));
+        }
+        let guard = self.begin_wait(&row.id, false).await;
+        let out = self.consult(&row.id, Trigger::Asked, &p.question).await;
+        guard.end().await;
+        out.map(|hint| AskAdvisorResult { hint })
+            .map_err(|e| rpc(UNAVAILABLE, e))
+    }
+
     pub async fn ask_parent(&self, ctx: &ConnCtx, p: AskParentParams) -> R<AskParentResult> {
         let run_id = Self::caller_run(ctx, "ask_parent")?;
         let row = self.resolve_run(&run_id).await?;

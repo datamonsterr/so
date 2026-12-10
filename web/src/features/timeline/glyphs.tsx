@@ -29,6 +29,12 @@ function Shape({ kind, ok }: { kind: MarkerKind; ok?: boolean }) {
       return ok === false ? <path {...STROKE} d="M3.6 3.6 L8.4 8.4 M8.4 3.6 L3.6 8.4" /> : <path {...STROKE} d="M3 6.2 L5.2 8.4 L9 3.8" />
     case 'review':
       return <path {...STROKE} fill={ok === false ? 'none' : 'var(--foreground)'} d="M4 2.5 V9.8 M4 2.8 H9 L7.5 4.8 L9 6.8 H4" />
+    case 'advisor':
+      return (
+        <g {...STROKE} fill={ok === false ? 'none' : 'var(--foreground)'}>
+          <circle cx="6" cy="6" r="3.6" />
+        </g>
+      )
     case 'join':
       return (
         <g {...STROKE}>

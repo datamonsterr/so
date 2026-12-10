@@ -4,6 +4,7 @@
 //! `lifecycle` (start, finish, cancel, worktree cleanup), `view` (read models and waiting),
 //! `reconcile` (take over runs after a restart) and `events` (store and fan out events).
 
+mod advisor;
 mod agent;
 pub(crate) mod ci_summary;
 pub(crate) mod clairic;

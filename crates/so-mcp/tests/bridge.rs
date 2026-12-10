@@ -213,8 +213,14 @@ async fn server_info_and_tool_counts() {
 
     let f = fixture(true).await;
     let tools = f.client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 16);
-    for n in ["report_progress", "ask_parent", "spawn_agent", "fork_agent"] {
+    assert_eq!(tools.len(), 17);
+    for n in [
+        "report_progress",
+        "ask_parent",
+        "ask_advisor",
+        "spawn_agent",
+        "fork_agent",
+    ] {
         assert!(tools.iter().any(|t| t.name == n), "missing {n}");
     }
     f.sup.shutdown().await;

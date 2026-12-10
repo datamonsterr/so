@@ -23,6 +23,7 @@ pub fn child_instructions(
          - Your run id is {run_id}. Your depth is {depth}. Your parent is {parent}.\n\
          - Never wait for a person. Nobody is watching this session.\n\
          - Use the ask_parent tool for decisions and blockers.\n\
+         - Stuck after a real attempt? ask_advisor gives a hint from a stronger model.\n\
          - Call report_progress(step, status) at each step of your work.\n"
     );
     if output_schema.is_some() || prose_result {
@@ -65,6 +66,7 @@ mod tests {
             "run p0",
             "Never wait for a person",
             "ask_parent",
+            "ask_advisor",
             "report_progress(step, status)",
             "JSON Schema",
             "may call spawn_agent",

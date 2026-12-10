@@ -249,6 +249,19 @@ Settings for the fail-open Cloudflare Workers AI ("Clairic") client that extract
 | `min_confidence` | `0.7` | Minimum confidence (`0.0` to `1.0`) to keep an extracted answer |
 | `max_log_bytes` | `24000` | Maximum trailing bytes of the CI log sent in `state` |
 
+### `[advisor]`
+
+When a run needs help, a short read-only **advisor run** on the highest level's model reads a consult packet (brief, trigger, recent activity, diff) and the stuck run gets its hint ([ADR-0018](../adr/0018-advisor-consults-top-level-model.md)).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Master switch |
+| `model` | unset | Model ref for advisor runs. Unset: the models of the level with the highest `max`, in order. A top level with only a `tier` and no `model` set means no advisor |
+| `max_consults` | `2` | Consults per run, failed ones included (0 to 10). Then the usual escalation applies |
+| `check_trigger_after` | `1` | Consult when checks have failed this many times and attempts remain |
+| `reject_trigger` | `2` | Consult on this many-th `reject_run` |
+| `timeout` | `"10m"` | Time box for one advisor run (at least `30s`) |
+
 ### Removed: choices table
 
 The old top-level choices table, and a `choices = [...]` list on a level, are no longer read. The config fails to load with this message: `[[choices]] is no longer read: list models on each [[router.levels]] entry as harness/model/effort, e.g. models = ["codex/gpt-6.1-sol/high"] (docs/guide/routing.md)`. Move each entry to a model ref on the level, as described in [routing](routing.md#migrating-from-the-choices-table).

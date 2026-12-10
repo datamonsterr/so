@@ -49,6 +49,8 @@ pub const METHOD_WORKFLOW_STATUS: &str = "workflow_status";
 pub const METHOD_CANCEL_WORKFLOW: &str = "cancel_workflow";
 pub const METHOD_REPORT_PROGRESS: &str = "report_progress";
 pub const METHOD_ASK_PARENT: &str = "ask_parent";
+/// A run asks the advisor (the top level's model) for a hint (ADR-0018).
+pub const METHOD_ASK_ADVISOR: &str = "ask_advisor";
 /// Returns the command a person runs to join a run (CLI `join`).
 pub const METHOD_JOIN_RUN: &str = "join_run";
 /// Reads the decider settings (inspect connections only).
@@ -910,6 +912,18 @@ pub struct ReportProgressParams {
     pub status: String,
     #[serde(default)]
     pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AskAdvisorParams {
+    /// What you tried and where you are stuck (at most 4000 characters).
+    pub question: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AskAdvisorResult {
+    pub hint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

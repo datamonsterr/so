@@ -21,6 +21,7 @@ const GROUP_OF: Record<EventType, EventGroup> = {
   message_sent: 'messages', question_asked: 'messages', question_answered: 'messages', user_joined: 'messages',
   user_left: 'messages', join_command_issued: 'messages',
   stall_detected: 'stalls', nudge_sent: 'stalls', escalated: 'stalls',
+  advisor_requested: 'stalls', advisor_answered: 'stalls', advisor_failed: 'stalls',
 }
 export const groupOf = (t: EventType): EventGroup => GROUP_OF[t]
 

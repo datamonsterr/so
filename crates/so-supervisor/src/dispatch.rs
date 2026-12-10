@@ -125,6 +125,15 @@ impl ConnCtx {
         if self.via_ui { "ui" } else { "orchestrator" }
     }
 
+    /// A context the supervisor acts with on its own behalf in `session_id` (advisor runs);
+    /// the caller sets `run_id` and `depth`.
+    pub(crate) fn internal(session_id: &str) -> Self {
+        Self {
+            via_ui: false,
+            ..Self::acting_in(session_id)
+        }
+    }
+
     pub fn acting_in(session_id: &str) -> Self {
         let (tx, _rx) = mpsc::channel(1);
         let (closed_tx, closed) = watch::channel(false);

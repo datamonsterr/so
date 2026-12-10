@@ -155,6 +155,12 @@ export function applyCore(m: TimelineModel, l: RunLane, ev: Event, ms: number) {
     case 'nudge_sent':
       l.markers.push({ kind: 'nudge', runId: l.runId, at: ms, label: 'Nudge sent' })
       break
+    case 'advisor_answered':
+    case 'advisor_failed': {
+      const ok = ev.type === 'advisor_answered'
+      l.markers.push({ kind: 'advisor', runId: l.runId, at: ms, ok, label: ok ? 'Advisor hint' : `Advisor failed: ${str(d, 'reason') ?? ''}` })
+      break
+    }
     case 'escalated':
       l.markers.push({ kind: 'escalated', runId: l.runId, at: ms, label: str(d, 'reason') ? `Escalated: ${str(d, 'reason')}` : 'Escalated' })
       break
