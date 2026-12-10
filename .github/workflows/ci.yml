@@ -4,6 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+    paths-ignore:
+      - "docs/adr/**"
+      - "docs/plans/**"
+      - "CHANGELOG.md"
+      - ".claude/**"
+      - ".so/**"
+      - ".agents/**"
+      - ".otherskill/**"
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
@@ -57,10 +65,13 @@ jobs:
         run: shellcheck install.sh scripts/*.sh scripts/ci/*.sh
       - name: check-readme
         run: scripts/check-readme.sh
-      - name: release job graph (host must not run unless every gate passed)
+      - name: check-policy
         run: |
           python3 -m pip install --quiet pyyaml==6.0.3
-          python3 scripts/test-release-gate.py
+          python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+          python3 scripts/ci/check-policy.py
+      - name: release job graph (host must not run unless every gate passed)
+        run: python3 scripts/test-release-gate.py
 
   deny:
     name: cargo-deny
@@ -151,6 +162,7 @@ jobs:
           retention-days: 7
 
   coverage:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # Informational: a coverage failure never blocks a merge.
