@@ -267,14 +267,14 @@ impl SupervisorHandle {
         let _ = self.join.await;
         let drain = async {
             while let Some(r) = self.tasks.join_next().await {
-                log_join(r);
+                log_join("background", r);
             }
         };
         if tokio::time::timeout(BG_GRACE, drain).await.is_err() {
             tracing::warn!("background tasks did not stop in time");
             self.tasks.abort_all();
             while let Some(r) = self.tasks.join_next().await {
-                log_join(r);
+                log_join("background", r);
             }
         }
     }
@@ -594,7 +594,7 @@ async fn accept_loop(
             },
         }
         while let Some(r) = conns.try_join_next() {
-            log_join(r);
+            log_join("connection", r);
         }
     }
     drop(listener);
@@ -607,7 +607,7 @@ async fn accept_loop(
     // Connections watch the same shutdown flag; give them time to end their sessions.
     let drain = async {
         while let Some(r) = conns.join_next().await {
-            log_join(r);
+            log_join("connection", r);
         }
     };
     if tokio::time::timeout(CONN_GRACE, drain).await.is_err() {
@@ -671,11 +671,11 @@ impl Drop for ConnGuard {
     }
 }
 
-fn log_join(r: std::result::Result<(), tokio::task::JoinError>) {
+fn log_join(kind: &str, r: std::result::Result<(), tokio::task::JoinError>) {
     if let Err(e) = r
         && !e.is_cancelled()
     {
-        tracing::error!(error = %e, "connection task failed");
+        tracing::error!(error = %e, "{kind} task failed");
     }
 }
 

@@ -146,10 +146,13 @@ pub async fn extract_report(
     }
 
     let key_file = cfg.key_file.clone();
-    let creds = tokio::task::spawn_blocking(move || load_credentials(&key_file))
-        .await
-        .ok()
-        .flatten();
+    let creds = match tokio::task::spawn_blocking(move || load_credentials(&key_file)).await {
+        Ok(creds) => creds,
+        Err(e) => {
+            tracing::warn!(error = %e, "credential lookup task failed");
+            None
+        }
+    };
     let Some(creds) = creds else {
         let ms = elapsed_ms(start);
         return unknown_result(
