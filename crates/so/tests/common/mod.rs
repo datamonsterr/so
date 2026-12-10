@@ -1,12 +1,11 @@
-#![allow(dead_code, clippy::unwrap_used)]
+#![allow(dead_code, unused_imports, clippy::unwrap_used)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
-use std::sync::OnceLock;
 
 use assert_cmd::Command;
-use serde_json::{Value, json};
+pub use so_testkit::CLAUDE_TRANSCRIPT as TRANSCRIPT;
+pub use so_testkit::fake_harness;
 
 /// Removes the variables that could point a child at the real user's files or services.
 pub fn scrub(c: &mut Command) {
@@ -77,8 +76,7 @@ impl Env {
 
     pub fn script(&self, name: &str, body: &str) -> PathBuf {
         let p = self.bin.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        so_testkit::write_executable(&p, &format!("#!/bin/sh\n{body}\n"));
         p
     }
 
@@ -87,7 +85,7 @@ impl Env {
     }
 
     pub fn store(&self) -> so_store::Store {
-        so_store::Store::open(self.cfg.join("state.db")).unwrap()
+        so_testkit::open_store(&self.paths())
     }
 
     pub fn paths(&self) -> so_core::Paths {
@@ -103,102 +101,23 @@ pub fn exists(p: &Path) -> bool {
     p.exists()
 }
 
-// ---------------------------------------------------------------- fake harness
-
-pub const TRANSCRIPT: &str =
-    include_str!("../../../so-harness/tests/fixtures/claude/transcript.jsonl");
-
-/// Builds the scripted fake harness with Cargo and returns the executable path Cargo
-/// reports. `current_exe()` is not a reliable base: integration tests can run from a build
-/// directory, and the target directory of the nested build need not be next to the test.
-pub fn fake_harness() -> PathBuf {
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let out = StdCommand::new(cargo)
-            .args([
-                "build",
-                "-p",
-                "so-harness",
-                "--features",
-                "test-support",
-                "--bin",
-                "fake-harness",
-                "--message-format=json",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "cargo build --bin fake-harness failed:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for line in stdout.lines() {
-            let Ok(msg) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if msg["reason"].as_str() != Some("compiler-artifact")
-                || msg["target"]["name"].as_str() != Some("fake-harness")
-            {
-                continue;
-            }
-            if let Some(exe) = msg["executable"].as_str() {
-                let path = PathBuf::from(exe);
-                assert!(
-                    path.exists(),
-                    "cargo reported fake-harness at {} but it is missing",
-                    path.display()
-                );
-                return path;
-            }
-        }
-        panic!("cargo build --bin fake-harness reported no executable:\n{stdout}");
-    })
-    .clone()
-}
-
 /// Script replaying the first recorded claude turn.
 pub fn script() -> String {
-    let mut steps = vec![json!({"expect_stdin_contains": "go"})];
-    for l in TRANSCRIPT.lines() {
-        let v: Value = serde_json::from_str(l).unwrap();
-        if v["dir"] != "in" {
-            continue;
-        }
-        let last = v["msg"]["type"] == "result";
-        steps.push(json!({"stdout": v["msg"]}));
-        if last {
-            break;
-        }
-    }
-    steps.iter().map(|s| format!("{s}\n")).collect()
+    so_testkit::ok_script("go", &[])
 }
 
 pub fn add_account(e: &Env) {
-    let script_path = e.tmp.path().join("script.jsonl");
-    std::fs::write(&script_path, script()).unwrap();
-    let wrapper = e.tmp.path().join("claude-acc1.sh");
-    std::fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nexport FAKE_HARNESS_SCRIPT={}\nexec {} \"$@\"\n",
-            script_path.display(),
-            fake_harness().display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::create_dir_all(e.cfg.join("accounts")).unwrap();
-    std::fs::write(
-        e.cfg.join("accounts/claude-acc1.toml"),
-        format!(
-            "name = \"claude-acc1\"\nharness = \"claude\"\nhome = \"{}\"\nbinary = \"{}\"\n",
-            e.home.join(".claude-acc1").display(),
-            wrapper.display()
-        ),
-    )
-    .unwrap();
+    so_testkit::write_fake_account_in(
+        e.tmp.path(),
+        &e.paths(),
+        &e.home,
+        "claude-acc1",
+        "claude",
+        None,
+        &script(),
+        None,
+        None,
+    );
 }
 
 pub async fn cli(e: &Env, args: &[&str]) -> (String, bool) {

@@ -3160,6 +3160,7 @@ dependencies = [
  "so-router",
  "so-store",
  "so-supervisor",
+ "so-testkit",
  "so-usage",
  "so-web",
  "so-workflow",
@@ -3268,6 +3269,7 @@ dependencies = [
  "so-accounts",
  "so-core",
  "so-store",
+ "so-testkit",
  "so-usage",
  "tempfile",
  "thiserror 2.0.21",
@@ -3309,6 +3311,7 @@ dependencies = [
  "so-mcp",
  "so-router",
  "so-store",
+ "so-testkit",
  "so-usage",
  "so-workflow",
  "subtle",
@@ -3318,6 +3321,17 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "so-testkit"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "so-core",
+ "so-store",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

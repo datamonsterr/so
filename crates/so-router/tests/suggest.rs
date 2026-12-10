@@ -9,17 +9,7 @@ use so_router::{
     insights::{HistoryRecord, ModelInsight, analyze},
     suggest::{Rule, suggest},
 };
-
-fn level(name: &str, min: u8, max: u8, models: &[&str]) -> Level {
-    Level {
-        name: name.into(),
-        min,
-        max,
-        tier: None,
-        models: models.iter().map(|s| s.parse().unwrap()).collect(),
-        families: std::collections::BTreeMap::new(),
-    }
-}
+use so_testkit::level;
 fn catalog(entries: &[(&str, Tier)]) -> Catalog {
     let mut c = Catalog::default();
     for (name, tier) in entries {

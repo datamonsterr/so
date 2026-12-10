@@ -11,54 +11,23 @@ use so_core::proto::{
     HelloResult, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, METHOD_UI_START, PARSE_ERROR,
     StatusResult,
 };
-use so_core::{Config, EventType, Harness, Paths, RunState, SessionKind, new_id};
+use so_core::{Config, EventType, Harness, RunState, SessionKind, new_id};
 use so_store::{RunRow, SessionRow, Store};
 use so_supervisor::{
     ClientError, Supervisor, SupervisorClient, SupervisorError, SupervisorHandle, SupervisorOptions,
 };
-use tempfile::TempDir;
+use so_testkit::{TestEnv, level, levels};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-/// A level spanning `min..=max` that lists the model refs `refs`.
-fn level(name: &str, min: u8, max: u8, refs: &[&str]) -> so_core::config::Level {
-    so_core::config::Level {
-        name: name.into(),
-        min,
-        max,
-        tier: None,
-        models: refs.iter().map(|r| r.parse().unwrap()).collect(),
-        families: std::collections::BTreeMap::new(),
-    }
+type Env = TestEnv;
+
+trait SupervisorEnvExt {
+    fn opts(&self, idle: Duration) -> SupervisorOptions;
+    async fn start(&self) -> SupervisorHandle;
 }
 
-fn levels(refs: &[&str]) -> Vec<so_core::config::Level> {
-    vec![level("all", 0, 100, refs)]
-}
-
-struct Env {
-    dir: TempDir,
-    paths: Paths,
-    sock: PathBuf,
-}
-
-impl Env {
-    fn new() -> Env {
-        // Unix socket paths are limited to ~108 bytes, so stay under a short /tmp dir.
-        let dir = tempfile::Builder::new()
-            .prefix("so-")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let cfg = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfg).unwrap();
-        let sock = dir.path().join("run/s.sock");
-        Env {
-            paths: Paths::from_dir(cfg),
-            sock,
-            dir,
-        }
-    }
-
+impl SupervisorEnvExt for TestEnv {
     fn opts(&self, idle: Duration) -> SupervisorOptions {
         SupervisorOptions::new(self.paths.clone(), Config::default(), self.sock.clone())
             .with_idle_exit(idle)
@@ -69,10 +38,6 @@ impl Env {
         Supervisor::start(self.opts(Duration::from_secs(600)))
             .await
             .unwrap()
-    }
-
-    fn store(&self) -> Store {
-        Store::open(self.paths.state_db()).unwrap()
     }
 }
 
