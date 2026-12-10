@@ -1,6 +1,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
-mod cli;
+pub mod cli;
 mod cmd;
 mod ctx;
 mod exit;
