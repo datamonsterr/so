@@ -31,6 +31,7 @@ use crate::runs::RunManager;
 /// Longest accepted request line.
 pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 const CONN_GRACE: Duration = Duration::from_secs(2);
+const BG_GRACE: Duration = Duration::from_secs(2);
 
 /// Reports work that must keep the supervisor alive even with no client connected
 /// (active runs, UI streams). Later tasks plug theirs in through [`SupervisorState`].
@@ -249,6 +250,7 @@ pub struct SupervisorHandle {
     state: Arc<SupervisorState>,
     socket_path: PathBuf,
     join: tokio::task::JoinHandle<()>,
+    tasks: JoinSet<()>,
 }
 
 impl SupervisorHandle {
@@ -260,9 +262,21 @@ impl SupervisorHandle {
         &self.state
     }
 
-    /// Waits until the supervisor has shut down (socket removed, lock released).
-    pub async fn wait(self) {
+    /// Waits until the supervisor has shut down (socket removed, lock released, background tasks drained).
+    pub async fn wait(mut self) {
         let _ = self.join.await;
+        let drain = async {
+            while let Some(r) = self.tasks.join_next().await {
+                log_join(r);
+            }
+        };
+        if tokio::time::timeout(BG_GRACE, drain).await.is_err() {
+            tracing::warn!("background tasks did not stop in time");
+            self.tasks.abort_all();
+            while let Some(r) = self.tasks.join_next().await {
+                log_join(r);
+            }
+        }
     }
 
     /// Requests a graceful shutdown and waits for it.
@@ -352,15 +366,16 @@ impl Supervisor {
         }
 
         // The lock is held, so any socket file left behind belongs to a dead supervisor.
-        let listener = bind_socket(&socket_path)?;
+        let listener = bind_socket(socket_path.clone()).await?;
         tracing::info!(socket = %socket_path.display(), "supervisor listening");
 
+        let mut tasks = JoinSet::new();
         if handle_signals {
-            spawn_signal_task(state.clone())?;
+            spawn_signal_task(&mut tasks, state.clone(), shutdown_rx.clone())?;
         }
-        tokio::spawn(idle_monitor(state.clone(), idle_exit, shutdown_rx.clone()));
-        tokio::spawn(reap_loop(state.clone(), reap_interval, shutdown_rx.clone()));
-        tokio::spawn(crate::services::usage::refresh_loop(
+        tasks.spawn(idle_monitor(state.clone(), idle_exit, shutdown_rx.clone()));
+        tasks.spawn(reap_loop(state.clone(), reap_interval, shutdown_rx.clone()));
+        tasks.spawn(crate::services::usage::refresh_loop(
             state.clone(),
             shutdown_rx.clone(),
         ));
@@ -375,6 +390,7 @@ impl Supervisor {
             state,
             socket_path,
             join,
+            tasks,
         })
     }
 }
@@ -383,7 +399,11 @@ impl Supervisor {
 async fn acquire_lock(config_dir: &Path, wait: Duration) -> Result<SupervisorLock> {
     let deadline = Instant::now() + wait;
     loop {
-        match SupervisorLock::acquire(config_dir) {
+        let dir = config_dir.to_path_buf();
+        let res = tokio::task::spawn_blocking(move || SupervisorLock::acquire(&dir))
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        match res {
             Err(SupervisorError::AlreadyRunning { .. }) if Instant::now() < deadline => {
                 tokio::time::sleep(LOCK_STEP).await;
             }
@@ -399,7 +419,14 @@ fn euid() -> u32 {
 /// Creates the socket directory (0700) if needed and refuses an existing one that is owned
 /// by someone else or open to group/other. Binds under a temporary name, chmods it to 0600
 /// and renames it into place, so the socket never appears with looser permissions.
-fn bind_socket(socket_path: &Path) -> Result<UnixListener> {
+async fn bind_socket(socket_path: PathBuf) -> Result<UnixListener> {
+    let std_listener = tokio::task::spawn_blocking(move || bind_socket_std(&socket_path))
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))??;
+    Ok(UnixListener::from_std(std_listener)?)
+}
+
+fn bind_socket_std(socket_path: &Path) -> Result<std::os::unix::net::UnixListener> {
     let dir = socket_path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -443,8 +470,9 @@ fn bind_socket(socket_path: &Path) -> Result<UnixListener> {
     }
     let tmp = dir.join(format!(".s{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
-    let listener = UnixListener::bind(&tmp)?;
+    let listener = std::os::unix::net::UnixListener::bind(&tmp)?;
     let finish = || -> std::io::Result<()> {
+        listener.set_nonblocking(true)?;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
         std::fs::rename(&tmp, socket_path)
     };
@@ -455,16 +483,26 @@ fn bind_socket(socket_path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-fn spawn_signal_task(state: Arc<SupervisorState>) -> Result<()> {
+fn spawn_signal_task(
+    tasks: &mut JoinSet<()>,
+    state: Arc<SupervisorState>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         tokio::select! {
-            _ = term.recv() => tracing::info!("SIGTERM received"),
-            _ = int.recv() => tracing::info!("SIGINT received"),
+            _ = term.recv() => {
+                tracing::info!("SIGTERM received");
+                state.request_shutdown();
+            }
+            _ = int.recv() => {
+                tracing::info!("SIGINT received");
+                state.request_shutdown();
+            }
+            _ = wait_shutdown(&mut shutdown) => {}
         }
-        state.request_shutdown();
     });
     Ok(())
 }
@@ -560,7 +598,7 @@ async fn accept_loop(
         }
     }
     drop(listener);
-    if let Err(e) = std::fs::remove_file(&socket_path) {
+    if let Err(e) = tokio::fs::remove_file(&socket_path).await {
         tracing::warn!(error = %e, "could not remove socket file");
     }
     // Release the lock before draining so a replacement daemon can start right away; the
@@ -981,5 +1019,32 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
         panic!("cleanup did not run");
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_background_tasks() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::Builder::new()
+            .prefix("so-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = Paths::from_dir(dir.path().join("cfg"));
+        let opts = SupervisorOptions::new(paths, Config::default(), dir.path().join("run/s.sock"))
+            .with_signals();
+        let mut h = Supervisor::start(opts).await.unwrap();
+        let drained = Arc::new(AtomicBool::new(false));
+        let drained_flag = drained.clone();
+        let mut rx = h.state().shutdown_signal();
+        h.tasks.spawn(async move {
+            wait_shutdown(&mut rx).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drained_flag.store(true, Ordering::SeqCst);
+        });
+        h.shutdown().await;
+        assert!(
+            drained.load(Ordering::SeqCst),
+            "shutdown must wait for background tasks in JoinSet to drain"
+        );
     }
 }

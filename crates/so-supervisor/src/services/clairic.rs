@@ -145,7 +145,12 @@ pub async fn extract_report(
         );
     }
 
-    let Some(creds) = load_credentials(&cfg.key_file) else {
+    let key_file = cfg.key_file.clone();
+    let creds = tokio::task::spawn_blocking(move || load_credentials(&key_file))
+        .await
+        .ok()
+        .flatten();
+    let Some(creds) = creds else {
         let ms = elapsed_ms(start);
         return unknown_result(
             &cfg.model,

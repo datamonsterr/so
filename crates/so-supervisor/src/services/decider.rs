@@ -488,10 +488,16 @@ pub async fn test_decider(
     http: &reqwest::Client,
     prompt: Option<String>,
 ) -> Result<DeciderTestResult, DeciderError> {
-    let config = Config::load(paths).map_err(internal)?;
+    let p = paths.clone();
+    let (config, key) = tokio::task::spawn_blocking(move || {
+        let config = Config::load(&p).map_err(internal)?;
+        let key = jev::resolve_key(&config.router.jev, jev::process_env);
+        Ok::<_, DeciderError>((config, key))
+    })
+    .await
+    .map_err(internal)??;
     let started = std::time::Instant::now();
     let cfg = &config.router.jev;
-    let key = jev::resolve_key(cfg, jev::process_env);
     let result = if let Some(key) = key {
         let prompt =
             prompt.unwrap_or_else(|| "Add a small unit test for an existing function.".into());
