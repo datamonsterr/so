@@ -18,53 +18,6 @@ Execute a plan one task at a time: dispatch a fresh `implementer` run through SO
 
 ## The Process
 
-```dot
-digraph process {
-    rankdir=TB;
-
-    subgraph cluster_per_task {
-        label="Per Task";
-        "spawn_agent implementer (./implementer-prompt.md)" [shape=box];
-        "wait_agent: question?" [shape=diamond];
-        "send_message(kind: answer)" [shape=box];
-        "Run at pending_review; read status" [shape=box];
-        "get_run(diff: true): worktree, branch, base" [shape=box];
-        "spawn_agent spec-reviewer (./spec-reviewer-prompt.md)" [shape=box];
-        "compliant?" [shape=diamond];
-        "reject_run(implementer, spec issues)" [shape=box];
-        "spawn_agent code-quality-reviewer (./code-quality-reviewer-prompt.md)" [shape=box];
-        "approved?" [shape=diamond];
-        "reject_run(implementer, quality issues)" [shape=box];
-        "accept_run(merge: true); mark task complete" [shape=box];
-    }
-
-    "Read plan, extract all tasks with full text, note context, create task list" [shape=box];
-    "More tasks remain?" [shape=diamond];
-    "Final code-quality-reviewer run for the whole branch" [shape=box];
-    "cargo test --workspace, then finish the branch" [shape=box style=filled fillcolor=lightgreen];
-
-    "Read plan, extract all tasks with full text, note context, create task list" -> "spawn_agent implementer (./implementer-prompt.md)";
-    "spawn_agent implementer (./implementer-prompt.md)" -> "wait_agent: question?";
-    "wait_agent: question?" -> "send_message(kind: answer)" [label="yes"];
-    "send_message(kind: answer)" -> "wait_agent: question?";
-    "wait_agent: question?" -> "Run at pending_review; read status" [label="finished"];
-    "Run at pending_review; read status" -> "get_run(diff: true): worktree, branch, base";
-    "get_run(diff: true): worktree, branch, base" -> "spawn_agent spec-reviewer (./spec-reviewer-prompt.md)";
-    "spawn_agent spec-reviewer (./spec-reviewer-prompt.md)" -> "compliant?";
-    "compliant?" -> "reject_run(implementer, spec issues)" [label="no"];
-    "reject_run(implementer, spec issues)" -> "wait_agent: question?" [label="fresh spec review after"];
-    "compliant?" -> "spawn_agent code-quality-reviewer (./code-quality-reviewer-prompt.md)" [label="yes"];
-    "spawn_agent code-quality-reviewer (./code-quality-reviewer-prompt.md)" -> "approved?";
-    "approved?" -> "reject_run(implementer, quality issues)" [label="no"];
-    "reject_run(implementer, quality issues)" -> "wait_agent: question?" [label="fresh quality review after"];
-    "approved?" -> "accept_run(merge: true); mark task complete" [label="yes"];
-    "accept_run(merge: true); mark task complete" -> "More tasks remain?";
-    "More tasks remain?" -> "spawn_agent implementer (./implementer-prompt.md)" [label="yes"];
-    "More tasks remain?" -> "Final code-quality-reviewer run for the whole branch" [label="no"];
-    "Final code-quality-reviewer run for the whole branch" -> "cargo test --workspace, then finish the branch";
-}
-```
-
 ### Per task
 
 1. Spawn `implementer` (`./implementer-prompt.md`) from the feature checkout with `review: true, checks, output_schema, wait: false`.
