@@ -249,14 +249,22 @@ async fn await_manual_sign_in(
 // task is dropped or the login cancelled, the guard kills the whole process group.
 struct LoginChild {
     process: Child,
+    #[cfg(unix)]
     group: Option<rustix::process::Pid>,
 }
 
 impl LoginChild {
-    fn kill_group(&self) {
+    #[cfg(unix)]
+    fn kill_group(&mut self) {
         if let Some(pid) = self.group {
             let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
+    }
+
+    /// Windows has no process groups here: kill the login process itself.
+    #[cfg(windows)]
+    fn kill_group(&mut self) {
+        let _ = self.process.start_kill();
     }
 }
 
@@ -279,16 +287,23 @@ fn spawn(plan: &LoginPlan) -> Result<LoginChild, RpcError> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     so_core::child_env::isolate(&mut command, &[]);
-    let process = tokio::process::Command::from(command)
-        .process_group(0)
+    let mut command = tokio::process::Command::from(command);
+    #[cfg(unix)]
+    command.process_group(0);
+    let process = command
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| RpcError::new(UNAVAILABLE, format!("could not start account login: {e}")))?;
+    #[cfg(unix)]
     let group = process
         .id()
         .and_then(|id| i32::try_from(id).ok())
         .and_then(rustix::process::Pid::from_raw);
-    Ok(LoginChild { process, group })
+    Ok(LoginChild {
+        process,
+        #[cfg(unix)]
+        group,
+    })
 }
 
 async fn monitor(
