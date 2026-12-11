@@ -29,6 +29,7 @@ impl Launch {
 
 /// Resolves `name` on `path_var`; an absolute (or `/`-containing) name must
 /// itself be an executable file.
+#[cfg(unix)]
 pub fn resolve_binary(name: &str, path_var: Option<&str>) -> Result<PathBuf> {
     if name.contains('/') {
         let p = PathBuf::from(name);
@@ -47,9 +48,44 @@ pub fn resolve_binary(name: &str, path_var: Option<&str>) -> Result<PathBuf> {
         .ok_or_else(|| AccountsError::BinaryNotFound(name.to_string()))
 }
 
+#[cfg(unix)]
 pub(crate) fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// Resolves a native executable using the Windows PATH separator and .exe suffix.
+#[cfg(windows)]
+pub fn resolve_binary(name: &str, path_var: Option<&str>) -> Result<PathBuf> {
+    let path = Path::new(name);
+    let with_extension = |path: PathBuf| {
+        if path.extension().is_none() {
+            let mut name = path.into_os_string();
+            name.push(".exe");
+            PathBuf::from(name)
+        } else {
+            path
+        }
+    };
+    if name.contains(['/', '\\', ':']) {
+        let path = with_extension(path.to_path_buf());
+        return is_executable(&path)
+            .then_some(path)
+            .ok_or_else(|| AccountsError::BinaryNotFound(name.into()));
+    }
+    std::env::split_paths(path_var.unwrap_or_default())
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| with_extension(dir.join(path)))
+        .find(|path| is_executable(path))
+        .ok_or_else(|| AccountsError::BinaryNotFound(name.into()))
+}
+
+#[cfg(windows)]
+pub(crate) fn is_executable(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        && path.is_file()
 }
 
 /// Default opencode data dir; an account whose home is this directory uses the
@@ -95,6 +131,16 @@ fn harness_vars(account: &AccountFile, host: &HostEnv, home: &Path) -> Vec<(Stri
 /// `--gemini_dir=<home>/.gemini` and never binds it over `~/.gemini`; the agy driver
 /// adds its own bwrap wrapper for supervised runs.
 pub fn build_launch(account: &AccountFile, host: &HostEnv) -> Result<Launch> {
+    #[cfg(windows)]
+    if account.harness == Harness::Agy {
+        return Err(AccountsError::io(
+            Path::new(&account.binary),
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "agy launches are not supported on Windows",
+            ),
+        ));
+    }
     let home = host.expand(&account.home)?;
     let binary = resolve_binary(&account.binary, host.path_var.as_deref())?;
     let mut launch = Launch {

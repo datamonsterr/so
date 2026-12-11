@@ -1934,6 +1934,7 @@ mod tests {
         assert!(c.unset("nope").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn set_many_in_file_writes_once_keeps_comments_and_is_0600() {
         use std::os::unix::fs::PermissionsExt;

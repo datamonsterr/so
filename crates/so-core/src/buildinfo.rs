@@ -5,26 +5,40 @@
 //! itself (size and mtime), so it needs no `build.rs`, no `.git` and no extra dependency, and
 //! it changes on every rebuild, dirty tree or not.
 
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// What identifies one executable file on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Ident {
+    #[cfg(unix)]
     dev: u64,
+    #[cfg(unix)]
     ino: u64,
     size: u64,
     mtime_ns: i128,
 }
 
 impl Ident {
+    #[cfg(unix)]
     fn of(m: &std::fs::Metadata) -> Self {
         Self {
             dev: m.dev(),
             ino: m.ino(),
             size: m.size(),
             mtime_ns: i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
+        }
+    }
+
+    #[cfg(windows)]
+    fn of(m: &std::fs::Metadata) -> Self {
+        Self {
+            size: m.file_size(),
+            mtime_ns: i128::from(m.last_write_time()) * 100,
         }
     }
 

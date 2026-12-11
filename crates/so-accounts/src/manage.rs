@@ -1,6 +1,7 @@
 //! High-level account operations used by the CLI (SPEC 5.4).
 
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -21,9 +22,11 @@ fn wrapper_dir(cfg: &Config, host: &HostEnv) -> Result<PathBuf> {
 /// Creates and tightens directories owned by superorchestrator, not credential homes.
 /// If `dir` is a symlink (including config_dir), its target is tightened to 0700.
 fn ensure_private_dir(dir: &Path) -> Result<()> {
-    so_core::fsutil::create_private_dirs(dir)
-        .and_then(|()| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)))
-        .map_err(|e| AccountsError::io(dir, e))
+    so_core::fsutil::create_private_dirs(dir).map_err(|e| AccountsError::io(dir, e))?;
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| AccountsError::io(dir, e))?;
+    Ok(())
 }
 
 /// Writes the account file with create-new semantics: an existing file, even
@@ -38,12 +41,11 @@ fn create_account_file(paths: &Paths, account: &AccountFile) -> Result<()> {
     let mut n = 0u32;
     let (tmp, mut f) = loop {
         let tmp = dir.join(format!(".{}.tmp.{}.{n}", account.name, std::process::id()));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-        {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        match options.open(&tmp) {
             Ok(f) => break (tmp, f),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
             Err(e) => return Err(AccountsError::io(&tmp, e)),

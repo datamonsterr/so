@@ -20,13 +20,12 @@ use so_core::proto::{
     METHOD_LIST_RUNS, METHOD_SUBSCRIBE, METHOD_UNSUBSCRIBE, Notification, Request, Response,
     RpcError, SubscribeParams, SubscribeResult, UnsubscribeParams,
 };
-use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
-use tokio::net::unix::OwnedWriteHalf;
+use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::lines::{Line, read_line};
 use crate::server::MAX_LINE_BYTES;
+use crate::transport::{self, Endpoint};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const SPAWN_WAIT: Duration = Duration::from_secs(5);
@@ -174,7 +173,11 @@ fn is_not_listening(e: &ClientError) -> bool {
     ))
 }
 
-async fn writer_task(mut wr: OwnedWriteHalf, mut rx: mpsc::Receiver<String>, pending: Shared) {
+async fn writer_task(
+    mut wr: impl AsyncWrite + Unpin,
+    mut rx: mpsc::Receiver<String>,
+    pending: Shared,
+) {
     while let Some(line) = rx.recv().await {
         if wr.write_all(line.as_bytes()).await.is_err() {
             close_pending(&pending);
@@ -185,9 +188,14 @@ async fn writer_task(mut wr: OwnedWriteHalf, mut rx: mpsc::Receiver<String>, pen
 }
 
 impl SupervisorClient {
+    /// Connects to a Unix socket or a local Windows pipe name. See [`Endpoint::for_client`].
     pub async fn connect(socket_path: &Path) -> Result<Self, ClientError> {
-        let stream = UnixStream::connect(socket_path).await?;
-        let (rd, wr) = stream.into_split();
+        Self::connect_endpoint(&Endpoint::new(socket_path)).await
+    }
+
+    /// Connects to a resolved supervisor transport endpoint.
+    pub async fn connect_endpoint(endpoint: &Endpoint) -> Result<Self, ClientError> {
+        let (rd, wr) = transport::connect(endpoint).await?;
         let pending: Shared = Arc::default();
         let (ntx, nrx) = mpsc::unbounded_channel();
         let (tx, rx) = mpsc::channel::<String>(256);
@@ -755,12 +763,10 @@ impl Drop for DaemonProcess {
     }
 }
 
-/// Starts `<exe> daemon` detached in its own process group with stderr redirected to
-/// `<config_dir>/logs/daemon-start.log` (truncated per spawn).
+/// Starts `<exe> daemon` in a separate process group on Unix or detached from the console
+/// on Windows. Redirects stderr to `<config_dir>/logs/daemon-start.log` (truncated per spawn).
 /// `config_dir` is passed through `SUPERORCHESTRATOR_CONFIG_DIR`.
 pub fn spawn_daemon_process(exe: &Path, config_dir: &Path) -> std::io::Result<DaemonProcess> {
-    use std::os::unix::process::CommandExt;
-
     let logs_dir = config_dir.join("logs");
     if let Err(e) = std::fs::create_dir_all(&logs_dir) {
         tracing::debug!(
@@ -793,20 +799,31 @@ pub fn spawn_daemon_process(exe: &Path, config_dir: &Path) -> std::io::Result<Da
         }
     };
 
-    let child = Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .arg("daemon")
         .env("SO_CONFIG_DIR", PathBuf::from(config_dir))
         .env("SUPERORCHESTRATOR_CONFIG_DIR", PathBuf::from(config_dir))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(stderr_stdio)
-        .process_group(0)
-        .spawn()?;
+        .stderr(stderr_stdio);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
+        command.creation_flags(DETACHED_PROCESS);
+    }
+    let child = command.spawn()?;
 
     Ok(DaemonProcess::new(child, log_path_opt))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;

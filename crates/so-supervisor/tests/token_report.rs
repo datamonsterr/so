@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 //! Token-cost report for the MCP surface: the bytes of `tools/list` and of each response of a
 //! canonical orchestrator flow, against a fake-harness supervisor.

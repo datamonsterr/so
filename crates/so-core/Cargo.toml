@@ -18,10 +18,12 @@ toml.workspace = true
 toml_edit = "0.25"
 thiserror.workspace = true
 uuid.workspace = true
-rustix = { version = "1", default-features = false, features = ["process"] }
 chrono.workspace = true
 tracing.workspace = true
 schemars = { workspace = true, features = ["chrono04"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["process"] }
 
 [dev-dependencies]
 tempfile.workspace = true

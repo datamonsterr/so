@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 //! Custom agents in `spawn_agent` and `list_agents` (SPEC 10, 13).
 

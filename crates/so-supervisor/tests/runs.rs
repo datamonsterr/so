@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 //! Run manager against the scripted fake harness, in-process supervisor and real git.
 

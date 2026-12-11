@@ -379,10 +379,6 @@ fn version_of(bin: &std::path::Path, timeout: Duration) -> Result<String, String
     }
 }
 
-fn socket_answers(path: &std::path::Path) -> bool {
-    std::os::unix::net::UnixStream::connect(path).is_ok()
-}
-
 fn check_harness_version(harness: Harness, version: &str) -> Option<String> {
     if harness != Harness::Opencode {
         return None;
@@ -474,17 +470,18 @@ fn check_db(c: &mut Checks, paths: &Paths) {
 }
 
 fn check_socket(c: &mut Checks) -> bool {
-    let path = match Paths::client_socket_path() {
-        Ok(p) => p,
+    let endpoint = match crate::transport::Endpoint::for_client() {
+        Ok(endpoint) => endpoint,
         Err(e) => {
             c.fail("socket", e.to_string());
             return false;
         }
     };
-    if socket_answers(&path) {
+    let path = endpoint.as_path();
+    if crate::transport::is_listening(path) {
         c.ok("supervisor", format!("answers on {}", path.display()));
         true
-    } else if path.exists() {
+    } else if cfg!(unix) && path.exists() {
         c.warn(
             "supervisor",
             format!("stale socket {} (not answering)", path.display()),

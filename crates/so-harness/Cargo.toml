@@ -32,7 +32,6 @@ so-accounts = { path = "../so-accounts" }
 chrono.workspace = true
 reqwest.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-rustix = { version = "1", features = ["process"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -40,6 +39,9 @@ tracing.workspace = true
 tokio.workspace = true
 tokio-tungstenite = "0.30"
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 axum.workspace = true

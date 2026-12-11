@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 //! GHSA-8hc9-wp33-mmx9: execution privileges and working directories.
 mod common;

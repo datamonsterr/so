@@ -100,13 +100,19 @@ impl ProbeRunner for TokioProbeRunner {
     }
 }
 
-fn kill_group(pid: Option<u32>) {
+#[cfg(unix)]
+fn kill_probe(_child: &mut tokio::process::Child, pid: Option<u32>) {
     if let Some(pid) = pid
         .and_then(|p| i32::try_from(p).ok())
         .and_then(rustix::process::Pid::from_raw)
     {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
     }
+}
+
+#[cfg(windows)]
+fn kill_probe(child: &mut tokio::process::Child, _pid: Option<u32>) {
+    let _ = child.start_kill();
 }
 
 fn rpc_id(line: &str) -> Option<Value> {
@@ -117,13 +123,14 @@ fn rpc_id(line: &str) -> Option<Value> {
 async fn run_process(req: ProbeRequest) -> Result<ProbeOutput> {
     let mut command = Command::new(&req.program);
     so_core::child_env::isolate(command.as_std_mut(), &req.pass_env);
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = command
         .args(&req.args)
         .envs(req.env.iter().map(|(k, v)| (k, v)))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .process_group(0)
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| UsageError::Probe(format!("spawn {}: {}", req.program.display(), e.kind())))?;
@@ -133,13 +140,13 @@ async fn run_process(req: ProbeRequest) -> Result<ProbeOutput> {
     match tokio::time::timeout(req.timeout, io).await {
         Ok(r) => {
             if req.wait_for == ResponseMatcher::JsonRpcResponses || r.is_err() {
-                kill_group(pid);
+                kill_probe(&mut child, pid);
                 let _ = child.wait().await;
             }
             r
         }
         Err(_) => {
-            kill_group(pid);
+            kill_probe(&mut child, pid);
             let _ = child.wait().await;
             Err(UsageError::Timeout(secs))
         }
@@ -167,7 +174,8 @@ async fn drive(child: &mut tokio::process::Child, req: &ProbeRequest) -> Result<
             r.read_to_end(&mut buf).await?;
             if buf.len() as u64 > MAX_STDOUT {
                 // Runaway output: stop the whole group before waiting, and do not parse it.
-                kill_group(child.id());
+                let pid = child.id();
+                kill_probe(child, pid);
                 let _ = child.wait().await;
                 return Err(UsageError::Probe("output too large".into()));
             }

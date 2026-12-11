@@ -1,6 +1,8 @@
 //! Wrapper scripts (SPEC 5.3).
 
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -10,6 +12,7 @@ use crate::error::{AccountsError, Result};
 
 const MARKER: &str = "# managed-by: so";
 const LEGACY_MARKER: &str = "# managed-by: superorchestrator";
+#[cfg(unix)]
 const SELF_NAMES: [&str; 2] = ["so", "superorchestrator"];
 
 /// True when `path` is a regular file (not a symlink) whose second line is the
@@ -35,6 +38,7 @@ pub fn is_managed(path: &Path) -> bool {
     )
 }
 
+#[cfg(unix)]
 fn timestamp() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -47,6 +51,7 @@ fn check_name(name: &str) -> Result<()> {
 }
 
 /// Reserves a fresh backup name with `create_new`, adding a counter on clash.
+#[cfg(unix)]
 fn reserve_backup(bak_dir: &Path, name: &str) -> Result<PathBuf> {
     let ts = timestamp();
     for n in 0u32.. {
@@ -72,6 +77,7 @@ fn reserve_backup(bak_dir: &Path, name: &str) -> Result<PathBuf> {
 /// True when writing `<dir>/<account_name>` would overwrite the running executable,
 /// either by name or after resolving symlinks. `current_exe` is injected so tests
 /// can exercise the check with a temporary directory.
+#[cfg(unix)]
 fn wrapper_is_self(path: &Path, account_name: &str, current_exe: Option<&Path>) -> bool {
     let Some(exe) = current_exe else {
         return false;
@@ -92,6 +98,7 @@ fn wrapper_is_self(path: &Path, account_name: &str, current_exe: Option<&Path>) 
 /// Writes `<dir>/<account_name>` atomically with mode 0755. A file that exists
 /// without the marker is first moved to `<bak_dir>/<name>.<timestamp>`.
 /// Returns the wrapper path. Refuses when the target is the running executable.
+#[cfg(unix)]
 pub fn write_wrapper(
     dir: &Path,
     bak_dir: &Path,
@@ -109,6 +116,7 @@ pub fn write_wrapper(
 }
 
 /// `write_wrapper` with the current executable injected, for tests.
+#[cfg(unix)]
 fn write_wrapper_for_exe(
     dir: &Path,
     bak_dir: &Path,
@@ -157,6 +165,23 @@ fn write_wrapper_for_exe(
         return Err(AccountsError::io(&path, e));
     }
     Ok(path)
+}
+
+/// Wrapper scripts require a Unix shell.
+#[cfg(windows)]
+pub fn write_wrapper(
+    dir: &Path,
+    _bak_dir: &Path,
+    account_name: &str,
+    _self_exe_name: &str,
+) -> Result<PathBuf> {
+    Err(AccountsError::io(
+        dir.join(account_name),
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "account wrappers are not supported on Windows",
+        ),
+    ))
 }
 
 /// Removes `<dir>/<name>` only when it carries the marker. Returns whether a

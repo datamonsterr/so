@@ -3,8 +3,10 @@
 //! Everything that ends a run goes through [`RunManager::finish`], so cleanup happens
 //! exactly once and a waiter never sees a run as done before it is wrapped up.
 
+#[cfg(unix)]
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -20,6 +22,7 @@ use super::instructions::{MAX_DEPTH, child_instructions};
 use super::pump::{PumpCtx, limit_reset};
 use super::worktree;
 use super::{LiveRun, R, RunManager, SHUTDOWN_DEADLINE, lock};
+#[cfg(unix)]
 use crate::run_identity::{random_token, token_hash};
 
 enum Step {
@@ -137,11 +140,10 @@ impl Outcome {
 }
 
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+    so_core::fsutil::create_private_dirs(path)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
 }
 
 /// At most `max` characters, ending in an ellipsis when cut.
@@ -174,6 +176,7 @@ impl RunManager {
     /// Replaces a run's identity before launching a resumed process.
     ///
     /// Only call when no live process holds the old token: rotation invalidates it.
+    #[cfg(unix)]
     pub(super) async fn renew_run_token(&self, run_id: &str) -> R<()> {
         let dir = self.inner.paths.run_dir(run_id);
         let hash = self
@@ -211,6 +214,13 @@ impl RunManager {
         // Keep rpc-token and its hash with the run for resume, rotating on resume.
         let id = run_id.to_string();
         self.db(move |s| s.set_run_token_hash(&id, &hash)).await
+    }
+
+    #[cfg(windows)]
+    pub(super) async fn renew_run_token(&self, _run_id: &str) -> R<()> {
+        Err(crate::dispatch::internal(
+            "supervised harness execution is not supported on Windows",
+        ))
     }
 
     async fn mcp_spec(&self, run_id: &str) -> Result<McpServerSpec, String> {
@@ -1280,7 +1290,7 @@ fn collect_subtree(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

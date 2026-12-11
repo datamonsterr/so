@@ -1,5 +1,6 @@
 //! Filesystem layout of the superorchestrator config directory (SPEC 16) and the supervisor socket.
 
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
@@ -12,9 +13,12 @@ use crate::error::{CoreError, Result};
 pub enum Platform {
     Linux,
     MacOs,
+    #[cfg(windows)]
+    Windows,
 }
 
 impl Platform {
+    #[cfg(unix)]
     pub fn current() -> Self {
         if cfg!(target_os = "macos") {
             Self::MacOs
@@ -22,6 +26,18 @@ impl Platform {
             Self::Linux
         }
     }
+
+    #[cfg(windows)]
+    pub fn current() -> Self {
+        Self::Windows
+    }
+}
+
+fn home_dir(env: EnvFn<'_>) -> Option<String> {
+    let home = non_empty(env, "HOME");
+    #[cfg(windows)]
+    let home = home.or_else(|| non_empty(env, "USERPROFILE"));
+    home
 }
 
 /// Expands a leading `~` or `~/` using `HOME`.
@@ -35,7 +51,7 @@ pub fn expand_tilde_with(env: EnvFn<'_>, s: &str) -> Result<PathBuf> {
     if s != "~" && !s.starts_with("~/") {
         return Ok(PathBuf::from(s));
     }
-    let home = non_empty(env, "HOME").ok_or(CoreError::NoHomeDir)?;
+    let home = home_dir(env).ok_or(CoreError::NoHomeDir)?;
     Ok(match s.strip_prefix("~/") {
         Some(rest) => PathBuf::from(home).join(rest),
         None => PathBuf::from(home),
@@ -69,7 +85,14 @@ impl Paths {
         {
             return Ok(Self::from_dir(PathBuf::from(xdg).join("so")));
         }
-        let home = non_empty(env, "HOME").ok_or(CoreError::NoHomeDir)?;
+        #[cfg(windows)]
+        if platform == Platform::Windows
+            && let Some(dir) = non_empty(env, "LOCALAPPDATA")
+            && Path::new(&dir).is_absolute()
+        {
+            return Ok(Self::from_dir(PathBuf::from(dir).join("so")));
+        }
+        let home = home_dir(env).ok_or(CoreError::NoHomeDir)?;
         Ok(Self::from_dir(
             PathBuf::from(home).join(".config").join("so"),
         ))
@@ -83,7 +106,7 @@ impl Paths {
         rename_fn: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
     ) -> Result<Self> {
         let resolved = Self::resolve_with(env, platform)?;
-        if env_var(env, "CONFIG_DIR").is_some() {
+        if env_var(env, "CONFIG_DIR").is_some() || cfg!(windows) {
             return Ok(resolved);
         }
         let legacy_dir = resolved.config_dir.with_file_name("superorchestrator");
@@ -140,12 +163,14 @@ impl Paths {
         self.config_dir.join("legacy-backup").join(ts)
     }
 
-    /// Supervisor socket path from the process environment (server bind path).
+    /// Supervisor Unix socket path used for binding.
+    #[cfg(unix)]
     pub fn socket_path() -> Result<PathBuf> {
         socket_path_with(&process_env, Platform::current())
     }
 
-    /// Supervisor socket path for clients, falling back to a running legacy socket.
+    /// Supervisor Unix socket path for clients, falling back to a running legacy socket.
+    #[cfg(unix)]
     pub fn client_socket_path() -> Result<PathBuf> {
         client_socket_path_with(&process_env, Platform::current())
     }
@@ -174,6 +199,7 @@ fn migrate_legacy(
         );
         return legacy_dir.to_path_buf();
     }
+    #[cfg(unix)]
     if let Err(err) = std::os::unix::fs::symlink(new_dir, legacy_dir) {
         tracing::warn!(
             legacy = %legacy_dir.display(),
@@ -194,6 +220,7 @@ pub fn run_tmp_dir(run_dir: &Path) -> PathBuf {
 /// (or `/run/user/<uid>/so.sock` when the env is absent and safe, preserving
 /// an existing `/tmp/superorchestrator-<uid>/` socket if the standard socket does not exist);
 /// on macOS `~/Library/Caches/superorchestrator/sock`.
+#[cfg(unix)]
 pub fn socket_path_with(env: EnvFn<'_>, platform: Platform) -> Result<PathBuf> {
     if let Some(p) = env_var(env, "SOCKET") {
         return expand_tilde_with(env, &p);
@@ -204,6 +231,7 @@ pub fn socket_path_with(env: EnvFn<'_>, platform: Platform) -> Result<PathBuf> {
 /// Client-side socket path: honours `SO_SOCKET` > `SUPERORCHESTRATOR_SOCKET`, otherwise
 /// returns `so.sock` if it exists, falling back to `superorchestrator.sock` only when a
 /// legacy supervisor is actively listening on it.
+#[cfg(unix)]
 pub fn client_socket_path_with(env: EnvFn<'_>, platform: Platform) -> Result<PathBuf> {
     if let Some(p) = env_var(env, "SOCKET") {
         return expand_tilde_with(env, &p);
@@ -219,6 +247,7 @@ pub fn client_socket_path_with(env: EnvFn<'_>, platform: Platform) -> Result<Pat
     Ok(new_sock)
 }
 
+#[cfg(unix)]
 fn socket_path_for_filename(env: EnvFn<'_>, platform: Platform, filename: &str) -> Result<PathBuf> {
     match platform {
         Platform::MacOs => {
@@ -242,10 +271,12 @@ fn socket_path_for_filename(env: EnvFn<'_>, platform: Platform, filename: &str) 
     }
 }
 
+#[cfg(unix)]
 fn is_socket(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
 }
 
+#[cfg(unix)]
 fn safe_runtime_dir(path: &Path, expected_uid: u32) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -256,6 +287,7 @@ fn safe_runtime_dir(path: &Path, expected_uid: u32) -> bool {
     meta.uid() == expected_uid && (meta.mode() & 0o777) == 0o700
 }
 
+#[cfg(unix)]
 fn resolve_linux_socket(
     standard_dir: &Path,
     tmp_sock: PathBuf,
@@ -270,7 +302,51 @@ fn resolve_linux_socket(
     }
 }
 
-#[cfg(test)]
+/// Resolves the pipe name, calling the transport for the process token SID only when
+/// neither `SO_SOCKET` nor `SUPERORCHESTRATOR_SOCKET` supplies a full local pipe name.
+#[cfg(windows)]
+pub fn pipe_name(current_user_sid: impl FnOnce() -> std::io::Result<String>) -> Result<PathBuf> {
+    pipe_name_with(&process_env, current_user_sid)
+}
+
+#[cfg(windows)]
+fn pipe_name_with(
+    env: EnvFn<'_>,
+    current_user_sid: impl FnOnce() -> std::io::Result<String>,
+) -> Result<PathBuf> {
+    if let Some(name) = env_var(env, "SOCKET") {
+        return Ok(PathBuf::from(name));
+    }
+    let sid = current_user_sid().map_err(|e| CoreError::io(r"\\.\pipe", e))?;
+    Ok(PathBuf::from(format!(r"\\.\pipe\so-{sid}")))
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_pipe_name_from_sid_or_socket_override() {
+        let sid = || Ok("S-1-5-21-42".to_string());
+        let env = |name: &str| (name == "XDG_RUNTIME_DIR").then(|| r"C:\runtime".into());
+        assert_eq!(
+            pipe_name_with(&env, sid).unwrap(),
+            PathBuf::from(r"\\.\pipe\so-S-1-5-21-42")
+        );
+        let override_name = r"\\.\pipe\so-test";
+        let env = |name: &str| match name {
+            "SO_SOCKET" => Some(override_name.into()),
+            "SUPERORCHESTRATOR_SOCKET" => Some(r"\\.\pipe\so-legacy".into()),
+            _ => None,
+        };
+        assert_eq!(
+            pipe_name_with(&env, || panic!("override should avoid the SID lookup")).unwrap(),
+            PathBuf::from(override_name)
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::collections::HashMap;

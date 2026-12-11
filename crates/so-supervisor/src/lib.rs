@@ -1,4 +1,5 @@
 //! Run lifecycle, caps, stall watcher, notifications and socket API.
+#![cfg_attr(unix, forbid(unsafe_code))]
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 mod account_login;
@@ -18,6 +19,7 @@ mod run_identity;
 pub mod runs;
 pub mod server;
 pub mod services;
+pub mod transport;
 
 use std::sync::Arc;
 
@@ -51,7 +53,7 @@ pub async fn run_daemon_with(
     foreground: bool,
     setup: impl FnOnce(&Arc<SupervisorState>) + Send + 'static,
 ) -> Result<()> {
-    let socket_path = Paths::socket_path()?;
+    let socket_path = transport::Endpoint::for_listener()?.into_path();
     tracing::info!(foreground, socket = %socket_path.display(), "starting supervisor");
     let opts = SupervisorOptions::new(paths, config, socket_path)
         .with_signals()
