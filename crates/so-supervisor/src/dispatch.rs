@@ -9,10 +9,11 @@ use serde::Serialize;
 use serde_json::Value;
 use so_core::SessionKind;
 use so_core::proto::{
-    HelloParams, HelloResult, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_CANCEL_AGENT,
-    METHOD_CANCEL_WORKFLOW, METHOD_DECIDER_GET, METHOD_DECIDER_SET, METHOD_DECIDER_TEST,
-    METHOD_GET_RUN, METHOD_JOIN_RUN, METHOD_LIST_AGENTS, METHOD_LIST_HARNESSES, METHOD_LIST_RUNS,
-    METHOD_NOT_FOUND, METHOD_READ_MESSAGES, METHOD_ROUTE, METHOD_STATUS, METHOD_SUBSCRIBE,
+    HelloParams, HelloResult, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_ACCEPT_RUN,
+    METHOD_ACCOUNT_LIST, METHOD_CANCEL_AGENT, METHOD_CANCEL_WORKFLOW, METHOD_DECIDER_GET,
+    METHOD_DECIDER_SET, METHOD_DECIDER_TEST, METHOD_GET_RUN, METHOD_JOIN_RUN, METHOD_LIST_AGENTS,
+    METHOD_LIST_HARNESSES, METHOD_LIST_RUNS, METHOD_NOT_FOUND, METHOD_READ_MESSAGES,
+    METHOD_REJECT_RUN, METHOD_ROUTE, METHOD_SEND_MESSAGE, METHOD_STATUS, METHOD_SUBSCRIBE,
     METHOD_UI_START, METHOD_UNSUBSCRIBE, METHOD_WAIT_AGENT, METHOD_WORKFLOW_STATUS, NOT_FOUND,
     Notification, Request, Response, RpcError, StatusResult,
 };
@@ -20,7 +21,7 @@ use so_store::SessionRow;
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, watch};
 
-use crate::run_identity::run_token_hash;
+use crate::run_identity::token_hash;
 use crate::server::SupervisorState;
 
 pub type HandlerFuture = Pin<Box<dyn Future<Output = Result<Value, RpcError>> + Send>>;
@@ -163,6 +164,8 @@ pub struct ConnCtx {
     cancelled: Option<watch::Receiver<bool>>,
     /// The caller is the web UI, not an orchestrator or run (recorded in event data).
     pub via_ui: bool,
+    /// This connection proved knowledge of the Operator token during hello.
+    pub(crate) operator: bool,
     /// Keeps the `closed` channel open for contexts that have no connection.
     _keep: Option<Arc<watch::Sender<bool>>>,
     subs: Arc<ConnectionSubs>,
@@ -179,26 +182,36 @@ impl ConnCtx {
             closed,
             cancelled: None,
             via_ui: false,
+            operator: false,
             _keep: None,
             subs: Arc::default(),
         }
     }
 
-    /// A greeted local operator connection that opened no session and claimed no run.
+    /// An Inspect connection has completed hello without opening a Session or claiming a Run.
     pub(crate) fn is_inspect(&self) -> bool {
         self.greeted && self.session_id.is_none() && self.run_id.is_none()
     }
 
-    /// A context for a person acting through the web UI: it belongs to `session_id` and
-    /// is the session's orchestrator (no run). It has no connection, so nothing is
-    /// notified and `closed()` never resolves.
-    ///
-    /// Authorization is not checked here: whoever reaches the web API (loopback, or the
-    /// bearer token on other binds) may act in any session. The caller must have
-    /// authenticated the request.
     /// Who is acting, for event data.
     pub fn actor(&self) -> &'static str {
-        if self.via_ui { "ui" } else { "orchestrator" }
+        if self.operator {
+            "operator"
+        } else if self.via_ui {
+            "ui"
+        } else {
+            "orchestrator"
+        }
+    }
+
+    /// Scope a single run control call to the target's session, preserving the actor
+    /// and the connection's cancellation signal.
+    pub(crate) fn operator_in(&self, session_id: String) -> Self {
+        debug_assert!(self.operator && self.is_inspect());
+        Self {
+            session_id: Some(session_id),
+            ..self.clone()
+        }
     }
 
     /// A context the supervisor acts with on its own behalf in `session_id` (advisor runs);
@@ -210,6 +223,8 @@ impl ConnCtx {
         }
     }
 
+    /// Context for an authenticated web UI request acting as the session's orchestrator.
+    /// It has no socket connection, and `closed()` never resolves.
     pub fn acting_in(session_id: &str) -> Self {
         let (tx, _rx) = mpsc::channel(1);
         let (closed_tx, closed) = watch::channel(false);
@@ -222,6 +237,7 @@ impl ConnCtx {
             closed,
             cancelled: None,
             via_ui: true,
+            operator: false,
             _keep: Some(Arc::new(closed_tx)),
             subs: Arc::default(),
         }
@@ -355,6 +371,7 @@ const INSPECT_METHODS: &[&str] = &[
     METHOD_WAIT_AGENT,
     METHOD_READ_MESSAGES,
     METHOD_LIST_HARNESSES,
+    METHOD_ACCOUNT_LIST,
     METHOD_LIST_AGENTS,
     METHOD_WORKFLOW_STATUS,
     METHOD_CANCEL_AGENT,
@@ -365,6 +382,7 @@ const INSPECT_METHODS: &[&str] = &[
     METHOD_DECIDER_SET,
     METHOD_DECIDER_TEST,
 ];
+const OPERATOR_RUN_METHODS: &[&str] = &[METHOD_ACCEPT_RUN, METHOD_REJECT_RUN, METHOD_SEND_MESSAGE];
 
 /// Every other method, run on a clone of the context.
 pub(crate) async fn handle_other(
@@ -373,6 +391,10 @@ pub(crate) async fn handle_other(
     req: Request,
 ) -> Response {
     // `hello` never gets here: the connection loop runs it through `handle_hello`.
+    let method = req.method.as_str();
+    let account_operator_method = crate::handlers::accounts::OPERATOR_METHODS.contains(&method);
+    let inspect_allowed = INSPECT_METHODS.contains(&method)
+        || (ctx.operator && (account_operator_method || OPERATOR_RUN_METHODS.contains(&method)));
     let r = if !ctx.greeted {
         Err(RpcError::new(INVALID_REQUEST, "hello required"))
     } else if [
@@ -384,7 +406,6 @@ pub(crate) async fn handle_other(
     .contains(&req.method.as_str())
         && !ctx.is_inspect()
     {
-        // Operator-only operations require a sessionless, runless inspect connection.
         Err(RpcError::new(
             INVALID_REQUEST,
             format!(
@@ -392,7 +413,12 @@ pub(crate) async fn handle_other(
                 req.method
             ),
         ))
-    } else if ctx.session_id.is_none() && !INSPECT_METHODS.contains(&req.method.as_str()) {
+    } else if account_operator_method && !ctx.operator {
+        Err(RpcError::new(
+            INVALID_REQUEST,
+            "an operator connection is required",
+        ))
+    } else if ctx.session_id.is_none() && !inspect_allowed {
         Err(RpcError::new(
             INVALID_REQUEST,
             format!(
@@ -408,6 +434,8 @@ pub(crate) async fn handle_other(
         status_result(state)
             .await
             .and_then(|r| serde_json::to_value(r).map_err(internal))
+    } else if method == METHOD_ACCOUNT_LIST || account_operator_method {
+        crate::handlers::accounts::handle(state, method, req.params).await
     } else if let Some(h) = state.router.get(&req.method) {
         h(ctx, req.params).await
     } else {
@@ -427,12 +455,33 @@ async fn hello(
     if ctx.greeted {
         return Err(RpcError::new(INVALID_REQUEST, "hello already completed"));
     }
-    let p: HelloParams = serde_json::from_value(params)
-        .map_err(|e| RpcError::new(INVALID_PARAMS, format!("invalid hello params: {e}")))?;
+    let has_token = params.get("operator_token").is_some() || params.get("run_token").is_some();
+    let p: HelloParams = serde_json::from_value(params).map_err(|e| {
+        let message = if has_token {
+            "invalid hello params".to_string()
+        } else {
+            format!("invalid hello params: {e}")
+        };
+        RpcError::new(INVALID_PARAMS, message)
+    })?;
+    if let Some(token) = p.operator_token.as_deref() {
+        if !p.inspect || p.run_id.is_some() {
+            return Err(RpcError::new(
+                INVALID_REQUEST,
+                "operator token requires inspect: true and no run_id",
+            ));
+        }
+        if !bool::from(token_hash(token).ct_eq(&state.operator_token_hash)) {
+            return Err(RpcError::new(INVALID_REQUEST, "invalid operator token"));
+        }
+        ctx.operator = true;
+    }
     if p.inspect && p.run_id.is_none() {
         // Inspection only: no session row, so a `status` or `runs show` leaves no trace.
         ctx.greeted = true;
-        return serde_json::to_value(hello_result(state, String::new(), None, 0)).map_err(internal);
+        let mut result = hello_result(state, String::new(), None, 0);
+        result.operator = ctx.operator;
+        return serde_json::to_value(result).map_err(internal);
     }
     let result = if let Some(run_id) = p.run_id {
         let id = run_id.clone();
@@ -447,7 +496,7 @@ async fn hello(
             .as_deref()
             .zip(expected.as_deref())
             .is_some_and(|(token, hash)| {
-                let actual = run_token_hash(token);
+                let actual = token_hash(token);
                 bool::from(actual.as_slice().ct_eq(hash))
             });
         if !valid {
@@ -489,6 +538,7 @@ fn hello_result(
     depth: u32,
 ) -> HelloResult {
     HelloResult {
+        operator: false,
         session_id,
         run_id,
         depth,

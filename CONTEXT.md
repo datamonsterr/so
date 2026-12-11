@@ -85,6 +85,12 @@ _Avoid_: Admin connection, root connection, operator session
 A per-connection live event stream opened with `subscribe` on the supervisor socket (up to 16 per connection), delivering redacted `subscription/event` and `subscription/lagged` notifications within the caller's visibility scope until `unsubscribe`, connection close, or supervisor shutdown.
 _Avoid_: Event stream, SSE feed (that is the web UI stream)
 
+**Operator connection**:
+An Inspect connection that also presented the Operator token.
+
+**Operator token**:
+The owner-only persisted secret file that a trusted local client reads to open an Operator connection.
+
 **Login code**:
 A single-use browser sign-in secret valid for 60 seconds, minted per `ui_start` call and carried in the login URL fragment. The browser exchanges it for the session cookie; it is never the persistent UI token.
 _Avoid_: One-time token, magic link, session key

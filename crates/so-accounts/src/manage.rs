@@ -132,6 +132,15 @@ fn ensure_no_shadow(cfg: &Config, host: &HostEnv, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Overrides for a single named account at creation.
+#[derive(Debug, Default)]
+pub struct AddOptions<'a> {
+    pub home: Option<&'a str>,
+    pub cap: Option<u32>,
+    pub priority: Option<i32>,
+    pub pools: Option<Vec<String>>,
+}
+
 /// Creates the credential home (agy: with `.gemini/`, mode 0700), the account
 /// file and the wrapper. The home defaults to `~/.<name>`.
 pub fn add(
@@ -142,8 +151,42 @@ pub fn add(
     name: &str,
     home: Option<&str>,
 ) -> Result<AccountFile> {
-    let home_spec = home.map_or_else(|| format!("~/.{name}"), str::to_string);
-    let account = AccountFile::new(name, harness, &home_spec, harness.as_str())?;
+    add_with_options(
+        paths,
+        cfg,
+        host,
+        harness,
+        name,
+        AddOptions {
+            home,
+            ..AddOptions::default()
+        },
+    )
+}
+
+/// Like [add], with overrides validated and applied before creating any files.
+pub fn add_with_options(
+    paths: &Paths,
+    cfg: &Config,
+    host: &HostEnv,
+    harness: Harness,
+    name: &str,
+    options: AddOptions<'_>,
+) -> Result<AccountFile> {
+    let home_spec = options
+        .home
+        .map_or_else(|| format!("~/.{name}"), str::to_string);
+    let mut account = AccountFile::new(name, harness, &home_spec, harness.as_str())?;
+    if let Some(cap) = options.cap {
+        account.cap = cap;
+    }
+    if let Some(priority) = options.priority {
+        account.priority = priority;
+    }
+    if let Some(pools) = options.pools {
+        account.pools = pools;
+    }
+    account.validate()?;
     ensure_new(paths, name)?;
     ensure_no_shadow(cfg, host, name)?;
     check_single_agy(paths, host, name, harness)?;

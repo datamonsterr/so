@@ -38,6 +38,9 @@ pub fn merge_pass_env<'a>(lists: impl IntoIterator<Item = &'a [String]>) -> Vec<
     out
 }
 
+/// These names are reserved. The Operator token is obtained only from its private file.
+const OPERATOR_TOKEN_ENV: [&str; 2] = ["SO_OPERATOR_TOKEN", "SUPERORCHESTRATOR_OPERATOR_TOKEN"];
+
 /// Starts from an empty environment, inherits only baseline and explicitly named
 /// variables, then restores caller-set values and removals. Values stay as OS
 /// strings, and explicit driver/account settings always win over inheritance.
@@ -60,6 +63,9 @@ pub fn isolate(command: &mut Command, pass_env: &[String]) {
                 command.env_remove(key);
             }
         }
+    }
+    for name in OPERATOR_TOKEN_ENV {
+        command.env_remove(name);
     }
 }
 
@@ -86,6 +92,8 @@ mod tests {
         }
         for name in [
             "SO_TEST_SECRET",
+            "SO_OPERATOR_TOKEN",
+            "SUPERORCHESTRATOR_OPERATOR_TOKEN",
             "GITHUB_TOKEN",
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
@@ -102,6 +110,20 @@ mod tests {
         ] {
             assert!(!allowed(OsStr::new(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn operator_token_env_cannot_be_passed_through() {
+        let mut command = Command::new("/usr/bin/env");
+        let pass_env = OPERATOR_TOKEN_ENV.map(str::to_string);
+        for name in &pass_env {
+            command.env(name, "secret");
+        }
+        isolate(&mut command, &pass_env);
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        let output = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.contains("OPERATOR_TOKEN="), "{output}");
     }
 
     #[test]

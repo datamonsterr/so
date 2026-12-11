@@ -67,6 +67,7 @@ pub async fn serve_stdio(opts: McpOptions) -> anyhow::Result<()> {
                 .run_id
                 .as_ref()
                 .and_then(|_| so_core::env::get("RUN_TOKEN")),
+            operator_token: None,
             pid: Some(std::process::id()),
             inspect: false,
         },

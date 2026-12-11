@@ -1,11 +1,13 @@
 //! Method handlers registered on the supervisor's router.
 
+pub(crate) mod accounts;
 mod agents;
 mod harnesses;
 pub mod route;
 
 pub use agents::agents_view;
 pub use harnesses::harnesses_view;
+pub(crate) use harnesses::sign_in_state_of;
 
 use std::sync::Arc;
 

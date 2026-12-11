@@ -876,6 +876,7 @@ impl RunManager {
             error_kind: None,
             result_json: None,
             reason: Some("review accepted".into()),
+            actor: None,
             flag_account: false,
             limit: None,
             control: None,

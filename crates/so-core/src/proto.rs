@@ -71,6 +71,16 @@ pub const METHOD_DECIDER_GET: &str = "decider_get";
 pub const METHOD_DECIDER_SET: &str = "decider_set";
 /// Sends one live request to the decider (inspect connections only).
 pub const METHOD_DECIDER_TEST: &str = "decider_test";
+/// Lists accounts with the same details as the full harnesses view.
+pub const METHOD_ACCOUNT_LIST: &str = "account_list";
+pub const METHOD_ACCOUNT_ADD: &str = "account_add";
+pub const METHOD_ACCOUNT_ENABLE: &str = "account_enable";
+pub const METHOD_ACCOUNT_DISABLE: &str = "account_disable";
+pub const METHOD_ACCOUNT_FLAG: &str = "account_flag";
+pub const METHOD_ACCOUNT_REMOVE: &str = "account_remove";
+pub const METHOD_ACCOUNT_LOGIN_START: &str = "account_login_start";
+pub const METHOD_ACCOUNT_LOGIN_POLL: &str = "account_login_poll";
+pub const METHOD_ACCOUNT_LOGIN_CANCEL: &str = "account_login_cancel";
 /// Starts the web UI inside the supervisor (CLI `ui`).
 pub const METHOD_UI_START: &str = "ui_start";
 /// JSON-RPC notification to cancel an in-flight request on the connection.
@@ -81,7 +91,7 @@ fn jsonrpc() -> String {
 }
 
 /// A JSON-RPC request. `id` is a number or a string.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     #[serde(default = "jsonrpc")]
     pub jsonrpc: String,
@@ -89,6 +99,22 @@ pub struct Request {
     pub method: String,
     #[serde(default)]
     pub params: Value,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("Request");
+        debug
+            .field("jsonrpc", &self.jsonrpc)
+            .field("id", &self.id)
+            .field("method", &self.method);
+        if self.method == METHOD_HELLO {
+            debug.field("params", &"[REDACTED]");
+        } else {
+            debug.field("params", &self.params);
+        }
+        debug.finish()
+    }
 }
 
 impl Request {
@@ -187,6 +213,9 @@ pub struct HelloParams {
     /// Secret proof for `run_id`; never included in a hello result or public run view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_token: Option<String>,
+    /// Secret proof for an Operator connection. Only valid on a runless inspect hello.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_token: Option<String>,
     #[serde(default)]
     pub pid: Option<u32>,
     /// Read or control calls only: no session row is opened (SPEC 3.1: only `mcp` opens a
@@ -202,6 +231,10 @@ impl std::fmt::Debug for HelloParams {
             .field("cwd", &self.cwd)
             .field("run_id", &self.run_id)
             .field("run_token", &self.run_token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "operator_token",
+                &self.operator_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("pid", &self.pid)
             .field("inspect", &self.inspect)
             .finish()
@@ -210,6 +243,8 @@ impl std::fmt::Debug for HelloParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct HelloResult {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub operator: bool,
     pub session_id: String,
     #[serde(default)]
     pub run_id: Option<String>,
@@ -723,6 +758,116 @@ pub struct AccountView {
     /// Active manual or automatic cooldowns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flags: Option<Vec<AccountFlag>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AccountsListResult {
+    pub accounts: Vec<AccountView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AccountAddParams {
+    pub name: String,
+    pub harness: Harness,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pools: Option<Vec<String>>,
+}
+
+/// Account name for enable, disable and login start.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AccountNameParams {
+    pub name: String,
+}
+
+/// A cooldown end as an RFC 3339 timestamp or a duration such as `2h`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum AccountFlagUntil {
+    At(chrono::DateTime<chrono::Utc>),
+    Duration(crate::HumanDuration),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AccountFlagParams {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<AccountFlagUntil>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AccountRemoveParams {
+    pub name: String,
+    #[serde(default)]
+    pub purge: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AccountRemoveResult {
+    pub removed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AccountLoginRef {
+    pub login_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountLoginMode {
+    Running,
+    Manual,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AccountLoginStart {
+    pub login_id: String,
+    pub mode: AccountLoginMode,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountLoginState {
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AccountLoginStatus {
+    pub login_id: String,
+    pub mode: AccountLoginMode,
+    pub state: AccountLoginState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub output_tail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_in: Option<SignInState>,
 }
 
 /// A cooldown on an account (or one of its pools).

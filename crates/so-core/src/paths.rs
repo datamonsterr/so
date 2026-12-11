@@ -116,6 +116,10 @@ impl Paths {
     pub fn state_db(&self) -> PathBuf {
         self.config_dir.join("state.db")
     }
+    /// The supervisor's owner-only persisted Operator token.
+    pub fn operator_token(&self) -> PathBuf {
+        self.config_dir.join("operator").join("operator-token")
+    }
     pub fn runs_dir(&self) -> PathBuf {
         self.config_dir.join("runs")
     }
