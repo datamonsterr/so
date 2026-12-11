@@ -265,7 +265,7 @@ async fn login_is_exclusive_and_cancels_the_process_group() {
         "codex",
         r#"
 printf 'https://example.test/device\n'
-(sleep 2; touch "$CODEX_HOME/late-marker") &
+(sleep 5; touch "$CODEX_HOME/late-marker") &
 wait
 "#,
     );
@@ -293,7 +293,9 @@ wait
     .unwrap();
     assert_eq!(status.state, AccountLoginState::Cancelled);
     assert_eq!(c.account_login_poll(&login.login_id).await.unwrap(), status);
-    tokio::time::sleep(Duration::from_millis(2200)).await;
+    // The background child would touch the marker 5 s after start; slow CI runners need
+    // the margin between starting the login and cancelling it.
+    tokio::time::sleep(Duration::from_millis(5500)).await;
     assert!(!env.home.join(".codex-wait/late-marker").exists());
     let restarted = c.account_login_start("codex-wait").await.unwrap();
     assert_ne!(restarted.login_id, login.login_id);
