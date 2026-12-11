@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -11,9 +11,10 @@ use so_core::SessionKind;
 use so_core::proto::{
     HelloParams, HelloResult, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_CANCEL_AGENT,
     METHOD_CANCEL_WORKFLOW, METHOD_DECIDER_GET, METHOD_DECIDER_SET, METHOD_DECIDER_TEST,
-    METHOD_GET_RUN, METHOD_JOIN_RUN, METHOD_LIST_AGENTS, METHOD_LIST_HARNESSES, METHOD_NOT_FOUND,
-    METHOD_READ_MESSAGES, METHOD_ROUTE, METHOD_STATUS, METHOD_UI_START, METHOD_WAIT_AGENT,
-    METHOD_WORKFLOW_STATUS, NOT_FOUND, Notification, Request, Response, RpcError, StatusResult,
+    METHOD_GET_RUN, METHOD_JOIN_RUN, METHOD_LIST_AGENTS, METHOD_LIST_HARNESSES, METHOD_LIST_RUNS,
+    METHOD_NOT_FOUND, METHOD_READ_MESSAGES, METHOD_ROUTE, METHOD_STATUS, METHOD_SUBSCRIBE,
+    METHOD_UI_START, METHOD_UNSUBSCRIBE, METHOD_WAIT_AGENT, METHOD_WORKFLOW_STATUS, NOT_FOUND,
+    Notification, Request, Response, RpcError, StatusResult,
 };
 use so_store::SessionRow;
 use subtle::ConstantTimeEq;
@@ -73,6 +74,79 @@ impl Notifier {
         line.push('\n');
         self.tx.try_send(line).is_ok()
     }
+
+    /// Non-blocking notification send for live event subscriptions.
+    pub(crate) fn try_notify(&self, method: &str, params: impl Serialize) -> TrySendOutcome {
+        let Ok(params) = serde_json::to_value(params) else {
+            return TrySendOutcome::Sent;
+        };
+        let note = Notification {
+            jsonrpc: so_core::proto::JSONRPC.to_string(),
+            method: method.to_string(),
+            params,
+        };
+        let Ok(mut line) = serde_json::to_string(&note) else {
+            return TrySendOutcome::Sent;
+        };
+        line.push('\n');
+        match self.tx.try_send(line) {
+            Ok(()) => TrySendOutcome::Sent,
+            Err(mpsc::error::TrySendError::Full(_)) => TrySendOutcome::Full,
+            Err(mpsc::error::TrySendError::Closed(_)) => TrySendOutcome::Closed,
+        }
+    }
+}
+
+/// Outcome of a non-blocking [`Notifier::try_notify`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrySendOutcome {
+    Sent,
+    Full,
+    Closed,
+}
+
+/// Maximum concurrent live event subscriptions allowed per connection.
+pub(crate) const MAX_SUBSCRIPTIONS_PER_CONN: usize = 16;
+
+#[derive(Debug, Clone)]
+pub(crate) struct SubControl {
+    pub stop: watch::Sender<bool>,
+    pub stopped: watch::Receiver<bool>,
+}
+
+/// Per-connection registry of active `subscribe` streams.
+#[derive(Debug, Default)]
+pub(crate) struct ConnectionSubs {
+    map: Mutex<HashMap<String, SubControl>>,
+}
+
+impl ConnectionSubs {
+    pub(crate) fn is_full(&self) -> bool {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_SUBSCRIPTIONS_PER_CONN
+    }
+
+    pub(crate) fn insert_checked(&self, id: String, ctl: SubControl) -> bool {
+        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= MAX_SUBSCRIPTIONS_PER_CONN {
+            return false;
+        }
+        g.insert(id, ctl);
+        true
+    }
+
+    pub(crate) fn take(&self, id: &str) -> Option<SubControl> {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+    }
+
+    pub(crate) fn remove(&self, id: &str) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
 }
 
 /// Per-connection context handed to every handler.
@@ -91,6 +165,7 @@ pub struct ConnCtx {
     pub via_ui: bool,
     /// Keeps the `closed` channel open for contexts that have no connection.
     _keep: Option<Arc<watch::Sender<bool>>>,
+    subs: Arc<ConnectionSubs>,
 }
 
 impl ConnCtx {
@@ -105,6 +180,7 @@ impl ConnCtx {
             cancelled: None,
             via_ui: false,
             _keep: None,
+            subs: Arc::default(),
         }
     }
 
@@ -147,6 +223,7 @@ impl ConnCtx {
             cancelled: None,
             via_ui: true,
             _keep: Some(Arc::new(closed_tx)),
+            subs: Arc::default(),
         }
     }
 
@@ -191,6 +268,15 @@ impl ConnCtx {
 
     pub fn is_closed(&self) -> bool {
         *self.closed.borrow() || self.is_cancelled()
+    }
+
+    /// Connection-level close/shutdown signal (ignoring per-request cancellation).
+    pub(crate) fn connection_closed(&self) -> watch::Receiver<bool> {
+        self.closed.clone()
+    }
+
+    pub(crate) fn subscriptions(&self) -> &Arc<ConnectionSubs> {
+        &self.subs
     }
 }
 
@@ -263,6 +349,9 @@ const INSPECT_METHODS: &[&str] = &[
     METHOD_STATUS,
     METHOD_ROUTE,
     METHOD_GET_RUN,
+    METHOD_LIST_RUNS,
+    METHOD_SUBSCRIBE,
+    METHOD_UNSUBSCRIBE,
     METHOD_WAIT_AGENT,
     METHOD_READ_MESSAGES,
     METHOD_LIST_HARNESSES,

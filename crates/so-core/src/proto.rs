@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::report::{Checkpoint, RunReport};
-use crate::types::{Choice, ErrorKind, Event, Harness, Headroom, Isolation, MessageKind, RunState};
+use crate::types::{
+    Choice, ErrorKind, Event, EventType, Harness, Headroom, Isolation, MessageKind, RunState,
+};
 
 pub const JSONRPC: &str = "2.0";
 
@@ -34,6 +36,16 @@ pub const METHOD_ROUTE: &str = "route";
 pub const METHOD_SPAWN_AGENT: &str = "spawn_agent";
 pub const METHOD_WAIT_AGENT: &str = "wait_agent";
 pub const METHOD_GET_RUN: &str = "get_run";
+/// Queries persisted runs with filters and keyset pagination (socket API only).
+pub const METHOD_LIST_RUNS: &str = "list_runs";
+/// Opens a live event subscription on the current connection (socket API only).
+pub const METHOD_SUBSCRIBE: &str = "subscribe";
+/// Closes a live event subscription on the current connection (socket API only).
+pub const METHOD_UNSUBSCRIBE: &str = "unsubscribe";
+/// Server-pushed event for an active subscription.
+pub const NOTIFICATION_SUBSCRIPTION_EVENT: &str = "subscription/event";
+/// Server-pushed notice that events were dropped because the connection write queue filled.
+pub const NOTIFICATION_SUBSCRIPTION_LAGGED: &str = "subscription/lagged";
 pub const METHOD_SEND_MESSAGE: &str = "send_message";
 pub const METHOD_READ_MESSAGES: &str = "read_messages";
 pub const METHOD_CANCEL_AGENT: &str = "cancel_agent";
@@ -942,6 +954,125 @@ pub struct AskParentResult {
     pub timed_out: bool,
 }
 
+/// Parameters of `list_runs`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListRunsParams {
+    /// Filter to these states; empty matches all states.
+    #[serde(default)]
+    pub states: Vec<RunState>,
+    /// Filter to this session id.
+    #[serde(default)]
+    pub session: Option<String>,
+    /// Filter to runs whose `worktree_repo` equals this path or whose `cwd` is equal to or under it.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Filter to direct children of this parent run id.
+    #[serde(default)]
+    pub parent_run: Option<String>,
+    /// Include only runs with `created_at >= since`.
+    #[serde(default)]
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
+    /// Page size (default 50, clamped to 1..=500).
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Opaque keyset cursor returned by a previous `list_runs` call.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// Compact metadata summary of one run returned by `list_runs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RunSummary {
+    pub id: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run: Option<String>,
+    #[serde(default)]
+    pub depth: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    pub harness: Harness,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    pub state: RunState,
+    #[serde(default)]
+    pub review: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<ErrorKind>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Redacted, normalized prompt excerpt (at most 200 characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Result of `list_runs`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ListRunsResult {
+    #[serde(default)]
+    pub runs: Vec<RunSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Parameters of `subscribe`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubscribeParams {
+    /// Run ids or unique prefixes; `None` subscribes to all visible runs.
+    #[serde(default)]
+    pub runs: Option<Vec<String>>,
+    /// Event types to receive; `None` subscribes to all event types.
+    #[serde(default)]
+    pub types: Option<Vec<EventType>>,
+}
+
+/// Result of `subscribe`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SubscribeResult {
+    pub subscription_id: String,
+}
+
+/// Parameters of `unsubscribe`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnsubscribeParams {
+    pub subscription_id: String,
+}
+
+/// Notification payload for `subscription/event`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SubscriptionEvent {
+    pub subscription_id: String,
+    pub seq: u64,
+    pub event: Event,
+}
+
+/// Notification payload for `subscription/lagged`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SubscriptionLagged {
+    pub subscription_id: String,
+    pub dropped: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,5 +1223,51 @@ mod tests {
         let explicit_true: WaitParams =
             serde_json::from_str(r#"{"runs":["r1"],"include_progress":true}"#).unwrap();
         assert!(explicit_true.include_progress);
+    }
+
+    #[test]
+    fn list_runs_and_subscribe_params_reject_unknown_fields() {
+        let lr: ListRunsParams = serde_json::from_str("{}").unwrap();
+        assert!(lr.states.is_empty());
+        assert!(serde_json::from_str::<ListRunsParams>(r#"{"bogus":1}"#).is_err());
+
+        let sub: SubscribeParams = serde_json::from_str("{}").unwrap();
+        assert!(sub.runs.is_none());
+        assert!(sub.types.is_none());
+        assert!(serde_json::from_str::<SubscribeParams>(r#"{"bogus":1}"#).is_err());
+
+        assert!(serde_json::from_str::<UnsubscribeParams>(r#"{"subscription_id":"s1"}"#).is_ok());
+        assert!(
+            serde_json::from_str::<UnsubscribeParams>(r#"{"subscription_id":"s1","bogus":1}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn subscription_notifications_round_trip() {
+        let ev = SubscriptionEvent {
+            subscription_id: "sub-1".into(),
+            seq: 42,
+            event: Event {
+                id: "ev-1".into(),
+                session_id: "sess-1".into(),
+                run_id: Some("run-1".into()),
+                ts: chrono::Utc::now(),
+                event_type: EventType::RunQueued,
+                data: serde_json::json!({"ok": true}),
+            },
+        };
+        let s = serde_json::to_string(&ev).unwrap();
+        assert_eq!(serde_json::from_str::<SubscriptionEvent>(&s).unwrap(), ev);
+
+        let lagged = SubscriptionLagged {
+            subscription_id: "sub-1".into(),
+            dropped: 7,
+        };
+        let s = serde_json::to_string(&lagged).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SubscriptionLagged>(&s).unwrap(),
+            lagged
+        );
     }
 }

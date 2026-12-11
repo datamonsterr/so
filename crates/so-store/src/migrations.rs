@@ -158,8 +158,14 @@ const V12: &str = "
 ALTER TABLE run_meta ADD COLUMN prose_result INTEGER;
 ";
 
+const V13: &str = "
+-- Keyset pagination indexes for list_runs (created_at DESC, id DESC).
+CREATE INDEX IF NOT EXISTS idx_runs_created_id ON runs(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_session_created_id ON runs(session_id, created_at DESC, id DESC);
+";
+
 /// Ordered migrations; entry `i` brings the database to version `i + 1`.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13];
 
 /// Latest schema version known to this build.
 pub fn latest_version() -> i64 {

@@ -10,7 +10,9 @@ use so_core::{RunState, new_id};
 
 use crate::codec::*;
 use crate::error::{Result, StoreError};
-use crate::rows::{AttemptRow, FinishPatch, InsertRun, Reassign, ResumeClaim, RunPatch, RunRow};
+use crate::rows::{
+    AttemptRow, FinishPatch, InsertRun, Reassign, ResumeClaim, RunPatch, RunQuery, RunRow,
+};
 use crate::store::Store;
 
 const COLS: &str = "id, session_id, parent_run_id, depth, name, agent, choice_id, harness, \
@@ -914,6 +916,94 @@ impl Store {
             &format!("SELECT {COLS} FROM runs ORDER BY created_at DESC, id DESC LIMIT ?1"),
             [limit as i64],
         )
+    }
+
+    /// Queries runs matching `q` in `(created_at DESC, id DESC)` order using keyset pagination.
+    pub fn query_runs_page(&self, q: &RunQuery) -> Result<Vec<RunRow>> {
+        let mut cte = String::new();
+        let mut conds: Vec<String> = Vec::new();
+        let mut args: Vec<Box<dyn ToSql>> = Vec::new();
+        if let Some(root) = &q.subtree_root {
+            args.push(Box::new(root.clone()));
+            let p = args.len();
+            cte = format!(
+                "WITH RECURSIVE subtree(id) AS (\
+                    SELECT id FROM runs WHERE id = ?{p} \
+                    UNION \
+                    SELECT r.id FROM runs r JOIN subtree s ON r.parent_run_id = s.id \
+                    WHERE r.session_id = (SELECT session_id FROM runs WHERE id = ?{p})\
+                 ) "
+            );
+            conds.push("id IN (SELECT id FROM subtree)".to_string());
+        }
+        if !q.states.is_empty() {
+            let mut placeholders = Vec::with_capacity(q.states.len());
+            for state in &q.states {
+                args.push(Box::new(enum_to_sql(state)));
+                placeholders.push(format!("?{}", args.len()));
+            }
+            conds.push(format!("state IN ({})", placeholders.join(",")));
+        }
+        if let Some(session_id) = &q.session_id {
+            args.push(Box::new(session_id.clone()));
+            conds.push(format!("session_id = ?{}", args.len()));
+        }
+        if let Some(parent_run_id) = &q.parent_run_id {
+            args.push(Box::new(parent_run_id.clone()));
+            conds.push(format!("parent_run_id = ?{}", args.len()));
+        }
+        if let Some(since) = &q.since {
+            args.push(Box::new(ts_to_sql(since)));
+            conds.push(format!("created_at >= ?{}", args.len()));
+        }
+        if !q.repo_paths.is_empty() {
+            let mut repo_conds = Vec::new();
+            for path in &q.repo_paths {
+                if path.is_empty() {
+                    continue;
+                }
+                args.push(Box::new(path.clone()));
+                let p_idx = args.len();
+                let prefix = if path == "/" {
+                    "/".to_string()
+                } else {
+                    format!("{path}/")
+                };
+                args.push(Box::new(prefix));
+                let pre_idx = args.len();
+                repo_conds.push(format!(
+                    "(worktree_repo = ?{p_idx} OR cwd = ?{p_idx} OR substr(cwd, 1, length(?{pre_idx})) = ?{pre_idx})"
+                ));
+            }
+            if repo_conds.is_empty() {
+                conds.push("0".to_string());
+            } else {
+                conds.push(format!("({})", repo_conds.join(" OR ")));
+            }
+        }
+        if let Some((ts, id)) = &q.after {
+            args.push(Box::new(ts_to_sql(ts)));
+            let ts_idx = args.len();
+            args.push(Box::new(id.clone()));
+            let id_idx = args.len();
+            conds.push(format!(
+                "(created_at < ?{ts_idx} OR (created_at = ?{ts_idx} AND id < ?{id_idx}))"
+            ));
+        }
+        let where_ = if conds.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conds.join(" AND "))
+        };
+        args.push(Box::new(q.limit as i64));
+        let sql = format!(
+            "{cte}SELECT {COLS} FROM runs {where_} ORDER BY created_at DESC, id DESC LIMIT ?{}",
+            args.len()
+        );
+        let conn = self.conn();
+        let mut st = conn.prepare(&sql)?;
+        let rows = st.query_map(rusqlite::params_from_iter(args.iter().map(|b| &**b)), map)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Runs not in a terminal state, including `queued` (unlike the slot counts).
@@ -1826,5 +1916,195 @@ pub(crate) mod tests {
         assert!(s.get_run_prose_result(&r.id).unwrap());
         s.set_run_prose_result(&r.id, false).unwrap();
         assert!(!s.get_run_prose_result(&r.id).unwrap());
+    }
+
+    #[test]
+    fn query_runs_page_filters_subtree_and_keyset_cursor() {
+        let (s, sid1) = setup();
+        let s2 = session(None);
+        let sid2 = s2.id.clone();
+        s.insert_session(&s2).unwrap();
+
+        let base = crate::codec::now();
+        let make = |id: &str,
+                    session: &str,
+                    parent: Option<&str>,
+                    state: RunState,
+                    cwd: Option<&str>,
+                    worktree_repo: Option<&str>,
+                    created_at: DateTime<Utc>| RunRow {
+            id: id.into(),
+            session_id: session.into(),
+            parent_run_id: parent.map(String::from),
+            depth: if parent.is_some() { 2 } else { 1 },
+            name: None,
+            agent: None,
+            choice_id: None,
+            harness: Harness::Claude,
+            account: None,
+            model: None,
+            effort: None,
+            cwd: cwd.map(String::from),
+            worktree_path: None,
+            branch: None,
+            native_session_id: None,
+            state,
+            review: false,
+            output_schema: None,
+            result_json: None,
+            checkpoints_json: None,
+            report_json: None,
+            error_kind: None,
+            prompt: None,
+            created_at,
+            started_at: None,
+            finished_at: None,
+            isolation: so_core::Isolation::None,
+            max_turns: None,
+            worktree_base: None,
+            worktree_repo: worktree_repo.map(String::from),
+            timeout_ms: None,
+        };
+
+        let t0 = base;
+        let t1 = base + chrono::Duration::seconds(10);
+        let t2 = base + chrono::Duration::seconds(20);
+        let rows = [
+            make(
+                "r-root",
+                &sid1,
+                None,
+                RunState::Running,
+                Some("/repos/app"),
+                None,
+                t0,
+            ),
+            make(
+                "r-child-a",
+                &sid1,
+                Some("r-root"),
+                RunState::Succeeded,
+                Some("/repos/app/sub"),
+                None,
+                t1,
+            ),
+            make(
+                "r-child-b",
+                &sid1,
+                Some("r-root"),
+                RunState::Failed,
+                Some("/other/dir"),
+                Some("/repos/app"),
+                t1,
+            ),
+            make(
+                "r-grandchild",
+                &sid1,
+                Some("r-child-a"),
+                RunState::Queued,
+                Some("/repos/app2"),
+                None,
+                t2,
+            ),
+            make(
+                "r-sibling",
+                &sid1,
+                None,
+                RunState::Running,
+                Some("/repos/app-extra"),
+                None,
+                t2,
+            ),
+            make(
+                "r-other-sess",
+                &sid2,
+                None,
+                RunState::Running,
+                Some("/repos/app"),
+                None,
+                t2,
+            ),
+        ];
+        for r in &rows {
+            s.insert_run(r).unwrap();
+        }
+
+        // Order and keyset cursor across equal timestamps (t2, t1, t0).
+        let p1 = s
+            .query_runs_page(&RunQuery {
+                limit: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            p1.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r-sibling", "r-other-sess"]
+        );
+        let last1 = p1.last().unwrap();
+        let p2 = s
+            .query_runs_page(&RunQuery {
+                after: Some((last1.created_at, last1.id.clone())),
+                limit: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            p2.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r-grandchild", "r-child-b"]
+        );
+        let last2 = p2.last().unwrap();
+        let p3 = s
+            .query_runs_page(&RunQuery {
+                after: Some((last2.created_at, last2.id.clone())),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            p3.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r-child-a", "r-root"]
+        );
+
+        // Repo filter matches worktree_repo exact, cwd exact, cwd under repo, not /repos/app2 or /repos/app-extra.
+        let by_repo = s
+            .query_runs_page(&RunQuery {
+                repo_paths: vec!["/repos/app".into()],
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            by_repo.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r-other-sess", "r-child-b", "r-child-a", "r-root"]
+        );
+
+        // Subtree filter returns root and all descendants, excluding sibling and other session.
+        let subtree = s
+            .query_runs_page(&RunQuery {
+                subtree_root: Some("r-root".into()),
+                session_id: Some(sid1.clone()),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            subtree.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r-grandchild", "r-child-b", "r-child-a", "r-root"]
+        );
+
+        // States + since + parent_run filters.
+        let filtered = s
+            .query_runs_page(&RunQuery {
+                states: vec![RunState::Succeeded, RunState::Failed],
+                parent_run_id: Some("r-root".into()),
+                since: Some(t1),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            filtered.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["r-child-b", "r-child-a"]
+        );
     }
 }

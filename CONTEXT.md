@@ -81,6 +81,10 @@ _Avoid_: RPC key, run password, session token
 A sessionless, runless connection to the supervisor socket that acts as the operator (the CLI, the terminal UI, the web UI). It is not scoped to a session or subtree, and it is the only kind that may call `ui_start`.
 _Avoid_: Admin connection, root connection, operator session
 
+**Subscription**:
+A per-connection live event stream opened with `subscribe` on the supervisor socket (up to 16 per connection), delivering redacted `subscription/event` and `subscription/lagged` notifications within the caller's visibility scope until `unsubscribe`, connection close, or supervisor shutdown.
+_Avoid_: Event stream, SSE feed (that is the web UI stream)
+
 **Login code**:
 A single-use browser sign-in secret valid for 60 seconds, minted per `ui_start` call and carried in the login URL fragment. The browser exchanges it for the session cookie; it is never the persistent UI token.
 _Avoid_: One-time token, magic link, session key

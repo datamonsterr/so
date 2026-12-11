@@ -8,10 +8,11 @@ use serde_json::Value;
 use so_core::proto::{
     EmptyParams, GetRunParams, INVALID_PARAMS, INVALID_REQUEST, METHOD_ACCEPT_RUN,
     METHOD_ASK_ADVISOR, METHOD_ASK_PARENT, METHOD_CANCEL_AGENT, METHOD_CANCEL_WORKFLOW,
-    METHOD_FORK_AGENT, METHOD_GET_RUN, METHOD_JOIN_RUN, METHOD_READ_MESSAGES, METHOD_REJECT_RUN,
-    METHOD_REPORT_PROGRESS, METHOD_RUN_WORKFLOW, METHOD_SEND_MESSAGE, METHOD_SPAWN_AGENT,
-    METHOD_WAIT_AGENT, METHOD_WORKFLOW_STATUS, RpcError, RunRef, SpawnParams, SpawnResult,
-    WaitParams, WaitResult, WorkflowStatusParams,
+    METHOD_FORK_AGENT, METHOD_GET_RUN, METHOD_JOIN_RUN, METHOD_LIST_RUNS, METHOD_READ_MESSAGES,
+    METHOD_REJECT_RUN, METHOD_REPORT_PROGRESS, METHOD_RUN_WORKFLOW, METHOD_SEND_MESSAGE,
+    METHOD_SPAWN_AGENT, METHOD_SUBSCRIBE, METHOD_UNSUBSCRIBE, METHOD_WAIT_AGENT,
+    METHOD_WORKFLOW_STATUS, RpcError, RunRef, SpawnParams, SpawnResult, WaitParams, WaitResult,
+    WorkflowStatusParams,
 };
 use so_core::{Checkpoint, RunState};
 
@@ -86,6 +87,23 @@ pub(super) fn register(state: &Arc<SupervisorState>) {
             };
             json(m.run_view_with(row, mode).await?)
         }
+    });
+    let m = runs.clone();
+    state.router.register(METHOD_LIST_RUNS, move |ctx, p| {
+        let m = m.clone();
+        async move { json(m.list_runs(&ctx, params(p)?).await?) }
+    });
+    let m = runs.clone();
+    let shutdown = state.shutdown_signal();
+    state.router.register(METHOD_SUBSCRIBE, move |ctx, p| {
+        let m = m.clone();
+        let shutdown = shutdown.clone();
+        async move { json(m.subscribe_events(&ctx, shutdown, params(p)?).await?) }
+    });
+    let m = runs.clone();
+    state.router.register(METHOD_UNSUBSCRIBE, move |ctx, p| {
+        let m = m.clone();
+        async move { json(m.unsubscribe_events(&ctx, params(p)?).await?) }
     });
     let m = runs.clone();
     state.router.register(METHOD_CANCEL_AGENT, move |ctx, p| {
