@@ -1,12 +1,17 @@
 //! Process liveness and identity, used to tell whether a recorded wrapper session is
 //! still running (a pid alone can be reused by an unrelated process).
 
+#[cfg(unix)]
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::sync::Mutex;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 /// True when a process with this pid exists (signal 0; EPERM still means it exists).
+#[cfg(unix)]
 pub fn pid_alive(pid: i64) -> bool {
     let Some(p) = i32::try_from(pid)
         .ok()
@@ -26,6 +31,7 @@ pub fn pid_alive(pid: i64) -> bool {
 /// `ps -o lstart=` under a fixed locale and time zone and keep it as epoch seconds, so
 /// the token does not depend on the environment of the caller. `None` when it cannot be
 /// read.
+#[cfg(unix)]
 pub fn process_start(pid: i64) -> Option<String> {
     let token = if cfg!(target_os = "linux") {
         std::fs::read_to_string(format!("/proc/{pid}/stat"))
@@ -40,7 +46,7 @@ pub fn process_start(pid: i64) -> Option<String> {
     token
 }
 
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg(unix)]
 fn ps_start(pid: i64) -> Option<String> {
     let out = Command::new("ps")
         .args(["-o", "lstart=", "-p", &pid.to_string()])
@@ -57,13 +63,14 @@ fn ps_start(pid: i64) -> Option<String> {
 }
 
 /// `Wed Oct 22 10:11:12 2026` (UTC, C locale) as epoch seconds.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg(unix)]
 fn parse_lstart(s: &str) -> Option<String> {
     let t = chrono::NaiveDateTime::parse_from_str(s.trim(), "%a %b %e %H:%M:%S %Y").ok()?;
     Some(t.and_utc().timestamp().to_string())
 }
 
 /// [`process_start`], remembered for [`START_TTL`] where reading it spawns `ps`.
+#[cfg(unix)]
 fn process_start_cached(pid: i64) -> Option<String> {
     if cfg!(target_os = "linux") {
         return process_start(pid);
@@ -84,10 +91,12 @@ fn process_start_cached(pid: i64) -> Option<String> {
     tok
 }
 
+#[cfg(unix)]
 const START_TTL: Duration = Duration::from_secs(30);
 
 /// Field 22 of `/proc/<pid>/stat`. The command name (field 2) may contain spaces and
 /// parentheses, so count from the last `)`.
+#[cfg(unix)]
 fn parse_stat_starttime(stat: &str) -> Option<String> {
     let rest = stat.get(stat.rfind(')')? + 1..)?;
     // `rest` starts at field 3, so field 22 is index 19.
@@ -97,6 +106,7 @@ fn parse_stat_starttime(stat: &str) -> Option<String> {
 /// The parent pid of `pid`. On Linux it reads field 4 (ppid) of `/proc/<pid>/stat`, counting
 /// from the last `)` so a command name with spaces or parentheses is safe. Other systems run
 /// `ps -o ppid= -p <pid>` under a fixed locale. `None` when it cannot be read.
+#[cfg(unix)]
 pub fn parent_pid(pid: i64) -> Option<i64> {
     if cfg!(target_os = "linux") {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -106,7 +116,7 @@ pub fn parent_pid(pid: i64) -> Option<i64> {
     }
 }
 
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg(unix)]
 fn ps_ppid(pid: i64) -> Option<i64> {
     let out = Command::new("ps")
         .args(["-o", "ppid=", "-p", &pid.to_string()])
@@ -123,11 +133,32 @@ fn ps_ppid(pid: i64) -> Option<i64> {
 
 /// Field 4 of `/proc/<pid>/stat`. The command name (field 2) may contain spaces and
 /// parentheses, so count from the last `)`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(unix)]
 fn parse_stat_ppid(stat: &str) -> Option<i64> {
     let rest = stat.get(stat.rfind(')')? + 1..)?;
     // `rest` starts at field 3 (state), so field 4 is index 1.
     rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Only the current process can be identified on Windows.
+#[cfg(windows)]
+pub fn pid_alive(pid: i64) -> bool {
+    pid == i64::from(std::process::id())
+}
+
+/// Process creation time lookup is unavailable on Windows.
+#[cfg(windows)]
+pub fn process_start(_pid: i64) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+use process_start as process_start_cached;
+
+/// Parent process lookup is unavailable on Windows.
+#[cfg(windows)]
+pub fn parent_pid(_pid: i64) -> Option<i64> {
+    None
 }
 
 /// True when the process recorded as `(pid, start)` is still the one running under that
@@ -142,7 +173,7 @@ pub fn same_process_alive(pid: i64, recorded_start: Option<&str>) -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

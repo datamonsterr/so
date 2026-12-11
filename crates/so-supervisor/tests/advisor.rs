@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 //! Advisor runs (ADR-0018): a stuck run gets a hint from the top level's model.
 

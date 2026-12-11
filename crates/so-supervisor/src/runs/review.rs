@@ -78,7 +78,9 @@ struct GroupGuard(Option<u32>);
 
 impl GroupGuard {
     fn kill(&self) {
+        #[cfg(unix)]
         let pid = self.0.and_then(|p| i32::try_from(p).ok());
+        #[cfg(unix)]
         if let Some(pid) = pid.and_then(rustix::process::Pid::from_raw) {
             let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
@@ -117,8 +119,9 @@ async fn run_capture(mut cmd: Command, limit: Duration) -> Result<Ran, String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|e| format!("could not start: {e}"))?;
     let guard = GroupGuard(child.id());
     let out = child.stdout.take().ok_or("no stdout")?;
@@ -133,6 +136,8 @@ async fn run_capture(mut cmd: Command, limit: Duration) -> Result<Ran, String> {
         Ok(status) => status.map_err(|e| e.to_string()),
         Err(_) => {
             guard.kill();
+            #[cfg(windows)]
+            let _ = child.start_kill();
             let _ = child.wait().await;
             out_task.abort();
             err_task.abort();
@@ -1086,7 +1091,7 @@ fn commit_title(name: Option<&str>, prompt: Option<&str>) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

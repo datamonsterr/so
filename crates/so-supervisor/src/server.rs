@@ -1,7 +1,6 @@
-//! Unix-socket server: listener, connections, session lifecycle, idle exit, shutdown.
+//! Supervisor server: listener, connections, session lifecycle, idle exit, shutdown.
 
 use std::collections::HashMap;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -15,9 +14,7 @@ use so_core::proto::{
 };
 use so_core::{Config, Paths};
 use so_store::Store;
-use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::net::unix::OwnedWriteHalf;
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 
@@ -27,6 +24,7 @@ use crate::lines::{Line, read_line};
 use crate::lock::SupervisorLock;
 use crate::reconcile::{self, ReconcileHook};
 use crate::runs::RunManager;
+use crate::transport::{Endpoint, Listener};
 
 /// Longest accepted request line.
 pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -52,7 +50,7 @@ pub struct SupervisorOptions {
     pub config: Config,
     pub socket_path: PathBuf,
     pub idle_exit: Duration,
-    /// Install SIGTERM/SIGINT handlers that shut the supervisor down gracefully.
+    /// Install platform signal handlers that shut the supervisor down gracefully.
     pub handle_signals: bool,
     /// Longest wait for the single-instance lock when a previous supervisor is still
     /// shutting down; after that `AlreadyRunning` is returned.
@@ -373,7 +371,7 @@ impl Supervisor {
         }
 
         // The lock is held, so any socket file left behind belongs to a dead supervisor.
-        let listener = bind_socket(socket_path.clone()).await?;
+        let listener = Listener::bind(&Endpoint::new(&socket_path)).await?;
         tracing::info!(socket = %socket_path.display(), "supervisor listening");
 
         let mut tasks = JoinSet::new();
@@ -394,13 +392,7 @@ impl Supervisor {
             state.clone(),
             shutdown_rx.clone(),
         ));
-        let join = tokio::spawn(accept_loop(
-            state.clone(),
-            listener,
-            lock,
-            socket_path.clone(),
-            shutdown_rx,
-        ));
+        let join = tokio::spawn(accept_loop(state.clone(), listener, lock, shutdown_rx));
         Ok(SupervisorHandle {
             state,
             socket_path,
@@ -427,77 +419,7 @@ async fn acquire_lock(config_dir: &Path, wait: Duration) -> Result<SupervisorLoc
     }
 }
 
-fn euid() -> u32 {
-    rustix::process::geteuid().as_raw()
-}
-
-/// Creates the socket directory (0700) if needed and refuses an existing one that is owned
-/// by someone else or open to group/other. Binds under a temporary name, chmods it to 0600
-/// and renames it into place, so the socket never appears with looser permissions.
-async fn bind_socket(socket_path: PathBuf) -> Result<UnixListener> {
-    let std_listener = tokio::task::spawn_blocking(move || bind_socket_std(&socket_path))
-        .await
-        .map_err(|e| std::io::Error::other(e.to_string()))??;
-    Ok(UnixListener::from_std(std_listener)?)
-}
-
-fn bind_socket_std(socket_path: &Path) -> Result<std::os::unix::net::UnixListener> {
-    let dir = socket_path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    match std::fs::metadata(dir) {
-        Ok(meta) => {
-            if meta.uid() != euid() || meta.permissions().mode() & 0o077 != 0 {
-                return Err(SupervisorError::InsecureSocketDir(dir.to_path_buf()));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
-        }
-        Err(e) => return Err(e.into()),
-    }
-    // A stale socket from a dead supervisor can be removed, but a live listener must not be
-    // overwritten.
-    match std::fs::symlink_metadata(socket_path) {
-        Ok(meta) if meta.file_type().is_socket() => {
-            match std::os::unix::net::UnixStream::connect(socket_path) {
-                Ok(_) => {
-                    return Err(SupervisorError::SocketInUse(socket_path.to_path_buf()));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                    match std::fs::remove_file(socket_path) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(_) => return Err(SupervisorError::NotASocket(socket_path.to_path_buf())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    let tmp = dir.join(format!(".s{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    let listener = std::os::unix::net::UnixListener::bind(&tmp)?;
-    let finish = || -> std::io::Result<()> {
-        listener.set_nonblocking(true)?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        std::fs::rename(&tmp, socket_path)
-    };
-    if let Err(e) = finish() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    Ok(listener)
-}
-
+#[cfg(unix)]
 fn spawn_signal_task(
     tasks: &mut JoinSet<()>,
     state: Arc<SupervisorState>,
@@ -514,6 +436,32 @@ fn spawn_signal_task(
             }
             _ = int.recv() => {
                 tracing::info!("SIGINT received");
+                state.request_shutdown();
+            }
+            _ = wait_shutdown(&mut shutdown) => {}
+        }
+    });
+    Ok(())
+}
+
+#[cfg(windows)]
+fn spawn_signal_task(
+    tasks: &mut JoinSet<()>,
+    state: Arc<SupervisorState>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    use tokio::signal::windows::ctrl_c;
+    let mut interrupt = match ctrl_c() {
+        Ok(handler) => handler,
+        Err(e) => {
+            tracing::debug!(error = %e, "could not install Windows console signal handler");
+            return Ok(());
+        }
+    };
+    tasks.spawn(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {
+                tracing::info!("Ctrl+C received");
                 state.request_shutdown();
             }
             _ = wait_shutdown(&mut shutdown) => {}
@@ -583,9 +531,8 @@ async fn idle_monitor(
 
 async fn accept_loop(
     state: Arc<SupervisorState>,
-    listener: UnixListener,
+    mut listener: Listener,
     lock: SupervisorLock,
-    socket_path: PathBuf,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut conns = JoinSet::new();
@@ -594,12 +541,13 @@ async fn accept_loop(
         tokio::select! {
             _ = wait_shutdown(&mut shutdown) => break,
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
+                Ok((reader, writer)) => {
                     let guard = ConnGuard::new(state.clone());
                     conns.spawn(serve_connection(
                         state.clone(),
                         guard,
-                        stream,
+                        reader,
+                        writer,
                         conn_rx.clone(),
                     ));
                 }
@@ -613,12 +561,10 @@ async fn accept_loop(
             log_join("connection", r);
         }
     }
-    drop(listener);
-    if let Err(e) = tokio::fs::remove_file(&socket_path).await {
-        tracing::warn!(error = %e, "could not remove socket file");
-    }
+    listener.close().await;
     // Release the lock before draining so a replacement daemon can start right away; the
     // connections left only end their sessions in the shared store.
+    #[cfg(unix)]
     drop(lock);
     // Connections watch the same shutdown flag; give them time to end their sessions.
     let drain = async {
@@ -629,7 +575,12 @@ async fn accept_loop(
     if tokio::time::timeout(CONN_GRACE, drain).await.is_err() {
         tracing::warn!("connections did not close in time");
         conns.abort_all();
+        #[cfg(windows)]
+        conns.shutdown().await;
     }
+    // On Windows, connected pipe handles must close before a replacement can bind.
+    #[cfg(windows)]
+    drop(lock);
     tracing::info!("supervisor stopped");
 }
 
@@ -713,7 +664,7 @@ enum End {
 }
 
 async fn writer_task(
-    mut wr: OwnedWriteHalf,
+    mut wr: impl AsyncWrite + Unpin,
     mut rx: mpsc::Receiver<String>,
     closed: Arc<watch::Sender<bool>>,
 ) {
@@ -778,10 +729,10 @@ async fn run_handler(
 async fn serve_connection(
     state: Arc<SupervisorState>,
     mut guard: ConnGuard,
-    stream: UnixStream,
+    rd: impl AsyncRead + Unpin + Send,
+    wr: impl AsyncWrite + Unpin + Send + 'static,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let (rd, wr) = stream.into_split();
     let (tx, rx) = mpsc::channel::<String>(1024);
     let (closed_tx, closed_rx) = watch::channel(false);
     let closed_tx = Arc::new(closed_tx);

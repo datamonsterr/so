@@ -42,7 +42,10 @@
 //! created exclusively (`create_new`, which never follows a symlink).
 
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, symlink};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, symlink};
+#[cfg(windows)]
+use std::os::windows::fs::symlink_dir as symlink;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
@@ -343,11 +346,7 @@ pub fn materialise(
     paths: &Paths,
 ) -> Result<Materialised> {
     validate_for_spawn(def, paths, Some(harness))?;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(run_dir)
-        .map_err(|e| AgentError::io(run_dir, e))?;
+    so_core::fsutil::create_private_dirs(run_dir).map_err(|e| AgentError::io(run_dir, e))?;
     // `parse_agent` refuses these; a def built another way must not slip one through.
     if let Some(bad) = def
         .tools
@@ -657,13 +656,12 @@ fn opencode_fragment(def: &AgentDef, text: &str, inline: &[McpExtra]) -> Value {
 
 fn write_file(dir: &Path, name: &str, text: &str, m: &mut Materialised) -> Result<PathBuf> {
     let path = dir.join(name);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        // Exclusive create: fails on an existing file and never follows a symlink.
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| AgentError::io(&path, e))?;
+    let mut options = std::fs::OpenOptions::new();
+    // Exclusive create: fails on an existing file and never follows a symlink.
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut f = options.open(&path).map_err(|e| AgentError::io(&path, e))?;
     f.write_all(text.as_bytes())
         .map_err(|e| AgentError::io(&path, e))?;
     m.files_written.push(path.clone());
@@ -733,11 +731,7 @@ fn link_skills(
     if found.is_empty() {
         return Ok(());
     }
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(target)
-        .map_err(|e| AgentError::io(target, e))?;
+    so_core::fsutil::create_private_dirs(target).map_err(|e| AgentError::io(target, e))?;
     for (name, src) in found {
         let dst = target.join(&name);
         if dst.symlink_metadata().is_ok() {

@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 //! Messages, nesting, the review gate, stalls, process death, notifications and fork,
 //! against the scripted fake harness and an in-process supervisor.

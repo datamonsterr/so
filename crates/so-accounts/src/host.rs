@@ -18,10 +18,10 @@ pub struct HostEnv {
 impl HostEnv {
     /// Reads `HOME` and `PATH` from the process environment.
     pub fn detect() -> Result<Self> {
-        let home = std::env::var("HOME")
-            .ok()
-            .filter(|h| !h.is_empty())
-            .ok_or(so_core::CoreError::NoHomeDir)?;
+        let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
+        #[cfg(windows)]
+        let home = home.or_else(|| std::env::var("USERPROFILE").ok().filter(|h| !h.is_empty()));
+        let home = home.ok_or(so_core::CoreError::NoHomeDir)?;
         Ok(Self {
             home: PathBuf::from(home),
             path_var: std::env::var("PATH").ok(),

@@ -430,6 +430,12 @@ impl RunManager {
         p: SpawnParams,
         run_id: String,
     ) -> R<(String, Vec<String>)> {
+        if cfg!(windows) {
+            return Err(so_core::proto::RpcError::new(
+                so_core::proto::UNAVAILABLE,
+                "supervised harness execution is not supported on Windows",
+            ));
+        }
         let v = self.validate(ctx, &p).await?;
         let mut prompt = v.prompt;
         let checkpoints_json = if let Some(checkpoints) = &p.checkpoints {

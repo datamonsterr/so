@@ -66,6 +66,8 @@ pub fn get_config(state: &SupervisorState) -> Result<ConfigSnapshot, RpcError> {
         platform: match Platform::current() {
             Platform::MacOs => "macos",
             Platform::Linux => "linux",
+            #[cfg(windows)]
+            Platform::Windows => "windows",
         },
         restart_required,
     })

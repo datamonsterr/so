@@ -6,10 +6,19 @@ pub(crate) const GIB: u128 = 1024 * 1024 * 1024;
 
 /// Available bytes for unprivileged processes on the filesystem containing `path`.
 /// Walks up `path.ancestors()` to find an existing directory if `path` does not exist yet.
+#[cfg(unix)]
 pub(crate) fn free_bytes(path: &Path) -> std::io::Result<u64> {
     let target = path.ancestors().find(|p| p.exists()).unwrap_or(path);
     let st = rustix::fs::statvfs(target)?;
     Ok(st.f_bavail.saturating_mul(st.f_frsize))
+}
+
+#[cfg(windows)]
+pub(crate) fn free_bytes(_path: &Path) -> std::io::Result<u64> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "disk free-space checks are not supported on Windows",
+    ))
 }
 
 pub(crate) fn gib_to_bytes(gb: u64) -> u128 {

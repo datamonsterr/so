@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 //! Workflows (SPEC 11) through `run_workflow` and `workflow_status` over the supervisor
 //! socket, with the scripted fake harness behind every step.

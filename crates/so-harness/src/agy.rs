@@ -13,12 +13,15 @@
 //! block. `max_turns` has no agy equivalent and is ignored.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{Map, Value, json};
+#[cfg(unix)]
+use serde_json::Map;
+use serde_json::{Value, json};
 use so_core::{ErrorKind, Harness};
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -27,15 +30,17 @@ use crate::driver::{
     Driver, DriverConfig, DriverError, HarnessEvent, JoinCommand, JoinInfo, LaunchSpec, RunControl,
     RunHandle, ShutdownOutcome, check_launch_values, classify_common,
 };
-use crate::process::{
-    LineParser, ProcessHandle, create_private_dir, exited, spawn_supervised, write_private,
-};
+use crate::process::{LineParser, ProcessHandle, spawn_supervised};
+#[cfg(unix)]
+use crate::process::{create_private_dir, exited, write_private};
 
 /// How long `interrupt` waits for agy to end the interrupted turn and exit.
+#[cfg(unix)]
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long `launch` waits for agy's `init` event (the conversation id).
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Entries of the account's gemini dir that a run shares by symlink.
+#[cfg(unix)]
 const LINKED: [&str; 4] = ["antigravity-cli", "plugins", "projects", "skills"];
 const GEMINI_DIR_FLAG: &str = "--gemini_dir=";
 
@@ -50,8 +55,12 @@ pub struct AgyDriver {
 impl AgyDriver {
     /// Finds `bwrap` on `PATH`; without it agy is launched directly.
     pub fn new(config: DriverConfig) -> Self {
+        #[cfg(unix)]
         let path = std::env::var("PATH").ok();
+        #[cfg(unix)]
         let bwrap = so_accounts::resolve_binary("bwrap", path.as_deref()).ok();
+        #[cfg(windows)]
+        let bwrap = None;
         Self { config, bwrap }
     }
 
@@ -128,6 +137,7 @@ fn account_gemini_dir(spec: &LaunchSpec) -> Result<PathBuf, DriverError> {
 /// others cannot write. Group write is accepted only when the directory's group
 /// is the user's primary group (`gid`): with user-private groups and umask 002
 /// that group holds only the user.
+#[cfg(unix)]
 fn trusted_config_root(metadata: &std::fs::Metadata, uid: u32, gid: u32) -> bool {
     let group_ok = metadata.mode() & 0o020 == 0 || metadata.gid() == gid;
     metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o002 == 0 && group_ok
@@ -143,6 +153,7 @@ fn trusted_config_root(metadata: &std::fs::Metadata, uid: u32, gid: u32) -> bool
 /// refreshed tokens are written back to the account. `config/` is copied so
 /// the run's `mcp_config.json` never edits the account's. Removing old run
 /// dirs is the supervisor's job (run retention); this function only rebuilds.
+#[cfg(unix)]
 pub fn prepare_gemini_dir(spec: &LaunchSpec, account: &Path) -> std::io::Result<PathBuf> {
     let dir = gemini_dir(&spec.run_dir);
     create_private_dir(&spec.run_dir)?;
@@ -258,6 +269,15 @@ pub fn prepare_gemini_dir(spec: &LaunchSpec, account: &Path) -> std::io::Result<
     Ok(dir)
 }
 
+/// Preparing agy's isolated run home requires Unix symlink and ownership semantics.
+#[cfg(windows)]
+pub fn prepare_gemini_dir(_spec: &LaunchSpec, _account: &Path) -> std::io::Result<PathBuf> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "agy launches are not supported on Windows",
+    ))
+}
+
 /// First user message: the system addendum, delimited, then the prompt.
 fn first_message(spec: &LaunchSpec) -> String {
     if spec.system_addendum.trim().is_empty() {
@@ -324,6 +344,7 @@ impl Driver for AgyDriver {
         )?;
         let control = AgyControl {
             proc: Arc::new(sup.handle),
+            #[cfg(unix)]
             bwrapped: self.bwrap.is_some(),
         };
         if let Err(e) = control.send(&first_message(&spec)).await {
@@ -455,6 +476,7 @@ fn is_gemini_refusal(response: &str) -> bool {
 pub struct AgyControl {
     proc: Arc<ProcessHandle>,
     /// The leader is bwrap, which forks agy into its own session.
+    #[cfg(unix)]
     bwrapped: bool,
 }
 
@@ -471,6 +493,7 @@ impl AgyControl {
     /// `--conversation`. Waits (5 s) for that exit. Under bwrap the signal goes
     /// to bwrap's child: bwrap forks agy into a new session, so signalling the
     /// bwrap pid or its group would kill agy ungracefully.
+    #[cfg(unix)]
     pub async fn interrupt(&self) -> Result<(), DriverError> {
         if self.proc.exit.borrow().is_some() {
             return Err(DriverError::Closed);
@@ -522,6 +545,13 @@ impl AgyControl {
                 "agy did not stop within 5 s of the interrupt".into(),
             )),
         }
+    }
+
+    #[cfg(windows)]
+    pub async fn interrupt(&self) -> Result<(), DriverError> {
+        Err(DriverError::Other(
+            "agy interrupt is not supported on Windows".into(),
+        ))
     }
 
     pub async fn shutdown(&self, deadline: Duration) -> Result<ShutdownOutcome, DriverError> {
@@ -580,14 +610,14 @@ fn first_child(parent: u32) -> Option<u32> {
 }
 
 /// Lowest-pid direct child of `parent` on platforms without `/proc`.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn first_child(parent: u32) -> Option<u32> {
     pgrep_child(parent)
 }
 
 /// Lowest-pid direct child of `parent` via `pgrep -P`. Argv only, no shell.
 /// `pgrep` exits 1 when nothing matches, which leaves no output and yields `None`.
-#[cfg(any(test, not(target_os = "linux")))]
+#[cfg(all(unix, any(test, not(target_os = "linux"))))]
 fn pgrep_child(parent: u32) -> Option<u32> {
     let mut command = std::process::Command::new("pgrep");
     so_core::child_env::isolate(&mut command, &[]);

@@ -3,9 +3,9 @@
 //! line in the transcript before emitting it, serialise stdin writes through
 //! an actor, reap the leader and kill the group.
 
-use std::fs::DirBuilder;
 use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,19 +26,21 @@ pub const TRUNCATED_MARK: &str = "...[truncated]";
 
 /// Creates `dir` (and parents) with mode 0700 and forces 0700 on `dir` itself.
 pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    so_core::fsutil::create_private_dirs(dir)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
 }
 
 /// Writes `bytes` to `path` with mode 0600. The mode is set before any data
 /// is written, so an existing wider file is tightened first.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut f = options.open(path)?;
+    #[cfg(unix)]
     f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     f.set_len(0)?;
     f.write_all(bytes)
@@ -135,6 +137,7 @@ pub(crate) async fn exited(exit: &ExitWatch, within: Duration) -> Option<Option<
 
 #[derive(Debug)]
 struct GroupState {
+    #[cfg(unix)]
     pgid: Option<rustix::process::Pid>,
     /// Set once the leader was reaped and leftovers were killed; the pgid may
     /// be reused from then on, so nothing signals it any more.
@@ -142,6 +145,7 @@ struct GroupState {
 }
 
 impl GroupState {
+    #[cfg(unix)]
     fn signal(&self, sig: rustix::process::Signal) {
         if self.reaped.load(Ordering::SeqCst) {
             return;
@@ -151,6 +155,7 @@ impl GroupState {
         }
     }
 
+    #[cfg(unix)]
     fn alive(&self) -> bool {
         !self.reaped.load(Ordering::SeqCst)
             && self
@@ -158,10 +163,16 @@ impl GroupState {
                 .is_some_and(|p| rustix::process::test_kill_process_group(p).is_ok())
     }
 
+    #[cfg(windows)]
+    fn alive(&self) -> bool {
+        !self.reaped.load(Ordering::SeqCst)
+    }
+
     /// Called by the waiter right after the leader was reaped: while a member
     /// survives the pgid cannot be reused, so SIGKILL the leftovers now, then
     /// disarm for good.
     fn kill_leftovers_and_disarm(&self) {
+        #[cfg(unix)]
         if self.alive() {
             self.signal(rustix::process::Signal::KILL);
         }
@@ -183,10 +194,14 @@ pub struct ProcessGuard {
 
 impl ProcessGuard {
     fn new(pid: Option<u32>, kill_leader: oneshot::Sender<()>) -> (Self, Arc<GroupState>) {
+        #[cfg(windows)]
+        let _ = pid;
+        #[cfg(unix)]
         let pgid = pid
             .and_then(|p| i32::try_from(p).ok())
             .and_then(rustix::process::Pid::from_raw);
         let state = Arc::new(GroupState {
+            #[cfg(unix)]
             pgid,
             reaped: AtomicBool::new(false),
         });
@@ -206,7 +221,10 @@ impl ProcessGuard {
 
     /// SIGTERM the group once (no escalation).
     pub fn term(&self) {
+        #[cfg(unix)]
         self.state.signal(rustix::process::Signal::TERM);
+        #[cfg(windows)]
+        self.kill_leader();
     }
 
     fn kill_leader(&self) {
@@ -221,6 +239,9 @@ impl ProcessGuard {
     /// backstop make the waiter kill the leader directly. A no-op once the
     /// leader was reaped (leftovers are already dead).
     pub async fn terminate(&self, grace: Duration) {
+        #[cfg(windows)]
+        let _ = grace;
+        #[cfg(unix)]
         if self.state.alive() {
             self.state.signal(rustix::process::Signal::TERM);
             let deadline = tokio::time::Instant::now() + grace;
@@ -237,6 +258,7 @@ impl ProcessGuard {
 
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
+        #[cfg(unix)]
         if self.state.alive() {
             self.state.signal(rustix::process::Signal::KILL);
         }
@@ -580,8 +602,9 @@ pub fn spawn_supervised_with(
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .process_group(0);
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     let transcript: SharedTranscript =
         std::sync::Arc::new(Mutex::new(TranscriptWriter::create(run_dir)?));
     let mut child: Child = cmd

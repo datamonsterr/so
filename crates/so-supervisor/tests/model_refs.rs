@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 //! Model refs (`harness/model[/effort]`): routing pins them, `spawn_agent` resolves them and
 //! `list_harnesses` shows them.

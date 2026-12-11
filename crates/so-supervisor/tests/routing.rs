@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 //! Auto routing and failover (SPEC 8.3, 8.5) against the scripted fake harness.
 

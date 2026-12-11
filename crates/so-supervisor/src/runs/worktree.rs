@@ -422,12 +422,14 @@ struct Captured {
 /// the whole group. `status` is `None` on a timeout.
 fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Captured, String> {
     use std::io::Read;
+    #[cfg(unix)]
     use std::os::unix::process::CommandExt;
     use std::sync::{Arc, Mutex};
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|e| format!("could not run git: {e}"))?;
     let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let mut readers = Vec::new();
@@ -468,6 +470,7 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Captured, Str
         }
     };
     if status.is_none() {
+        #[cfg(unix)]
         if let Some(pid) = i32::try_from(child.id())
             .ok()
             .and_then(rustix::process::Pid::from_raw)
@@ -880,7 +883,7 @@ fn diff_with(c: &Created, cap: usize, stat_only: bool) -> Result<DiffOut, String
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
