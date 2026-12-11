@@ -40,3 +40,4 @@ tracing-subscriber.workspace = true
 tempfile.workspace = true
 serde_json.workspace = true
 so-mcp = { path = "../so-mcp" }
+so-testkit = { path = "../so-testkit" }

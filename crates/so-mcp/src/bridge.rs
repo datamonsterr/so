@@ -57,12 +57,14 @@ struct Inner {
     /// Set once by [`McpBridge::set_daemon_notice`] when the daemon runs another build.
     notice: std::sync::OnceLock<String>,
     events: broadcast::Sender<Arc<Notification>>,
-    fan_out: tokio::task::JoinHandle<()>,
+    fan_out: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        self.fan_out.abort();
+        if let Some(fan_out) = &self.fan_out {
+            fan_out.abort();
+        }
     }
 }
 
@@ -77,17 +79,17 @@ impl McpBridge {
     /// `ask_parent` to the tool list.
     pub fn new(client: SupervisorClient, subagent: bool) -> Self {
         let (events, _) = broadcast::channel(256);
-        let mut rx: mpsc::UnboundedReceiver<Notification> =
-            client.notifications().unwrap_or_else(|| {
-                tracing::warn!("supervisor notifications already taken; progress is disabled");
-                mpsc::unbounded_channel().1
-            });
-        let tx = events.clone();
-        let fan_out = tokio::spawn(async move {
-            while let Some(n) = rx.recv().await {
-                let _ = tx.send(Arc::new(n)); // no subscribers is fine
-            }
+        let fan_out = client.notifications().map(|mut rx| {
+            let tx = events.clone();
+            tokio::spawn(async move {
+                while let Some(n) = rx.recv().await {
+                    let _ = tx.send(Arc::new(n)); // no subscribers is fine
+                }
+            })
         });
+        if fan_out.is_none() {
+            tracing::warn!("supervisor notifications already taken; progress is disabled");
+        }
         Self {
             inner: Arc::new(Inner {
                 client,

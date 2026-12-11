@@ -45,6 +45,7 @@ predicates.workspace = true
 tempfile.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
+so-testkit = { path = "../so-testkit" }
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 
 [features]

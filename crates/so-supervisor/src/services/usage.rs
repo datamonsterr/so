@@ -24,12 +24,12 @@ pub(crate) async fn refresh_loop(state: Arc<SupervisorState>, mut shutdown: watc
     loop {
         tokio::select! {
             biased;
-            _ = shutdown.changed() => return,
+            _ = shutdown.wait_for(|v| *v) => return,
             _ = ticks.tick() => {}
         }
         tokio::select! {
             biased;
-            _ = shutdown.changed() => return,
+            _ = shutdown.wait_for(|v| *v) => return,
             errors = refresher.refresh(&state.paths) => {
                 for error in errors {
                     tracing::warn!("{error}");

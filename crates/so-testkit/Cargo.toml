@@ -1,0 +1,19 @@
+[package]
+name = "so-testkit"
+description = "Shared integration-test fixtures, fake-harness builders and helpers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json.workspace = true
+so-core = { path = "../so-core" }
+so-store = { path = "../so-store" }
+tempfile.workspace = true
+tokio.workspace = true

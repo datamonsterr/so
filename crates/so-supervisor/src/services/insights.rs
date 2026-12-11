@@ -3,6 +3,7 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::Serialize;
 use so_core::Config;
+use so_core::proto::{INTERNAL_ERROR, RpcError};
 use so_router::{
     Catalog,
     catalog::{ModelRef, unassigned_models},
@@ -10,6 +11,8 @@ use so_router::{
     suggest::{Suggestion, suggest},
 };
 use so_store::Store;
+
+use crate::server::SupervisorState;
 
 pub const HISTORY_LIMIT: usize = 5000;
 
@@ -44,6 +47,33 @@ pub fn insights_report(
         levels,
         suggestions,
         unassigned_models: unassigned_models(catalog, &config.choices()),
+    })
+}
+
+/// Loads config, model catalog, and routing history (preferring a read-only connection)
+/// to produce an [`InsightsReport`].
+pub fn load_insights_report(
+    state: &SupervisorState,
+    now: DateTime<Utc>,
+) -> Result<InsightsReport, RpcError> {
+    let config = Config::load(&state.paths).map_err(super::core_err)?;
+    let catalog = Catalog::load(&state.paths).map_err(|e| {
+        tracing::warn!("model catalog unreadable: {e}");
+        RpcError::new(INTERNAL_ERROR, "the model catalog could not be read")
+    })?;
+    // Read history on a short-lived read-only connection so the supervisor's shared
+    // store stays free; fall back to it when the state DB file cannot be opened.
+    let db = state.paths.state_db();
+    let ro = if db.exists() {
+        Store::open_read_only(&db).ok()
+    } else {
+        None
+    };
+    let store = ro.as_ref().unwrap_or(&state.store);
+    insights_report(store, &config, &catalog, now).map_err(|e| {
+        let m = e.to_string();
+        tracing::warn!("internal error: {m}");
+        RpcError::new(INTERNAL_ERROR, m.lines().next().unwrap_or_default())
     })
 }
 

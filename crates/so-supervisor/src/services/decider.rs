@@ -174,6 +174,11 @@ fn mask(secret: &str) -> String {
     format!("…{}", chars[chars.len() - 4..].iter().collect::<String>())
 }
 
+/// Describes where the key comes from using the process environment.
+pub fn process_key_view(cfg: &Jev) -> KeyView {
+    key_view(cfg, &jev::process_env)
+}
+
 /// Describes where the key comes from, using `env` for process environment lookups.
 pub fn key_view(cfg: &Jev, env: &impl Fn(&str) -> Option<String>) -> KeyView {
     let env_key = env(&cfg.key_env)
@@ -483,10 +488,16 @@ pub async fn test_decider(
     http: &reqwest::Client,
     prompt: Option<String>,
 ) -> Result<DeciderTestResult, DeciderError> {
-    let config = Config::load(paths).map_err(internal)?;
+    let p = paths.clone();
+    let (config, key) = tokio::task::spawn_blocking(move || {
+        let config = Config::load(&p).map_err(internal)?;
+        let key = jev::resolve_key(&config.router.jev, jev::process_env);
+        Ok::<_, DeciderError>((config, key))
+    })
+    .await
+    .map_err(internal)??;
     let started = std::time::Instant::now();
     let cfg = &config.router.jev;
-    let key = jev::resolve_key(cfg, jev::process_env);
     let result = if let Some(key) = key {
         let prompt =
             prompt.unwrap_or_else(|| "Add a small unit test for an existing function.".into());

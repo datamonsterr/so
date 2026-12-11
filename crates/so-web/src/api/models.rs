@@ -5,49 +5,24 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::State;
 use so_core::proto::{RouteParams, RouteResult};
-use so_router::Catalog;
 use so_supervisor::handlers::route::route_for;
-use so_supervisor::services::models::{ModelsError, last_refresh, refresh_and_save};
+use so_supervisor::services::models::{ModelsError, catalog_view, list_catalog, refresh_and_save};
 
 use crate::error::{ApiError, ApiResult};
 use crate::extract::ApiJson;
 use crate::state::AppState;
-use crate::types::{ModelCatalog, ModelRow};
+use crate::types::ModelCatalog;
 
 /// A refresh runs harness binaries and a network fetch; it gets this long.
 pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn view(
-    catalog: &Catalog,
-    refreshed_at: Option<chrono::DateTime<chrono::Utc>>,
-    report: Option<serde_json::Value>,
-) -> ModelCatalog {
-    ModelCatalog {
-        refreshed_at,
-        models: catalog
-            .entries()
-            .into_iter()
-            .map(|(h, m)| ModelRow {
-                harness: h,
-                id: m.id.clone(),
-                tier: m.tier.as_str().to_string(),
-                cost: m.cost.as_str().to_string(),
-                pool: m.pool.clone(),
-                efforts: m.efforts.clone(),
-            })
-            .collect(),
-        report,
-    }
-}
-
 pub async fn list(State(st): State<AppState>) -> ApiResult<Json<ModelCatalog>> {
     st.clone()
         .blocking(move || {
-            let catalog = Catalog::load(&st.sup.paths).map_err(|e| {
+            list_catalog(&st.sup.paths).map(Json).map_err(|e| {
                 tracing::warn!("model catalog unreadable: {e}");
                 ApiError::internal("the model catalog could not be read")
-            })?;
-            Ok(Json(view(&catalog, last_refresh(&st.sup.paths), None)))
+            })
         })
         .await
 }
@@ -71,7 +46,7 @@ pub async fn refresh(State(st): State<AppState>) -> ApiResult<Json<ModelCatalog>
                 ApiError::internal("the model catalog could not be updated")
             }
         })?;
-    Ok(Json(view(
+    Ok(Json(catalog_view(
         &catalog,
         Some(at),
         serde_json::to_value(&report).ok(),
