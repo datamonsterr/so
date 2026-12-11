@@ -195,6 +195,23 @@ pub struct WorkflowRunRow {
     pub error: Option<String>,
 }
 
+/// Filter and keyset cursor for [`crate::Store::query_runs_page`], ordered `(created_at DESC, id DESC)`.
+#[derive(Debug, Clone, Default)]
+pub struct RunQuery {
+    pub states: Vec<RunState>,
+    pub session_id: Option<String>,
+    /// Match runs whose `worktree_repo` equals one of these paths or whose `cwd` is equal to
+    /// or inside one of them.
+    pub repo_paths: Vec<String>,
+    pub parent_run_id: Option<String>,
+    pub since: Option<DateTime<Utc>>,
+    /// Restrict results to this run and its descendants within its session.
+    pub subtree_root: Option<String>,
+    /// Exclusive `(created_at, id)` cursor in descending order.
+    pub after: Option<(DateTime<Utc>, String)>,
+    pub limit: usize,
+}
+
 /// Filter for [`Store::query_events`]. Events come in `(ts, id)` order, or the reverse.
 #[derive(Debug, Clone, Default)]
 pub struct EventQuery {

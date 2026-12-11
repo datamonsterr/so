@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use so_core::proto::{
-    HelloParams, HelloResult, INVALID_PARAMS, METHOD_HELLO, Notification, Request, Response,
-    RpcError,
+    AckResult, HelloParams, HelloResult, INVALID_PARAMS, ListRunsParams, ListRunsResult,
+    METHOD_HELLO, METHOD_LIST_RUNS, METHOD_SUBSCRIBE, METHOD_UNSUBSCRIBE, Notification, Request,
+    Response, RpcError, SubscribeParams, SubscribeResult, UnsubscribeParams,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -477,6 +478,30 @@ impl SupervisorClient {
             }
             other => other,
         }
+    }
+
+    /// Queries persisted runs with filters and keyset pagination.
+    pub async fn list_runs(&self, params: &ListRunsParams) -> Result<ListRunsResult, ClientError> {
+        self.call(METHOD_LIST_RUNS, params).await
+    }
+
+    /// Starts a live event subscription; events arrive on [`Self::notifications`].
+    pub async fn subscribe(
+        &self,
+        params: &SubscribeParams,
+    ) -> Result<SubscribeResult, ClientError> {
+        self.call(METHOD_SUBSCRIBE, params).await
+    }
+
+    /// Ends an active live event subscription on this connection.
+    pub async fn unsubscribe(&self, subscription_id: &str) -> Result<AckResult, ClientError> {
+        self.call(
+            METHOD_UNSUBSCRIBE,
+            UnsubscribeParams {
+                subscription_id: subscription_id.to_string(),
+            },
+        )
+        .await
     }
 }
 

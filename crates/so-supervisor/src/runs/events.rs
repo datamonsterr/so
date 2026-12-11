@@ -203,6 +203,13 @@ impl RunManager {
         Some(Delivered { seq, event: ev })
     }
 
+    /// Number of active bus subscribers (for tests).
+    #[doc(hidden)]
+    pub fn subscriber_count(&self) -> usize {
+        let st = lock(&self.inner.bus.state);
+        st.all.len() + st.subs.values().map(Vec::len).sum::<usize>()
+    }
+
     pub(super) fn forget_session_seq(&self, id: &str) {
         self.inner.bus.forget_session(id);
     }
