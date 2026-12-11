@@ -49,6 +49,21 @@ export interface AddAccountRequest {
   name: string;
 }
 
+/** Advisor runs: a read-only consult of the top-level model when a run needs help (ADR-0018). */
+export interface Advisor {
+  /** Consult after this many failed check attempts, while attempts remain. */
+  check_trigger_after?: number;
+  enabled?: boolean;
+  /** Consults per run, failed ones included (at most 10). */
+  max_consults?: number;
+  /** Model ref for advisor runs; unset uses the first eligible model of the highest level. */
+  model?: Choice | null;
+  /** Consult on this many-th `reject_run` of one run. */
+  reject_trigger?: number;
+  /** Time box for one advisor run (at least 30s). */
+  timeout?: HumanDuration;
+}
+
 export interface AgentDetail {
   description: string;
   name: string;
@@ -157,6 +172,7 @@ export type ClefModel = "clef" | "clef-flash";
 /** The whole of `config.toml`. Every section is optional in the file. */
 export interface Config {
   accounts?: AccountsCfg;
+  advisor?: Advisor;
   context_tools?: ContextTools;
   defaults?: Defaults;
   disk?: Disk;
@@ -305,7 +321,7 @@ export interface Event {
 }
 
 /** Every event type of SPEC 12. */
-export type EventType = "run_queued" | "run_started" | "state_changed" | "run_finished" | "attempt_started" | "failover" | "route_decision" | "tool_call_started" | "tool_call_finished" | "assistant_message" | "progress" | "message_sent" | "question_asked" | "question_answered" | "usage" | "user_joined" | "user_left" | "join_command_issued" | "stall_detected" | "nudge_sent" | "escalated" | "worktree_created" | "worktree_removed" | "check_result" | "review_accepted" | "review_rejected" | "report_extracted";
+export type EventType = "run_queued" | "run_started" | "state_changed" | "run_finished" | "attempt_started" | "failover" | "route_decision" | "tool_call_started" | "tool_call_finished" | "assistant_message" | "progress" | "message_sent" | "question_asked" | "question_answered" | "usage" | "user_joined" | "user_left" | "join_command_issued" | "stall_detected" | "nudge_sent" | "escalated" | "worktree_created" | "worktree_removed" | "check_result" | "review_accepted" | "review_rejected" | "report_extracted" | "advisor_requested" | "advisor_answered" | "advisor_failed";
 
 export interface FlagRequest {
   clear?: boolean;

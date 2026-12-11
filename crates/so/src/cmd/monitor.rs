@@ -184,6 +184,7 @@ fn mark_kind(e: &Event) -> Option<&'static str> {
         EventType::QuestionAsked => Some("question"),
         EventType::NudgeSent => Some("nudge"),
         EventType::Escalated => Some("escalated"),
+        EventType::AdvisorAnswered | EventType::AdvisorFailed => Some("advisor"),
         EventType::Failover => Some("failover"),
         EventType::ReviewRejected => Some("review_rejected"),
         EventType::ReviewAccepted => Some("review_accepted"),
@@ -853,6 +854,9 @@ mod tests {
             ),
             (EventType::NudgeSent, json!({}), Some("nudge")),
             (EventType::Escalated, json!({}), Some("escalated")),
+            (EventType::AdvisorAnswered, json!({}), Some("advisor")),
+            (EventType::AdvisorFailed, json!({}), Some("advisor")),
+            (EventType::AdvisorRequested, json!({}), None),
             (EventType::Failover, json!({}), Some("failover")),
             (
                 EventType::ReviewRejected,

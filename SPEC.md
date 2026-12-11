@@ -123,7 +123,7 @@ Rules:
 
 An account is one login for one harness. It is defined by `~/.config/so/accounts/<name>.toml`:
 
-```toml
+```toml not-config
 name = "codex-acc2"
 harness = "codex"            # codex | agy | opencode | claude
 home = "~/.codex-acc2"       # credential home
@@ -296,6 +296,19 @@ When a run is `stalled`:
 1. The supervisor sends a nudge message ("Status? Continue, or call ask_parent if blocked.").
 2. Up to 3 nudges are sent, `stall_ms` apart.
 3. After that the run is `escalated`: the parent gets a message, the UI highlights the run, and a notification fires.
+
+### 7.6.1 Advisor
+
+A run that needs help gets a hint from an **advisor run** ([ADR-0018](docs/adr/0018-advisor-consults-top-level-model.md), config `[advisor]`). The advisor is an internal run named `advisor: <run name>`, a child of the stuck run, in the stuck run's worktree (`isolation: none`), told to stay read-only, with a prose result and `advisor.timeout`. Its model is `advisor.model`, or the first model of the highest level (by `max`) that starts; routing and reserved accounts apply as for any run. Advisor runs cannot consult an advisor.
+
+Triggers, each counted against `advisor.max_consults` per run (a failed consult counts too):
+- **Stall**: after the 3rd unanswered nudge the run stays `stalled`, the advisor is consulted, and its hint is sent as an `Advisor hint: …` nudge. Still no event one `stall_ms` later, or the consult failed: `escalated` as above.
+- **Checks**: when failed checks reach `advisor.check_trigger_after` attempts and attempts remain, the hint is appended to the check-failure message.
+- **Rejected**: on the `advisor.reject_trigger`-th `reject_run` the feedback is sent at once; the hint follows as a message when it arrives.
+- **Error**: a process that died is resumed once after a consult, with the hint in the resume prompt.
+- **Asked**: the child tool `ask_advisor(question)` blocks (state `waiting`) and returns `{hint}`, or an error when the advisor is disabled, has no model or the consults are used up.
+
+Each consult emits `advisor_requested{trigger, detail}` and then `advisor_answered{advisor_run, chars}` or `advisor_failed{advisor_run?, reason}`, and the parent gets a one-line message. Without an answer the behaviour is as if there were no advisor.
 
 A run whose process died unexpectedly is resumed once from its native session, if the harness supports resume. Otherwise it is marked `failed`.
 
@@ -580,6 +593,7 @@ Every observable fact is appended to `events(id, session_id, run_id, ts, type, d
 - Usage: `usage{input_tokens, output_tokens, cost?, rate_limits?}`
 - Join: `user_joined`, `user_left`, `join_command_issued`
 - Stalls: `stall_detected`, `nudge_sent`, `escalated`
+- Advisor: `advisor_requested{trigger, detail}`, `advisor_answered{advisor_run, chars}`, `advisor_failed{advisor_run?, reason}`
 - Worktree and review: `worktree_created{path, branch}`, `worktree_removed`, `check_result{name, ok}`, `review_accepted`, `review_rejected`
 
 Full transcripts are stored as files under `runs/<run_id>/transcript.jsonl`, in normalised form plus the raw harness lines. Events refer to them by offset.
@@ -908,33 +922,3 @@ The Codex plugin is in `plugin-codex/`, separate from the Claude Code `plugin/`:
 - **UI tests:** API contract tests in Rust and component tests for the timeline in the frontend.
 - **CI:** GitHub Actions on Ubuntu, Arch (container) and macOS, running `cargo test`, `cargo clippy -D warnings`, `cargo fmt --check` and the frontend build. CI never logs in to real accounts.
 - **Manual smoke** (`scripts/smoke.sh`): on a real machine, one task per harness and account, a live join for codex and opencode, nested spawn, failover by flagging an account, and `route eval --require-live`.
-
-## 22. Milestones
-
-Each milestone is one or more PRs with `cargo test` coverage, and is usable by itself.
-
-1. **M1 Skeleton.**
-   - Scope: workspace, config dir and `init`, `config`, `doctor`, `state.db` with migrations, supervisor lifecycle with socket and idle exit, `mcp` thin client exposing `list_harnesses`, `install` (MCP registration), `install.sh`, release pipeline.
-   - Done when: Claude Code lists the server and `list_harnesses` returns the configured accounts.
-2. **M2 Accounts and usage.**
-   - Scope: `account add|import|login|list|remove|enable|disable|flag`, wrappers and `exec` with interactive sessions, agy per-run gemini dir, the codex and agy probes, ledger, headroom, `status`.
-   - Done when: two Codex accounts and two agy accounts show correct headroom, and a wrapper launch appears as a session.
-3. **M3 Drivers and runs.**
-   - Scope: the four drivers (after the section 4 spikes), `spawn_agent`, `wait_agent`, `get_run`, `cancel_agent`, worktree isolation, child instructions, structured output, events and transcripts, `join`, `runs list|show|watch`, `migrate`.
-   - Done when: Claude delegates one task to each harness on a named account, reads the result, and joins a codex run live.
-4. **M4 Communication, nesting, review.**
-   - Scope: messages, `send_message` (live and resume), `read_messages`, `report_progress`, `ask_parent`, elicitation, progress notifications, nested spawn with depth 2 and caps, `fork_agent`, review gate and checks, stall nudges and escalation, notifications.
-5. **M5 Routing.**
-   - Scope: catalog and `models refresh`, choices, heuristic, Jev decider with validation and gate, account selection, `route`, `harness: auto`, failover across accounts and levels, `route eval` with the shipped cases.
-6. **M6 Web UI.**
-   - Scope: axum API and SSE, dashboard, sessions list, session timeline Gantt with the run panel, accounts pages with login flows, levels and settings pages, `ui --install-service`.
-7. **M7 Custom agents.**
-   - Scope: `AGENT.md` parsing with Claude Code parity, per-harness materialisation, `.claude/agents` import, `agent` CLI, starter agents, the UI agents page.
-8. **M8 Workflows.**
-   - Scope: `run_workflow` in QuickJS with the Claude Code script API, result cache and resume, stall restarts, usage-limit waits, saved workflows, `workflow_status`, `runs watch --workflow`, the UI workflows page.
-9. **M9 Hardening.**
-   - Scope: docs, the smoke script, Claude Code plugin packaging, performance limits for the timeline (10 000 events per session), log rotation.
-
-## 23. Open items
-
-- The section 4 driver spikes (agy MCP injection and conversation id, opencode per-run config, codex thread parameters, claude `--max-turns`).

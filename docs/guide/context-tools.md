@@ -35,5 +35,3 @@ Preparing is idempotent: running it again changes no file, and duplicate hook en
 | codex | fenced block in `AGENTS.md`; stdio MCP servers in `config.toml` wrapped by the tokimi proxy | `hooks.json` UserPromptSubmit hook |
 | opencode | `config/opencode/AGENTS.md` block and `plugins/tokimi/` | `config/opencode/plugins/otherskill.ts` |
 | agy | `.gemini/config/hooks.json` `run_command` wrapper; `.gemini/config/mcp_config.json` servers wrapped | `.gemini/config/hooks.json` PreInvocation hook |
-
-Measured effect: [epic #89 evidence](../plans/e89-evidence/README.md).

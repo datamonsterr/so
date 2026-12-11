@@ -179,7 +179,12 @@ impl RunManager {
     /// The diff of a run with a worktree branch; `None` for a run without one. A diff that
     /// cannot be made is reported in `error`, never as a failure of `get_run`. `Stat` leaves
     /// `patch` empty without running the patch git calls.
-    async fn run_diff(&self, row: &RunRow, cap: usize, mode: DiffMode) -> R<Option<RunDiff>> {
+    pub(super) async fn run_diff(
+        &self,
+        row: &RunRow,
+        cap: usize,
+        mode: DiffMode,
+    ) -> R<Option<RunDiff>> {
         let Some(created) = crate::services::worktrees::created_of(row) else {
             return Ok(None);
         };

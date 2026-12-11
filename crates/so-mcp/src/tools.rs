@@ -280,7 +280,7 @@ pub const ORCHESTRATOR_TOOLS: &[ToolSpec] = &[
     ),
 ];
 
-/// The 2 extra tools a subagent (a process with `SUPERORCHESTRATOR_RUN_ID`) gets.
+/// The 3 extra tools a subagent (a process with `SUPERORCHESTRATOR_RUN_ID`) gets.
 pub const SUBAGENT_TOOLS: &[ToolSpec] = &[
     spec(
         "report_progress",
@@ -295,6 +295,13 @@ pub const SUBAGENT_TOOLS: &[ToolSpec] = &[
         false,
         false,
         schema_of::<AskParentParams>,
+    ),
+    spec(
+        "ask_advisor",
+        "Stuck after a real attempt? Ask a stronger model for a hint (limited per run).",
+        false,
+        false,
+        schema_of::<AskAdvisorParams>,
     ),
 ];
 
@@ -433,6 +440,7 @@ mod tests {
             ("fork_agent", "prompt"),
             ("workflow_status", "id"),
             ("ask_parent", "question"),
+            ("ask_advisor", "question"),
         ] {
             let t = tool_specs(true).find(|t| t.name == tool).unwrap().tool();
             let req = t.input_schema["required"].as_array().unwrap();

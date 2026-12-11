@@ -33,5 +33,7 @@ if [ "$run_web" = 1 ]; then
 fi
 
 scripts/check-readme.sh
+python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+python3 scripts/ci/check-policy.py
 
 echo "check: ok"

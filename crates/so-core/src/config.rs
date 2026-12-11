@@ -1020,6 +1020,37 @@ impl Default for ContextTools {
     }
 }
 
+/// Advisor runs: a read-only consult of the top-level model when a run needs help (ADR-0018).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Advisor {
+    pub enabled: bool,
+    /// Model ref for advisor runs; unset uses the first eligible model of the highest level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<Choice>,
+    /// Consults per run, failed ones included (at most 10).
+    pub max_consults: u32,
+    /// Consult after this many failed check attempts, while attempts remain.
+    pub check_trigger_after: u32,
+    /// Consult on this many-th `reject_run` of one run.
+    pub reject_trigger: u32,
+    /// Time box for one advisor run (at least 30s).
+    pub timeout: HumanDuration,
+}
+
+impl Default for Advisor {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model: None,
+            max_consults: 2,
+            check_trigger_after: 1,
+            reject_trigger: 2,
+            timeout: HumanDuration::from_secs(600),
+        }
+    }
+}
+
 /// The whole of `config.toml`. Every section is optional in the file.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -1040,12 +1071,14 @@ pub struct Config {
     pub report: Report,
     pub review: Review,
     pub context_tools: ContextTools,
+    pub advisor: Advisor,
 }
 
 const OLD_CHOICES_HINT: &str = "list models on each [[router.levels]] entry as harness/model/effort, e.g. models = [\"codex/gpt-6.1-sol/high\"] (docs/guide/routing.md)";
 
 /// Optional keys are absent from the default value tree, so they are listed here.
-const OPTION_KEYS: [&str; 6] = [
+const OPTION_KEYS: [&str; 7] = [
+    "advisor.model",
     "ui.token",
     "router.jev.key_file",
     "defaults.harness",
@@ -1126,6 +1159,12 @@ impl Config {
         }
         if !endpoint_allowed(&clairic.endpoint) {
             return Err("review.clairic.endpoint must use https or http to a loopback host".into());
+        }
+        if self.advisor.max_consults > 10 {
+            return Err("advisor.max_consults must be at most 10".into());
+        }
+        if self.advisor.timeout.as_duration().as_secs() < 30 {
+            return Err("advisor.timeout must be at least 30s".into());
         }
         self.validate_levels()
     }
@@ -1488,6 +1527,31 @@ mod tests {
             config.accounts.pass_env = vec![name.into()];
             assert!(config.validate().is_err());
         }
+    }
+
+    #[test]
+    fn advisor_defaults_parse_and_validate() {
+        let c = Config::default();
+        assert!(c.advisor.enabled);
+        assert_eq!(c.advisor.model, None);
+        assert_eq!(c.advisor.max_consults, 2);
+        assert_eq!(c.advisor.check_trigger_after, 1);
+        assert_eq!(c.advisor.reject_trigger, 2);
+        assert_eq!(c.advisor.timeout.to_string(), "10m");
+        let path = std::path::Path::new("config.toml");
+        let c = Config::parse(
+            "[advisor]\nmodel = \"codex/gpt-6.2-sol/xhigh\"\nmax_consults = 1",
+            path,
+        )
+        .unwrap();
+        assert_eq!(
+            c.advisor.model.unwrap().to_string(),
+            "codex/gpt-6.2-sol/xhigh"
+        );
+        assert_eq!(c.advisor.max_consults, 1);
+        assert!(Config::parse("[advisor]\nmax_consults = 11", path).is_err());
+        assert!(Config::parse("[advisor]\ntimeout = \"10s\"", path).is_err());
+        assert!(Config::parse("[advisor]\nmodel = \"\"", path).is_err());
     }
 
     #[test]
@@ -1983,6 +2047,7 @@ mod tests {
             effort: Some("e".into()),
         };
         full.context_tools.tokimi_dir = Some("t".into());
+        full.advisor.model = Some("codex/m/high".parse().unwrap());
         let (mut with, mut without) = (Vec::new(), Vec::new());
         leaf_paths(&full.to_value().unwrap(), "", &mut with);
         leaf_paths(&Config::default().to_value().unwrap(), "", &mut without);
