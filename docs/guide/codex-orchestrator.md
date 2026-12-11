@@ -34,7 +34,7 @@ Choose one way to give Codex the MCP server.
 
 `install` is what `setup` runs. It writes these settings on the entry:
 
-```toml
+```toml not-config
 [mcp_servers.so]
 command = "/home/you/.local/bin/so"
 args = ["mcp"]
@@ -56,7 +56,7 @@ codex plugin add so@so
 
 Enable or disable it in `config.toml`:
 
-```toml
+```toml not-config
 [plugins."so@so"]
 enabled = true
 ```

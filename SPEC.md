@@ -123,7 +123,7 @@ Rules:
 
 An account is one login for one harness. It is defined by `~/.config/so/accounts/<name>.toml`:
 
-```toml
+```toml not-config
 name = "codex-acc2"
 harness = "codex"            # codex | agy | opencode | claude
 home = "~/.codex-acc2"       # credential home
@@ -922,33 +922,3 @@ The Codex plugin is in `plugin-codex/`, separate from the Claude Code `plugin/`:
 - **UI tests:** API contract tests in Rust and component tests for the timeline in the frontend.
 - **CI:** GitHub Actions on Ubuntu, Arch (container) and macOS, running `cargo test`, `cargo clippy -D warnings`, `cargo fmt --check` and the frontend build. CI never logs in to real accounts.
 - **Manual smoke** (`scripts/smoke.sh`): on a real machine, one task per harness and account, a live join for codex and opencode, nested spawn, failover by flagging an account, and `route eval --require-live`.
-
-## 22. Milestones
-
-Each milestone is one or more PRs with `cargo test` coverage, and is usable by itself.
-
-1. **M1 Skeleton.**
-   - Scope: workspace, config dir and `init`, `config`, `doctor`, `state.db` with migrations, supervisor lifecycle with socket and idle exit, `mcp` thin client exposing `list_harnesses`, `install` (MCP registration), `install.sh`, release pipeline.
-   - Done when: Claude Code lists the server and `list_harnesses` returns the configured accounts.
-2. **M2 Accounts and usage.**
-   - Scope: `account add|import|login|list|remove|enable|disable|flag`, wrappers and `exec` with interactive sessions, agy per-run gemini dir, the codex and agy probes, ledger, headroom, `status`.
-   - Done when: two Codex accounts and two agy accounts show correct headroom, and a wrapper launch appears as a session.
-3. **M3 Drivers and runs.**
-   - Scope: the four drivers (after the section 4 spikes), `spawn_agent`, `wait_agent`, `get_run`, `cancel_agent`, worktree isolation, child instructions, structured output, events and transcripts, `join`, `runs list|show|watch`, `migrate`.
-   - Done when: Claude delegates one task to each harness on a named account, reads the result, and joins a codex run live.
-4. **M4 Communication, nesting, review.**
-   - Scope: messages, `send_message` (live and resume), `read_messages`, `report_progress`, `ask_parent`, elicitation, progress notifications, nested spawn with depth 2 and caps, `fork_agent`, review gate and checks, stall nudges and escalation, notifications.
-5. **M5 Routing.**
-   - Scope: catalog and `models refresh`, choices, heuristic, Jev decider with validation and gate, account selection, `route`, `harness: auto`, failover across accounts and levels, `route eval` with the shipped cases.
-6. **M6 Web UI.**
-   - Scope: axum API and SSE, dashboard, sessions list, session timeline Gantt with the run panel, accounts pages with login flows, levels and settings pages, `ui --install-service`.
-7. **M7 Custom agents.**
-   - Scope: `AGENT.md` parsing with Claude Code parity, per-harness materialisation, `.claude/agents` import, `agent` CLI, starter agents, the UI agents page.
-8. **M8 Workflows.**
-   - Scope: `run_workflow` in QuickJS with the Claude Code script API, result cache and resume, stall restarts, usage-limit waits, saved workflows, `workflow_status`, `runs watch --workflow`, the UI workflows page.
-9. **M9 Hardening.**
-   - Scope: docs, the smoke script, Claude Code plugin packaging, performance limits for the timeline (10 000 events per session), log rotation.
-
-## 23. Open items
-
-- The section 4 driver spikes (agy MCP injection and conversation id, opencode per-run config, codex thread parameters, claude `--max-turns`).

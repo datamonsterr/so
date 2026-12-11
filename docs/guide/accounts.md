@@ -6,7 +6,7 @@ An account is one named login for one harness, such as `codex-acc2`. SO routes, 
 
 `~/.config/so/accounts/<name>.toml`:
 
-```toml
+```toml not-config
 name = "codex-acc2"
 harness = "codex"            # codex | agy | opencode | claude
 home = "~/.codex-acc2"       # credential home
@@ -44,7 +44,7 @@ CA variables (`NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`) als
 `pass_env`; only `SSL_CERT_FILE` and `SSL_CERT_DIR` are in the baseline. Opt in by
 exact name:
 
-```toml
+```toml not-config
 # accounts/codex-acc2.toml
 pass_env = ["GH_TOKEN", "SSH_AUTH_SOCK"]
 ```

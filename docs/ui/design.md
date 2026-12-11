@@ -1,6 +1,6 @@
 # Web UI design
 
-Status: design for SPEC section 14 (milestone M6). No code here. Terms follow [CONTEXT.md](../../CONTEXT.md).
+Status: design for SPEC section 14. No code here. Terms follow [CONTEXT.md](../../CONTEXT.md).
 
 Forms use shadcn `field` with react-hook-form and zod (`@hookform/resolvers`); the shadcn `form` component is not used (the current docs steer to `field`). Toasts use `sonner`: checked against the registry, `https://ui.shadcn.com/r/styles/new-york-v4/sonner.json` exists and `toast.json` returns 404, so `pnpm dlx shadcn@latest add sonner` is the command.
 
@@ -69,66 +69,9 @@ Conventions:
 
 ### 2.1 Endpoint list
 
-CLI twin column lists only SPEC 15 commands; "UI-only" means no CLI command exists. Paginated lists use `(ts,id)` cursors where ordered by time (events, decisions); `limit` default 200, **max 1000**, larger values are clamped.
+See the route table in [crates/so-web/src/api/mod.rs](../../crates/so-web/src/api/mod.rs).
 
-| Method and path | Request | Response | CLI twin |
-|---|---|---|---|
-| `GET /status` | | `StatusResult` plus `caps: { global: number }` | `status` |
-| `GET /dashboard` | | `DashboardView` (below) | `status` |
-| `GET /usage/daily?days=30` | | `DailyUsage[]` | `status` |
-| `GET /doctor` | | `DoctorReport` (`{ checks: { name, ok, detail }[] }`) | `doctor` |
-| `GET /harnesses` | | `HarnessesView` | `status`, `account list` |
-| `GET /sessions?status=&q=&limit=&cursor=` | `status`: `active\|escalated\|failed`; `q`: substring match on client, cwd, run name, run id | `Page<SessionSummary>` | `runs list` |
-| `GET /sessions/:id` | | `SessionDetail` = `SessionSummary` plus `runs: RunViewPublic[]` (no events) | `runs show` |
-| `GET /sessions/:id/events?after=&limit=` | `after` = opaque cursor encoding `(ts,id)` of the last event seen | `Page<Event>`, ordered by `(ts,id)` | `runs watch` |
-| `GET /runs/:id` | | `RunViewPublic` | `runs show` |
-| `GET /runs/:id/events?after=&type=&limit=` | same `(ts,id)` cursor | `Page<Event>` | `runs show` |
-| `GET /runs/:id/transcript?offset=&limit=` | byte offset into the normalised stream | `TranscriptPage` (normalised, redacted lines only; section 7.5) | `runs show` |
-| `GET /runs/:id/route` | | `RouteResult` (from the `route_decision` event) | UI-only |
-| `GET /runs/:id/messages` | | `MessageView[]` | UI-only |
-| `POST /runs/:id/messages` | `SendMessageParams` minus `run` | `AckResult` | UI-only |
-| `POST /runs/:id/cancel` | | `AckResult` | `runs cancel` |
-| `POST /runs/:id/accept` | | `AckResult` | UI-only |
-| `POST /runs/:id/reject` | `{ feedback: string }` | `AckResult` | UI-only |
-| `POST /runs/:id/fork` | `{ prompt?: string }` (defaults to a request to continue) | `SpawnResult`, 202; 409 unless the run is finished, 422 when the harness cannot fork | UI-only |
-| `POST /runs/:id/join` | | `JoinView` = `{ argv, cwd, env_names }`, secret values redacted from argv; records a `join_command_issued` audit event | `join` |
-| `POST /route` | `RouteParams` | `RouteResult` | `route` |
-| `GET /routing/records?limit=&cursor=` | `(ts,id)` cursor | `Page<RouteRecord>` (`{ ts, run_id?, prompt_excerpt, result: RouteResult }`), the Route log | UI-only |
-| `GET /accounts` | | `AccountView[]` (extended, see open questions) | `account list` |
-| `POST /accounts` | `{ harness, name, home? }` | `AccountView` | `account add` |
-| `POST /accounts/import` | `{ name, harness, home }` | `AccountView` | `account import` |
-| `GET /accounts/scan` | | `ImportCandidate[]` (`{ harness, name, home }`) | `account import` |
-| `PATCH /accounts/:name` | `{ cap?, priority?, enabled?, pools? }` | `AccountView` | `account enable`, `account disable`, `config set` |
-| `DELETE /accounts/:name?purge=` | | `AckResult` | `account remove` |
-| `POST /accounts/:name/flag` | `{ pool?, until?, hours?, clear?, reason? }` | `AccountView` | `account flag` |
-| `POST /accounts/:name/login` | | `SignInStart` (below) | `account login` |
-| `GET /accounts/:name/login` | | `SignInStatus`, the poll target | `account login` |
-| `GET /levels` | | `{ levels: Level[], routing_instruction: string }` | `config get` |
-| `PUT /levels` | same shape | same; `restart_required` in the response; 422 with the validator's message; an empty list is rejected ("needs at least one level") | `config edit` |
-| `GET /models` | | `ModelCatalog` (`{ refreshed_at, models: { harness, id, efforts[] }[] }`) | `models list` |
-| `POST /models/refresh` | | `ModelCatalog` | `models refresh` |
-| `GET /worktrees` | | `WorktreeView[]` (`{ path, branch, run_id?, size_bytes, orphaned }`) | `worktrees list` |
-| `POST /worktrees/prune` | `{ dry_run?: boolean }` | `{ removed: string[] }` | `worktrees prune` |
-| `GET /agents` | | `AgentsView` | `agent list` |
-| `POST /agents` | `{ name, source }` | `{ ok, warnings[] }`; **409** if the name exists | `agent create` |
-| `GET /agents/:name` | | `{ name, description, path, source }` (raw `AGENT.md`) | `agent show` |
-| `PUT /agents/:name` | `{ source }` | `{ ok, warnings[] }` | `agent edit` |
-| `DELETE /agents/:name` | | `AckResult` | `agent remove` |
-| `GET /workflows` | | `WorkflowSummary[]` (saved) | `workflow list` |
-| `GET /workflows/runs?limit=&cursor=` | | `Page<WorkflowRunView>` | `workflow list` |
-| `GET /workflows/runs/:id` | | `WorkflowStatusResult` plus `steps: WorkflowStep[]` | `workflow status` |
-| `POST /workflows/:name/run` | `{ args?: unknown }` | `RunWorkflowResult` | `workflow run` |
-| `GET /config` | | `ConfigView`; secrets replaced by `{ source: "env"\|"file"\|"unset", name?: string }` | `config get` |
-| `PATCH /config` | partial `ConfigView` | `ConfigView` | `config set` |
-| `POST /auth` | `{ token }` | 204 and `Set-Cookie` | `ui --token` |
-| `GET /stream` | `Accept: text/event-stream`, `?session=` optional filter | SSE (section 2.3) | `runs watch` |
-
-`RunViewPublic` is `RunView` (proto.rs) with `join_command`, `join_cwd` and `join_env` removed. Every API response, SSE payload and fixture uses it; the Rust type is a distinct struct so a field cannot leak by accident.
-
-Types the supervisor adds in `so-core` or `so-web` (T2.1 defines them with `schemars` and generates the TypeScript, section 6.1): `SessionSummary` (`{ id, kind: "orchestrator"|"interactive", client, cwd, account?, started_at, ended_at?, status: "active"|"escalated"|"failed"|"done", run_count, cost }`), `DashboardView` (`{ status: StatusResult, caps, accounts: AccountView[], live_runs: RunViewPublic[], escalations: Event[], daily: DailyUsage[] }`), `SignInStart`, `SignInStatus`, `ConfigView`, `TranscriptPage`, `DoctorReport`, `ModelCatalog`, `WorktreeView`, `RouteRecord`, and the workflow view types.
-
-`SignInStart` = `{ mode: "device_auth", url: string, code: string, expires_at: string } | { mode: "manual", command: string, cwd?: string }`.
-`SignInStatus` = `{ signed_in: SignInState, mode: "device_auth"|"manual", state: "pending"|"done"|"expired"|"failed", message?: string }`.
+`RunViewPublic` is `RunView` (`crates/so-core/src/proto.rs`) with `join_command`, `join_cwd` and `join_env` removed. Every API response, SSE payload and fixture uses it; the Rust type is a distinct struct so a field cannot leak by accident.
 
 ### 2.2 Query keys
 
@@ -405,7 +348,7 @@ Layout: a fixed left gutter (lane labels, `HTML`, sticky, indent by depth, state
 - "Live" toggle: when on, the viewport right edge follows `now` (ticked by a 1 s timer that only moves open segment ends and the axis). Panning or zooming turns it off; a "Jump to live" button restores it.
 - On `resync` or reconnect with a gap: refetch events with `after=<last (ts,id) cursor>`; if the cursor is rejected, full reload.
 
-### 4.8 Performance target (M9: 10 000 events per session)
+### 4.8 Performance target (10 000 events per session)
 
 - Initial load: events are fetched in pages of 1000 (the API maximum) following the `(ts,id)` cursor from each response, so pages are sequential: 10 000 events is 10 requests. The UI renders after the first page and fills progressively with a progress bar. Derive of 10 000 events in under 50 ms (Vitest guard at 200 ms in CI).
 - Interaction: pan and zoom render under 16 ms per frame with 10 000 events, 30 runs (Playwright trace assertion later).
@@ -492,68 +435,7 @@ Rules: a `features/x` folder never imports another feature except `features/time
 
 ### 6.1 TypeScript types (`api/types.ts`)
 
-One-to-one with `proto.rs` and `types.rs`. T2.3 writes these by hand as stubs so page tasks can start; T2.1 generates the same types from `schemars` and a CI check fails if they drift. `RunView` is never used by the frontend, only `RunViewPublic`. Workflow, config, doctor, models, worktree and route-record types are added as stubs in T2.3 following 2.1.
-
-```ts
-export type Harness = "codex" | "agy" | "opencode" | "claude";
-export type RunState = "queued" | "starting" | "running" | "waiting" | "stalled" | "escalated"
-  | "pending_review" | "succeeded" | "failed" | "cancelled";
-export type ErrorKind = "quota" | "rate_limit" | "auth" | "config" | "refused" | "other";
-export type Isolation = "worktree" | "none";
-export type MessageKind = "message" | "progress" | "question" | "answer" | "nudge" | "result";
-export type SignInState = "signed_in" | "signed_out" | "unknown";
-export type HeadroomStatus = "ok" | "low" | "exhausted" | "unknown";
-export type RouteSource = "jev" | "heuristic" | "pinned";
-export type EventType = "run_queued" | "run_started" | "state_changed" | "run_finished" | "attempt_started"
-  | "failover" | "route_decision" | "tool_call_started" | "tool_call_finished" | "assistant_message"
-  | "progress" | "message_sent" | "question_asked" | "question_answered" | "usage" | "user_joined"
-  | "user_left" | "join_command_issued" | "stall_detected" | "nudge_sent" | "escalated"
-  | "worktree_created" | "worktree_removed" | "check_result" | "review_accepted" | "review_rejected";
-
-export interface Event { id: string; session_id: string; run_id: string | null; ts: string; type: EventType; data: unknown }
-export interface Headroom { account: string; pool: string; five_hour_remaining_pct: number | null; five_hour_resets_at: string | null;
-  weekly_remaining_pct: number | null; weekly_resets_at: string | null; status: HeadroomStatus; source: string; observed_at: string }
-export interface Level { name: string; min: number; max: number; tier?: string; models: string[] }  // models are model refs
-export interface UsageTotals { input_tokens: number; output_tokens: number; cost: number }
-export interface RunViewPublic { run_id: string; state: RunState; harness?: Harness; account?: string; model?: string;
-  recent_events: Event[]; result?: unknown; usage: UsageTotals; worktree?: string; branch?: string;
-  name?: string; depth: number; parent_run?: string;
-  error_kind?: ErrorKind; cwd?: string; created_at?: string; finished_at?: string }
-export interface AccountView { name: string; harness: Harness; signed_in: SignInState; enabled: boolean; cap: number;
-  active_runs: number; headroom: Headroom[]; error?: string; priority?: number; pools?: string[]; flags?: AccountFlag[] }
-export interface AccountFlag { pool?: string; until: string; reason?: string }
-export interface HarnessesView { accounts: AccountView[]; choices: string[] }  // model refs
-export interface RouteAlternative { choice_id: string; account?: string; score?: number }
-export interface RouteResult { choice_id: string; harness: Harness; account: string; model: string; effort?: string;
-  source: RouteSource; rationale: string; confidence?: number; probabilities: Record<string, number>;
-  usage: UsageTotals; alternatives: RouteAlternative[]; config_fingerprint: string }
-export interface RouteParams { prompt: string; agent?: string; exclude?: string[]; harness?: string; account?: string; model?: string; effort?: string }
-export interface MessageView { id: string; from_run?: string; to_run?: string; kind: MessageKind; body: string; created_at: string }
-export interface SendMessageParams { text: string; kind?: MessageKind }
-export interface StatusResult { pid: number; version: string; uptime_s: number; sessions: number; active_runs: number }
-export interface AckResult { ok: boolean }
-export interface AgentView { name: string; description: string }
-export interface AgentsView { agents: AgentView[] }
-export interface JoinView { argv: string[]; cwd: string; env_names: string[] }
-export interface Page<T> { items: T[]; next_cursor: string | null }
-export interface SessionSummary { id: string; kind: "orchestrator" | "interactive"; client: string; cwd: string; account?: string;
-  started_at: string; ended_at?: string; status: "active" | "escalated" | "failed" | "done"; run_count: number; cost: number }
-export interface SessionDetail extends SessionSummary { runs: RunViewPublic[] }
-export interface DailyUsage { day: string; input_tokens: number; output_tokens: number; cost: number; by_account: Record<string, number> }
-export interface DashboardView { status: StatusResult; caps: { global: number }; accounts: AccountView[]; live_runs: RunViewPublic[];
-  escalations: Event[]; daily: DailyUsage[] }
-export type SignInStart = { mode: "device_auth"; url: string; code: string; expires_at: string } | { mode: "manual"; command: string; cwd?: string };
-export interface SignInStatus { signed_in: SignInState; mode: "device_auth" | "manual"; state: "pending" | "done" | "expired" | "failed"; message?: string }
-export interface TranscriptLine { offset: number; role: "user" | "assistant" | "tool" | "system"; text: string; tool?: { name: string; ok?: boolean }; ts?: string }
-export interface TranscriptPage { lines: TranscriptLine[]; next_offset: number | null; total_bytes: number }
-export interface ApiErrorBody { error: { code: number; message: string; data?: unknown } }
-export type SseMessage =
-  | { event: "event"; data: Event } | { event: "run"; data: Omit<RunViewPublic, "recent_events"> } | { event: "session"; data: SessionSummary }
-  | { event: "headroom"; data: Headroom } | { event: "account"; data: AccountView }
-  | { event: "workflow"; data: { id: string; name: string; state: string; step?: WorkflowStep; session_id?: string; ts: string } }
-  | { event: "hello"; data: { seq: number; server_time: string; boot_id: string } } | { event: "resync"; data: Record<string, never> };
-```
-(Workflow and config types are added by their tasks, T2.7 and T2.8, from the matching Rust types.)
+See [web/src/api/types.ts](../../web/src/api/types.ts) (generated from `schemars` with `RunViewPublic` enforced).
 
 ## 7. Cross-cutting
 
@@ -600,79 +482,3 @@ Tailwind `dark` class strategy on `<html>`, three-way toggle (system default). A
 - Integration: `useEventStream` with a fake `EventSource` verifies invalidations and the polling fallback.
 - Playwright smoke (later, T2.8+ follow-up): `pnpm e2e` against `superorchestrator ui` with a seeded `state.db`: dashboard loads, open a session, click a lane, panel shows tabs, add account dialog shows login command, dark mode toggle, timeline pan with 10 000 seeded events stays above 30 fps.
 - CI: `pnpm lint`, `pnpm typecheck`, `pnpm test --run`, `pnpm build`. Type drift check: a script compares `api/types.ts` keys against `schemars` output (T2.3).
-
-## 9. Task breakdown
-
-Numbering follows `docs/plans/v1-plan.md` (Phase 2). T2.1 (server) is owned separately from the frontend tasks T2.3 to T2.8, and T2.2 is this document. Order: T2.1 and T2.3 start in parallel (T2.3 develops against MSW and the stub types, T2.1 delivers the real server and the generated types). T2.4 to T2.7 run in parallel after T2.3. T2.8 last. Each task is sized for one implementer.
-
-### T2.1 so-web server (sonnet)
-- Goal: the axum server behind `superorchestrator ui`, serving `/api/v1` and the embedded SPA.
-- Acceptance:
-  - A router for every route in 2.1, each handler calling the same supervisor methods as the CLI and MCP tools (no duplicated logic). `RunViewPublic` is a distinct type; no handler returns `join_command`, `join_env` or `join_cwd`.
-  - Error mapping from JSON-RPC codes to HTTP statuses and the `{ error: { code, message, data } }` body; `limit` clamped to 1000; `(ts,id)` cursors; `POST /agents` returns 409 on a duplicate.
-  - `GET /stream` SSE: monotonic `seq` as the SSE `id`, an in-memory replay buffer (last 5 000 events), `Last-Event-ID` replay, a `hello` first message with `boot_id`, `resync` when the id is older than the buffer, keep-alive comments every 15 s, optional `?session=` filter, `workflow` events when workflows exist.
-  - Token auth (`--token`, required for any non-loopback bind): constant-time comparison; rate limit on `POST /auth` (5 failures per minute per IP, then 429); HttpOnly, SameSite=Strict cookie, `Secure` when TLS is terminated or a trusted `X-Forwarded-Proto: https` is configured, lifetime 7 days, `Path=/`.
-  - DNS rebinding and CSRF defence on every request, including `GET /api/v1/stream` and the SPA: `Host` header allowlist (`127.0.0.1:port`, `localhost:port`, `[::1]:port`, plus the configured bind host); `Origin` check on all state-changing requests and on `/stream` (absent Origin allowed for non-browser clients on loopback only); mismatch gives 403.
-  - Response headers: the CSP in 7.5, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` on `/api`.
-  - rust-embed of `web/dist` with immutable caching for hashed assets and an SPA fallback to `index.html` for non-`/api` paths (404 JSON for unknown `/api` paths).
-  - `ui [--bind] [--port] [--token] [--install-service]` (systemd user unit on Linux, launchd agent on macOS), loopback default `127.0.0.1:7878`.
-  - Rust contract tests (axum `oneshot` plus a temp `state.db`) for every route and status code, SSE replay and resync, auth success and failure and rate limit, Host and Origin rejection, redaction (a seeded secret never appears in any response), and a snapshot test of the OpenAPI/JSON schema.
-  - `schemars`-generated TypeScript types written to `web/src/api/generated/` by `cargo xtask gen-ts` (or an equivalent `cargo run` bin); a CI check fails if the committed output is stale. T2.3 consumes them (`api/types.ts` re-exports the generated types).
-- Out of scope: any frontend page, MSW, Playwright.
-
-### T2.3 Shell, API client, shared components, fixtures (sonnet)
-- Goal: everything the page tasks share.
-- Acceptance:
-  - shadcn install list (one `pnpm dlx shadcn@latest add ...` run): `sidebar`, `sheet`, `tooltip`, `dropdown-menu`, `command`, `sonner`, `skeleton`, `alert`, `alert-dialog`, `progress`, `separator`, `scroll-area`, `tabs`, `table`, `input`, `select`, `switch`, `dialog`, `field`, `textarea`, `checkbox`, `toggle-group`, `slider`, `popover`, `collapsible`, `empty`, `chart`, `pagination`, `calendar`, `accordion`. Plus npm deps from section 1. Pages do not add components themselves.
-  - Routes from 1.2 with lazy placeholder pages, `NotFound`, `TokenPage`, error boundaries per route.
-  - `api/types.ts` with **all** TS types from 6.1 (including workflow, config, doctor, models and worktree types as stubs matching 2.1) so page tasks never edit it; replaced by or re-exporting the T2.1-generated types when they land. `client.ts`, `endpoints.ts`, `queries.ts` for the whole 2.1 list; `ApiError`; 401 handling.
-  - `stream.ts`: `useEventStream` (reconnect, `Last-Event-ID`, polling fallback flag, `resync`, `boot_id` change) and the pure `invalidationsFor` with tests.
-  - Header: supervisor pill, cap meter, theme toggle, command palette. Theme, skip link.
-  - Shared components in `components/common`, each with a test: `HeadroomBar`, `ProbabilityBars`, `StateBadge`, `HarnessBadge`, `CommandBlock`, `CopyButton`, `ErrorAlert`, `EmptyState`, `TableSkeleton`, `RelativeTime`, `Duration`, `JsonView`, `ConfirmDialog`.
-  - MSW base handlers and fixtures for every endpoint in 2.1, and a seeded large-fixture generator `test/fixtures/large.ts` (`makeLargeSession({ events: 10000, runs: 30, transcriptRows: 10000, seed })`, deterministic) used by MSW and by `pnpm dev:mock?large=1`.
-  - `pnpm lint typecheck test build` pass.
-- Out of scope: page content, Rust server work, Playwright.
-
-### T2.4 Dashboard and Sessions pages (sonnet)
-- Goal: sections 3.1 and 3.2 against MSW.
-- Acceptance: stat cards, accounts table (`HeadroomBar`, colour thresholds, `unknown` state), live runs, escalations, cost and tokens chart (`chart`), sessions table with `status` and `q` filters mirrored in the URL, load more, empty/error/loading states, SSE patching verified in a test.
-- Out of scope: timeline, account mutations, shared components (owned by T2.3).
-
-### T2.5 Session timeline Gantt (sonnet; the hard one)
-- Goal: sections 3.3 and 4 except the run panel contents.
-- Acceptance:
-  - `derive.ts`, `applyEvent.ts` pure with all unit tests in section 8 and the 10 000-event benchmark under 200 ms using the T2.3 large fixture.
-  - `colors.ts` with CSS variables, patterns, legend (states and marker glyphs including join), contrast test.
-  - `GanttCanvas` (SVG): lanes, nesting, axis, zoom and pan (wheel, keys, slider), minimap, time and lane culling, tick clustering, attempt bars, message arrows, markers.
-  - Live follow and append through the rAF buffer; keyboard and screen-reader summary table; tooltips.
-  - Hosts the run panel only through a prop: `TimelinePage` accepts `renderRunPanel(runId, onClose)` defaulting to a stub, and the route `/sessions/:sid/runs/:rid` selects the run. It imports nothing from `run-panel/`.
-  - Manual perf check with the 10 000-event fixture recorded in the PR.
-- Out of scope: everything under `features/timeline/run-panel/` (T2.6), the canvas renderer.
-
-### T2.6 Run panel (sonnet)
-- Goal: section 4.9. Owns the `features/timeline/run-panel/` folder and wires it into `TimelinePage` through the T2.5 prop.
-- Acceptance: all seven tabs against MSW; virtualised Events and Transcript lists tested with the 10 000-row fixtures; Join tab copy with no env values; actions (send message, cancel, accept, reject with feedback) with toasts and invalidation; state-dependent enablement; component tests per section 8.
-- Out of scope: Gantt drawing, server endpoints, shared components (T2.3).
-
-### T2.7 Accounts and Choices/routing pages (sonnet)
-- Goal: sections 3.4, 3.5 and 5.
-- Acceptance: accounts table and all dialogs and sheets (add, sign-in with device-auth and manual polling flows, import scan, edit, flag, remove with typed confirmation), levels editor (models per level, add and remove, move up and down), instruction editor, route preview with `ProbabilityBars`, Route log pagination, `models list/refresh` control on the Levels tab; forms via `field` + react-hook-form + zod; tests for sign-in polling (fake timers) and remove confirmation.
-- Out of scope: Rust account commands, agents, workflows, settings.
-
-### T2.8 Agents, Workflows, Settings and polish (sonnet)
-- Goal: sections 3.6 to 3.8 and cross-cutting 7.
-- Acceptance:
-  - Pages built against MSW. Agents, Workflows and the worktrees list/prune and doctor panels (Settings tab "System") depend on server endpoints that arrive with M7 (agents), M8 (workflows) and T2.1 (worktrees, doctor): until then the pages show an `Empty` state "not available on this supervisor" when the endpoint returns 404 or 501, and the SSE `workflow` event is simply never received.
-  - The workflow SSE contract is the `workflow` event in 2.3: `{ id, name, state, step?, session_id?, ts }`; the page invalidates `["workflow-runs"]` and `["workflow-run",id]` on it.
-  - Settings never renders a secret value (test asserts the key source display only).
-  - Skip link, responsive checks at 375, 768, 1280 px, `vitest-axe` on every page with zero serious violations, Playwright smoke scaffold with one spec.
-- Out of scope: Rust server work, `ui --install-service` (T2.1).
-
-## 10. Open questions
-
-1. `AccountView` lacks `priority`, `pools` and flags; the Accounts page needs them (6.1 adds them as optional fields). The API task must extend `AccountView` or add an `AccountDetail`.
-2. Where the `route_decision` brief and the spawn options live for the Brief tab: assumed in the `run_queued` event data and `route_decision` event data; SPEC 12 does not fix their shape.
-3. `GET /sessions/:id/events` cursor semantics and an upper bound (10 000 events in memory is assumed fine; the server should reject unbounded pulls with `limit` max 1000).
-4. Whether the supervisor can start `codex login --device-auth` and capture URL and code over the API (assumed yes, with a sign-in task id held server side for 10 minutes).
-5. Daily usage aggregate source: assumed computed from the `ledger` table on request.
-6. Browser clipboard needs a secure context; loopback `http://127.0.0.1` qualifies, a non-loopback plain-HTTP bind does not (fallback: select-all text, no failure toast).
