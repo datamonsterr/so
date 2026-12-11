@@ -83,10 +83,13 @@ async fn list_runs_filters_and_summary_redaction() {
 
     let s1 = insert_session(&store);
     let s2 = insert_session(&store);
-    let repo_dir = env.dir.path().join("my-repo");
+    // Canonical base: on macOS the temp dir sits behind the /var -> /private/var symlink, and
+    // runs record canonical paths.
+    let base = std::fs::canonicalize(env.dir.path()).unwrap();
+    let repo_dir = base.join("my-repo");
     let sub_dir = repo_dir.join("crates/app");
-    let sibling_dir = env.dir.path().join("my-repo-two");
-    let link_dir = env.dir.path().join("repo-link");
+    let sibling_dir = base.join("my-repo-two");
+    let link_dir = base.join("repo-link");
     std::fs::create_dir_all(&sub_dir).unwrap();
     std::fs::create_dir_all(&sibling_dir).unwrap();
     std::os::unix::fs::symlink(&repo_dir, &link_dir).unwrap();
