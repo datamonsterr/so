@@ -9,10 +9,16 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use so_core::Paths;
 use so_core::proto::{
-    AckResult, HelloParams, HelloResult, INVALID_PARAMS, ListRunsParams, ListRunsResult,
-    METHOD_HELLO, METHOD_LIST_RUNS, METHOD_SUBSCRIBE, METHOD_UNSUBSCRIBE, Notification, Request,
-    Response, RpcError, SubscribeParams, SubscribeResult, UnsubscribeParams,
+    AccountAddParams, AccountFlagParams, AccountLoginRef, AccountLoginStart, AccountLoginStatus,
+    AccountNameParams, AccountRemoveParams, AccountRemoveResult, AccountView, AccountsListResult,
+    AckResult, EmptyParams, HelloParams, HelloResult, INVALID_PARAMS, ListRunsParams,
+    ListRunsResult, METHOD_ACCOUNT_ADD, METHOD_ACCOUNT_DISABLE, METHOD_ACCOUNT_ENABLE,
+    METHOD_ACCOUNT_FLAG, METHOD_ACCOUNT_LIST, METHOD_ACCOUNT_LOGIN_CANCEL,
+    METHOD_ACCOUNT_LOGIN_POLL, METHOD_ACCOUNT_LOGIN_START, METHOD_ACCOUNT_REMOVE, METHOD_HELLO,
+    METHOD_LIST_RUNS, METHOD_SUBSCRIBE, METHOD_UNSUBSCRIBE, Notification, Request, Response,
+    RpcError, SubscribeParams, SubscribeResult, UnsubscribeParams,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -269,6 +275,26 @@ impl SupervisorClient {
         Ok(c)
     }
 
+    /// Connects or starts the supervisor, then reads its Operator token using `paths`.
+    /// A disconnected hello is retried once, matching the session and inspect clients.
+    pub async fn connect_or_spawn_operator<R: SpawnResult>(
+        socket_path: &Path,
+        paths: &Paths,
+        mut spawn: impl FnMut() -> std::io::Result<R>,
+        client: &str,
+        cwd: &str,
+    ) -> Result<(Self, HelloResult), ClientError> {
+        let c = Self::connect_with(socket_path, &mut spawn).await?;
+        match c.hello_operator_with_paths(paths, client, cwd).await {
+            Err(ClientError::Disconnected) => {
+                let c = Self::connect_with(socket_path, &mut spawn).await?;
+                let hello = c.hello_operator_with_paths(paths, client, cwd).await?;
+                Ok((c, hello))
+            }
+            result => Ok((c, result?)),
+        }
+    }
+
     async fn connect_or_spawn_with<R: SpawnResult>(
         socket_path: &Path,
         spawn: impl FnMut() -> std::io::Result<R>,
@@ -286,6 +312,7 @@ impl SupervisorClient {
                 cwd: cwd.to_string(),
                 run_id,
                 run_token: None,
+                operator_token: None,
                 pid,
                 inspect,
             },
@@ -304,12 +331,13 @@ impl SupervisorClient {
             attempt += 1;
             let c = Self::connect_with(socket_path, &mut spawn).await?;
             // An inspect hello that claims a run id must still prove that run's identity.
-            let hello = if params.inspect && params.run_id.is_none() {
-                c.hello_inspect(&params.client, &params.cwd, params.pid)
-                    .await
-            } else {
-                c.call(METHOD_HELLO, &params).await
-            };
+            let hello =
+                if params.inspect && params.run_id.is_none() && params.operator_token.is_none() {
+                    c.hello_inspect(&params.client, &params.cwd, params.pid)
+                        .await
+                } else {
+                    c.call(METHOD_HELLO, &params).await
+                };
             match hello {
                 Ok(r) => return Ok((c, r)),
                 Err(ClientError::Disconnected) if attempt < 2 => {}
@@ -441,11 +469,59 @@ impl SupervisorClient {
                 cwd: cwd.to_string(),
                 run_id,
                 run_token: None,
+                operator_token: None,
                 pid,
                 inspect: false,
             },
         )
         .await
+    }
+
+    /// Opens an Operator connection using the token at the location resolved by `Paths`.
+    pub async fn hello_operator(
+        &self,
+        client: &str,
+        cwd: &str,
+    ) -> Result<HelloResult, ClientError> {
+        let paths = Paths::resolve()
+            .map_err(|e| ClientError::Startup(format!("could not locate operator token: {e}")))?;
+        self.hello_operator_with_paths(&paths, client, cwd).await
+    }
+
+    /// Opens an Operator connection with an explicit SO configuration directory.
+    pub async fn hello_operator_with_paths(
+        &self,
+        paths: &Paths,
+        client: &str,
+        cwd: &str,
+    ) -> Result<HelloResult, ClientError> {
+        let path = paths.operator_token();
+        let token = crate::operator_token::read(paths).map_err(|e| {
+            ClientError::Startup(format!(
+                "could not read operator token at {}: {e}",
+                path.display()
+            ))
+        })?;
+        let hello: HelloResult = self
+            .call(
+                METHOD_HELLO,
+                HelloParams {
+                    client: client.to_string(),
+                    cwd: cwd.to_string(),
+                    run_id: None,
+                    run_token: None,
+                    operator_token: Some(token),
+                    pid: Some(std::process::id()),
+                    inspect: true,
+                },
+            )
+            .await?;
+        if !hello.operator {
+            return Err(ClientError::Startup(
+                "supervisor did not open an operator connection".to_string(),
+            ));
+        }
+        Ok(hello)
     }
 
     /// `hello` that opens no session (see [`HelloParams::inspect`]).
@@ -463,6 +539,7 @@ impl SupervisorClient {
                     cwd: cwd.to_string(),
                     run_id: None,
                     run_token: None,
+                    operator_token: None,
                     pid,
                     inspect: true,
                 },
@@ -499,6 +576,86 @@ impl SupervisorClient {
             METHOD_UNSUBSCRIBE,
             UnsubscribeParams {
                 subscription_id: subscription_id.to_string(),
+            },
+        )
+        .await
+    }
+
+    pub async fn account_list(&self) -> Result<AccountsListResult, ClientError> {
+        self.call(METHOD_ACCOUNT_LIST, EmptyParams {}).await
+    }
+
+    pub async fn account_add(&self, params: AccountAddParams) -> Result<AccountView, ClientError> {
+        self.call(METHOD_ACCOUNT_ADD, params).await
+    }
+
+    pub async fn account_enable(&self, name: &str) -> Result<AccountView, ClientError> {
+        self.call(
+            METHOD_ACCOUNT_ENABLE,
+            AccountNameParams { name: name.into() },
+        )
+        .await
+    }
+
+    pub async fn account_disable(&self, name: &str) -> Result<AccountView, ClientError> {
+        self.call(
+            METHOD_ACCOUNT_DISABLE,
+            AccountNameParams { name: name.into() },
+        )
+        .await
+    }
+
+    pub async fn account_flag(
+        &self,
+        params: AccountFlagParams,
+    ) -> Result<AccountView, ClientError> {
+        self.call(METHOD_ACCOUNT_FLAG, params).await
+    }
+
+    pub async fn account_remove(
+        &self,
+        name: &str,
+        purge: bool,
+    ) -> Result<AccountRemoveResult, ClientError> {
+        self.call(
+            METHOD_ACCOUNT_REMOVE,
+            AccountRemoveParams {
+                name: name.into(),
+                purge,
+            },
+        )
+        .await
+    }
+
+    pub async fn account_login_start(&self, name: &str) -> Result<AccountLoginStart, ClientError> {
+        self.call(
+            METHOD_ACCOUNT_LOGIN_START,
+            AccountNameParams { name: name.into() },
+        )
+        .await
+    }
+
+    pub async fn account_login_poll(
+        &self,
+        login_id: &str,
+    ) -> Result<AccountLoginStatus, ClientError> {
+        self.call(
+            METHOD_ACCOUNT_LOGIN_POLL,
+            AccountLoginRef {
+                login_id: login_id.into(),
+            },
+        )
+        .await
+    }
+
+    pub async fn account_login_cancel(
+        &self,
+        login_id: &str,
+    ) -> Result<AccountLoginStatus, ClientError> {
+        self.call(
+            METHOD_ACCOUNT_LOGIN_CANCEL,
+            AccountLoginRef {
+                login_id: login_id.into(),
             },
         )
         .await

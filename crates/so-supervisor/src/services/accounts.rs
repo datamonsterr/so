@@ -5,7 +5,8 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use so_accounts::{AccountsError, HostEnv, manage};
 use so_core::proto::{
-    AccountView, CAP_EXCEEDED, INTERNAL_ERROR, INVALID_PARAMS, NOT_FOUND, RpcError, UNAVAILABLE,
+    AccountView, AccountsListResult, CAP_EXCEEDED, INTERNAL_ERROR, INVALID_PARAMS, NOT_FOUND,
+    RpcError, UNAVAILABLE,
 };
 use so_core::{AccountFile, Config, Harness, validate_account_name};
 use so_store::{FlagRow, Store, StoreError};
@@ -74,7 +75,7 @@ fn store_err(e: StoreError) -> RpcError {
     }
 }
 
-fn host(state: &SupervisorState) -> Result<&HostEnv, RpcError> {
+pub(crate) fn host(state: &SupervisorState) -> Result<&HostEnv, RpcError> {
     state
         .host
         .as_ref()
@@ -85,7 +86,7 @@ fn valid_name(name: &str) -> Result<(), RpcError> {
     validate_account_name(name).map_err(|e| RpcError::new(INVALID_PARAMS, e.to_string()))
 }
 
-fn load_account(state: &SupervisorState, name: &str) -> Result<AccountFile, RpcError> {
+pub(crate) fn load_account(state: &SupervisorState, name: &str) -> Result<AccountFile, RpcError> {
     valid_name(name)?;
     let file = state.paths.account_file(name);
     if !file.exists() {
@@ -105,12 +106,19 @@ fn load_account(state: &SupervisorState, name: &str) -> Result<AccountFile, RpcE
 /// Returns the current [`AccountView`] for `name`.
 pub fn view_of(state: &SupervisorState, name: &str) -> Result<AccountView, RpcError> {
     valid_name(name)?;
-    harnesses_view(state)
-        .map_err(|e| RpcError::new(UNAVAILABLE, e))?
+    list(state)?
         .accounts
         .into_iter()
         .find(|a| a.name == name)
         .ok_or_else(|| RpcError::new(NOT_FOUND, format!("account `{name}` not found")))
+}
+
+/// Lists accounts with their current usage, load, cooldowns and sign-in state.
+pub fn list(state: &SupervisorState) -> Result<AccountsListResult, RpcError> {
+    let view = harnesses_view(state).map_err(|e| RpcError::new(UNAVAILABLE, e))?;
+    Ok(AccountsListResult {
+        accounts: view.accounts,
+    })
 }
 
 /// Creates a new account, refreshes the installed skill, and returns its view.
@@ -120,10 +128,30 @@ pub fn add(
     name: &str,
     home: Option<&str>,
 ) -> Result<AccountView, RpcError> {
+    add_with_options(
+        state,
+        harness,
+        name,
+        manage::AddOptions {
+            home,
+            ..Default::default()
+        },
+    )
+}
+
+pub(crate) fn add_with_options(
+    state: &SupervisorState,
+    harness: Harness,
+    name: &str,
+    options: manage::AddOptions<'_>,
+) -> Result<AccountView, RpcError> {
     valid_name(name)?;
+    if let Some(pools) = &options.pools {
+        validate_pool_names(pools)?;
+    }
     let cfg = Config::load(&state.paths).map_err(core_err)?;
-    let host = host(state)?;
-    manage::add(&state.paths, &cfg, host, harness, name, home).map_err(account_err)?;
+    manage::add_with_options(&state.paths, &cfg, host(state)?, harness, name, options)
+        .map_err(account_err)?;
     refresh_skill(state);
     view_of(state, name)
 }
@@ -178,15 +206,31 @@ pub fn patch(
         a.enabled = e;
     }
     if let Some(pools) = patch.pools {
-        if pools.iter().any(|p| p.trim().is_empty()) {
-            return Err(RpcError::new(
-                INVALID_PARAMS,
-                "pool names must not be empty",
-            ));
-        }
+        validate_pool_names(&pools)?;
         a.pools = pools;
     }
     a.save(&state.paths).map_err(core_err)?;
+    refresh_skill(state);
+    view_of(state, name)
+}
+
+fn validate_pool_names(pools: &[String]) -> Result<(), RpcError> {
+    if pools.iter().any(|p| p.trim().is_empty()) {
+        return Err(RpcError::new(
+            INVALID_PARAMS,
+            "pool names must not be empty",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn set_enabled(
+    state: &SupervisorState,
+    name: &str,
+    enabled: bool,
+) -> Result<AccountView, RpcError> {
+    valid_name(name)?;
+    manage::set_enabled(&state.paths, host(state)?, name, enabled).map_err(account_err)?;
     refresh_skill(state);
     view_of(state, name)
 }
@@ -219,13 +263,29 @@ pub fn flag(
     }
     let pools = flag_pools(&account, pool);
     apply_flag(&state.store, name, &pools, action, reason).map_err(store_err)?;
+    refresh_skill(state);
     view_of(state, name)
 }
 
 /// Builds the manual sign-in command for `name`.
 pub fn login_command(state: &SupervisorState, name: &str) -> Result<LoginCommand, RpcError> {
+    let (_, plan) = login_plan(state, name)?;
+    Ok(LoginCommand {
+        command: login_display(&plan),
+        note: plan.note,
+    })
+}
+
+pub(crate) fn login_plan(
+    state: &SupervisorState,
+    name: &str,
+) -> Result<(AccountFile, manage::LoginPlan), RpcError> {
     let account = load_account(state, name)?;
     let plan = manage::login_command(&account, host(state)?, false).map_err(account_err)?;
+    Ok((account, plan))
+}
+
+pub(crate) fn login_display(plan: &manage::LoginPlan) -> String {
     // `env` makes each K=V a regular argument, so quoting the entire assignment
     // preserves both shell safety and environment-assignment semantics.
     let mut argv = Vec::new();
@@ -233,11 +293,8 @@ pub fn login_command(state: &SupervisorState, name: &str) -> Result<LoginCommand
         argv.push("env".to_string());
         argv.extend(plan.env.iter().map(|(k, v)| format!("{k}={v}")));
     }
-    argv.extend(plan.argv);
-    Ok(LoginCommand {
-        command: display_argv(&argv),
-        note: plan.note,
-    })
+    argv.extend(plan.argv.iter().cloned());
+    display_argv(&argv)
 }
 
 /// What to do with the flags of the chosen pools.

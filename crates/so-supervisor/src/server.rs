@@ -143,6 +143,8 @@ pub struct SupervisorState {
     pub store: Store,
     pub config: Config,
     pub paths: Paths,
+    pub(crate) operator_token_hash: [u8; 32],
+    pub(crate) logins: crate::account_login::LoginRegistry,
     pub router: Router,
     /// `None` when the host environment could not be detected (no `HOME`).
     pub host: Option<HostEnv>,
@@ -306,11 +308,14 @@ impl Supervisor {
         } = opts;
 
         let lock = acquire_lock(&paths.config_dir, lock_wait).await?;
-        let store = {
-            let db = paths.state_db();
-            tokio::task::spawn_blocking(move || Store::open(db))
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))??
+        let (store, operator_token_hash) = {
+            let paths = paths.clone();
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let hash = crate::operator_token::load_or_create_hash(&paths)?;
+                Ok((Store::open(paths.state_db())?, hash))
+            })
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))??
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let host = host.or_else(|| HostEnv::detect().ok());
@@ -328,6 +333,8 @@ impl Supervisor {
             store,
             config,
             paths,
+            operator_token_hash,
+            logins: Default::default(),
             router: Router::default(),
             host,
             runs,
@@ -375,6 +382,14 @@ impl Supervisor {
         }
         tasks.spawn(idle_monitor(state.clone(), idle_exit, shutdown_rx.clone()));
         tasks.spawn(reap_loop(state.clone(), reap_interval, shutdown_rx.clone()));
+        tasks.spawn({
+            let state = state.clone();
+            let mut shutdown = shutdown_rx.clone();
+            async move {
+                wait_shutdown(&mut shutdown).await;
+                state.logins.wait_for_shutdown().await;
+            }
+        });
         tasks.spawn(crate::services::usage::refresh_loop(
             state.clone(),
             shutdown_rx.clone(),
@@ -514,6 +529,7 @@ async fn reap_loop(
     mut shutdown: watch::Receiver<bool>,
 ) {
     loop {
+        state.logins.reap_finished();
         let store = state.store.clone();
         match tokio::task::spawn_blocking(move || store.reap_dead_interactive_sessions()).await {
             Ok(Ok(0)) => {}

@@ -6,13 +6,13 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use so_core::proto::{
-    EmptyParams, GetRunParams, INVALID_PARAMS, INVALID_REQUEST, METHOD_ACCEPT_RUN,
+    AcceptParams, EmptyParams, GetRunParams, INVALID_PARAMS, INVALID_REQUEST, METHOD_ACCEPT_RUN,
     METHOD_ASK_ADVISOR, METHOD_ASK_PARENT, METHOD_CANCEL_AGENT, METHOD_CANCEL_WORKFLOW,
     METHOD_FORK_AGENT, METHOD_GET_RUN, METHOD_JOIN_RUN, METHOD_LIST_RUNS, METHOD_READ_MESSAGES,
     METHOD_REJECT_RUN, METHOD_REPORT_PROGRESS, METHOD_RUN_WORKFLOW, METHOD_SEND_MESSAGE,
     METHOD_SPAWN_AGENT, METHOD_SUBSCRIBE, METHOD_UNSUBSCRIBE, METHOD_WAIT_AGENT,
-    METHOD_WORKFLOW_STATUS, RpcError, RunRef, SpawnParams, SpawnResult, WaitParams, WaitResult,
-    WorkflowStatusParams,
+    METHOD_WORKFLOW_STATUS, RejectParams, RpcError, RunRef, SendMessageParams, SpawnParams,
+    SpawnResult, WaitParams, WaitResult, WorkflowStatusParams,
 };
 use so_core::{Checkpoint, RunState};
 
@@ -111,8 +111,14 @@ pub(super) fn register(state: &Arc<SupervisorState>) {
         async move {
             let r: RunRef = params(p)?;
             let row = m.resolve_run(&r.run).await?;
+            let ctx = if ctx.operator {
+                ctx.operator_in(row.session_id.clone())
+            } else {
+                ctx
+            };
             m.authorize_run_or_inspect(&ctx, &row).await?;
-            m.cancel(&row.id).await?;
+            m.cancel_as(&row.id, ctx.operator.then(|| ctx.actor()))
+                .await?;
             let row = m.resolve_run(&row.id).await?;
             json(m.run_view(row).await?)
         }
@@ -130,7 +136,11 @@ pub(super) fn register(state: &Arc<SupervisorState>) {
     let m = runs.clone();
     state.router.register(METHOD_SEND_MESSAGE, move |ctx, p| {
         let m = m.clone();
-        async move { json(m.send_message(&ctx, params(p)?).await?) }
+        async move {
+            let mut p: SendMessageParams = params(p)?;
+            let ctx = operator_target(&m, ctx, &mut p.run).await?;
+            json(m.send_message(&ctx, p).await?)
+        }
     });
     let m = runs.clone();
     state.router.register(METHOD_READ_MESSAGES, move |ctx, p| {
@@ -160,12 +170,20 @@ pub(super) fn register(state: &Arc<SupervisorState>) {
     let m = runs.clone();
     state.router.register(METHOD_ACCEPT_RUN, move |ctx, p| {
         let m = m.clone();
-        async move { json(m.accept_run(&ctx, params(p)?).await?) }
+        async move {
+            let mut p: AcceptParams = params(p)?;
+            let ctx = operator_target(&m, ctx, &mut p.run).await?;
+            json(m.accept_run(&ctx, p).await?)
+        }
     });
     let m = runs.clone();
     state.router.register(METHOD_REJECT_RUN, move |ctx, p| {
         let m = m.clone();
-        async move { json(m.reject_run(&ctx, params(p)?).await?) }
+        async move {
+            let mut p: RejectParams = params(p)?;
+            let ctx = operator_target(&m, ctx, &mut p.run).await?;
+            json(m.reject_run(&ctx, p).await?)
+        }
     });
     let m = runs.clone();
     state.router.register(METHOD_FORK_AGENT, move |ctx, p| {
@@ -199,6 +217,20 @@ pub(super) fn register(state: &Arc<SupervisorState>) {
                 json(m.workflow_status(&r.id).await?)
             }
         });
+}
+
+/// Only these run control handlers may act in the target session as an Operator connection.
+async fn operator_target(
+    m: &RunManager,
+    ctx: ConnCtx,
+    run: &mut String,
+) -> Result<ConnCtx, RpcError> {
+    if !ctx.operator {
+        return Ok(ctx);
+    }
+    let row = m.resolve_run(run).await?;
+    *run = row.id;
+    Ok(ctx.operator_in(row.session_id))
 }
 
 async fn spawn_agent(m: &RunManager, ctx: ConnCtx, p: SpawnParams) -> Result<Value, RpcError> {

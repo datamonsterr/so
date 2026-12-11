@@ -1,6 +1,7 @@
 //! Run lifecycle, caps, stall watcher, notifications and socket API.
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
+mod account_login;
 mod catalog;
 pub mod client;
 mod disk;
@@ -11,6 +12,7 @@ pub mod handlers;
 mod lines;
 pub mod lock;
 pub mod notify;
+mod operator_token;
 pub mod reconcile;
 mod run_identity;
 pub mod runs;

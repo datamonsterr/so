@@ -20,7 +20,7 @@ use super::instructions::{MAX_DEPTH, child_instructions};
 use super::pump::{PumpCtx, limit_reset};
 use super::worktree;
 use super::{LiveRun, R, RunManager, SHUTDOWN_DEADLINE, lock};
-use crate::run_identity::run_token_hash;
+use crate::run_identity::{random_token, token_hash};
 
 enum Step {
     Won(Box<RunRow>),
@@ -85,6 +85,7 @@ pub(crate) struct Outcome {
     pub error_kind: Option<ErrorKind>,
     pub result_json: Option<String>,
     pub reason: Option<String>,
+    pub(super) actor: Option<&'static str>,
     /// Flag the run's account (quota, rate limit, auth) if this call ends the run and it
     /// was not cancelled.
     pub flag_account: bool,
@@ -101,6 +102,7 @@ impl Outcome {
             error_kind: None,
             result_json,
             reason: None,
+            actor: None,
             flag_account: false,
             limit: None,
             control: Some(control),
@@ -113,6 +115,7 @@ impl Outcome {
             error_kind: Some(kind),
             result_json: None,
             reason: Some(reason.to_string()),
+            actor: None,
             flag_account: kind.flags_account(),
             limit: None,
             control,
@@ -125,6 +128,7 @@ impl Outcome {
             error_kind: None,
             result_json: None,
             reason: Some("cancelled".to_string()),
+            actor: None,
             flag_account: false,
             limit: None,
             control: None,
@@ -174,10 +178,8 @@ impl RunManager {
         let dir = self.inner.paths.run_dir(run_id);
         let hash = self
             .blocking(move || -> Result<Vec<u8>, String> {
-                let mut bytes = [0u8; 32];
-                getrandom::fill(&mut bytes)
+                let token = random_token()
                     .map_err(|_| "could not generate run identity token".to_string())?;
-                let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
                 create_private_dir(&dir)
                     .map_err(|_| "could not create private run directory".to_string())?;
                 let temporary = dir.join("rpc-token.tmp");
@@ -202,7 +204,7 @@ impl RunManager {
                     let _ = std::fs::remove_file(&temporary);
                 }
                 written?;
-                Ok(run_token_hash(&token).to_vec())
+                Ok(token_hash(&token).to_vec())
             })
             .await?
             .map_err(crate::dispatch::internal)?;
@@ -1041,25 +1043,21 @@ impl RunManager {
             let id = run_id.to_string();
             let _ = self.db(move |s| s.clear_queued_pending(&id)).await;
         }
-        self.emit(
-            &sid,
-            Some(run_id),
-            EventType::StateChanged,
-            json!({"from": row.state, "to": to, "reason": o.reason}),
-        )
-        .await;
-        self.emit(
-            &sid,
-            Some(run_id),
-            EventType::RunFinished,
-            json!({
-                "status": to,
-                "error_kind": o.error_kind,
-                "reason": o.reason,
-                "result_ref": o.result_json.as_ref().map(|_| run_id),
-            }),
-        )
-        .await;
+        let mut state_data = json!({"from": row.state, "to": to, "reason": o.reason});
+        let mut finish_data = json!({
+            "status": to,
+            "error_kind": o.error_kind,
+            "reason": o.reason,
+            "result_ref": o.result_json.as_ref().map(|_| run_id),
+        });
+        if let Some(actor) = o.actor {
+            state_data["actor"] = json!(actor);
+            finish_data["actor"] = json!(actor);
+        }
+        self.emit(&sid, Some(run_id), EventType::StateChanged, state_data)
+            .await;
+        self.emit(&sid, Some(run_id), EventType::RunFinished, finish_data)
+            .await;
 
         // The state is committed; now stop the harness, then tidy up after it.
         if let Some(control) = &o.control {
@@ -1207,6 +1205,14 @@ impl RunManager {
     /// Cancels a run and all of its descendants, deepest first. Returns the ids that were
     /// cancelled by this call.
     pub async fn cancel(&self, run_id: &str) -> R<Vec<String>> {
+        self.cancel_as(run_id, None).await
+    }
+
+    pub(super) async fn cancel_as(
+        &self,
+        run_id: &str,
+        actor: Option<&'static str>,
+    ) -> R<Vec<String>> {
         let id = run_id.to_string();
         let order = self
             .db(move |s| {
@@ -1220,7 +1226,7 @@ impl RunManager {
         tokio::spawn(async move {
             let mut done = Vec::new();
             for id in order {
-                if mgr.cancel_one(&id).await {
+                if mgr.cancel_one(&id, actor).await {
                     done.push(id);
                 }
             }
@@ -1230,7 +1236,7 @@ impl RunManager {
         .map_err(crate::dispatch::internal)
     }
 
-    async fn cancel_one(&self, run_id: &str) -> bool {
+    async fn cancel_one(&self, run_id: &str, actor: Option<&'static str>) -> bool {
         let id = run_id.to_string();
         match self.db(move |s| s.get_run(&id)).await {
             Ok(Some(r)) if r.state.is_active() => {}
@@ -1252,7 +1258,9 @@ impl RunManager {
                 tracing::warn!(%run_id, error = %e, "shutdown failed");
             }
         }
-        self.finish(run_id, Outcome::cancelled()).await
+        let mut outcome = Outcome::cancelled();
+        outcome.actor = actor;
+        self.finish(run_id, outcome).await
     }
 }
 
@@ -1309,7 +1317,7 @@ mod tests {
         assert!(token.len() == 64 && token != "orphaned-token");
         assert!(
             m.store().get_run_token_hash(id).unwrap().as_deref()
-                == Some(run_token_hash(&token).as_slice())
+                == Some(token_hash(&token).as_slice())
         );
         assert_eq!(
             std::fs::metadata(dir.join("rpc-token"))

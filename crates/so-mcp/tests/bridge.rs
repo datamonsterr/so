@@ -157,6 +157,7 @@ fn text(r: &CallToolResult) -> String {
 async fn daemon_build_mismatch_is_in_the_instructions() {
     use so_core::proto::HelloResult;
     let hello = |build: Option<&str>, stale| HelloResult {
+        operator: false,
         session_id: "s".into(),
         run_id: None,
         depth: 0,

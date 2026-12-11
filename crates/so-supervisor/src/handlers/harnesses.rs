@@ -232,7 +232,7 @@ pub fn harnesses_brief(state: &SupervisorState, free_models: bool) -> Result<Val
     Ok(Value::Object(out))
 }
 
-fn sign_in_state_of(s: SignIn) -> SignInState {
+pub(crate) fn sign_in_state_of(s: SignIn) -> SignInState {
     match s {
         SignIn::SignedIn => SignInState::SignedIn,
         SignIn::SignedOut => SignInState::SignedOut,
