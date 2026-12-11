@@ -328,7 +328,10 @@ async fn monitor(
     };
     // Kill descendants promptly once the leader exits. They may still own the pipes.
     child.kill_group();
-    child.group = None;
+    #[cfg(unix)]
+    {
+        child.group = None;
+    }
     let ended = match result {
         Ok(Ok(exit)) if exit.success() => (AccountLoginState::Succeeded, exit.code()),
         Ok(Ok(exit)) => (AccountLoginState::Failed, exit.code()),
