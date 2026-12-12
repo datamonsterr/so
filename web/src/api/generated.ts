@@ -177,6 +177,8 @@ export interface Config {
   defaults?: Defaults;
   disk?: Disk;
   limits?: Limits;
+  machine?: Machine;
+  mesh?: Mesh;
   notifications?: Notifications;
   orchestrator?: Orchestrator;
   report?: Report;
@@ -505,6 +507,33 @@ export interface Limits {
   global_cap?: number;
   max_children?: number;
 }
+
+export interface Machine {
+  name?: string | null;
+}
+
+export interface Mesh {
+  enabled?: boolean;
+  failover?: MeshFailover;
+  relay?: string;
+  repo_cache?: string;
+  router?: MeshRouter;
+}
+
+export interface MeshFailover {
+  mode?: MeshFailoverMode;
+  unreachable_after?: HumanDuration;
+}
+
+export type MeshFailoverMode = "redispatch" | "wait";
+
+export interface MeshRouter {
+  instruction?: string | null;
+  min_confidence?: number;
+  strategy?: MeshStrategy;
+}
+
+export type MeshStrategy = "fill_first" | "round_robin" | "agent" | "decider";
 
 /** Kind of a message between runs and the orchestrator (SPEC 9). */
 export type MessageKind = "message" | "progress" | "question" | "answer" | "nudge" | "result";

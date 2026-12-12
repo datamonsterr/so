@@ -162,13 +162,22 @@ impl Members {
         }
     }
 
-    pub fn set_connection(&self, conn: &Connection, version: &str) -> Result<(), RpcError> {
+    pub fn set_connection(
+        &self,
+        conn: &Connection,
+        version: &str,
+        incoming: bool,
+    ) -> Result<(), RpcError> {
         let mut entries = self.entries();
         let entry = entries
             .get_mut(&conn.remote_id())
             .ok_or_else(member_required)?;
-        if live_connection(entry).is_some() {
-            return Err(invalid("Peer channel is already open"));
+        if let Some(current) = live_connection(entry) {
+            if !incoming || entry.member.dial {
+                return Err(invalid("Peer channel is already open"));
+            }
+            // An inviter that restarted can reconnect before QUIC notices its old socket died.
+            current.close(1u32.into(), b"Peer channel replaced by inviter");
         }
         entry.connection = Some(conn.weak_handle());
         entry.member.version = version.into();

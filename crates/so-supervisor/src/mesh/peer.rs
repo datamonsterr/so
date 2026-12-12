@@ -148,7 +148,7 @@ impl Mesh {
         let remote: Hello = serde_json::from_value(request.params.clone())
             .map_err(|_| invalid("invalid Peer hello"))?;
         self.hello().validate(&remote, conn.remote_id())?;
-        self.members.set_connection(conn, &remote.so_version)
+        self.members.set_connection(conn, &remote.so_version, true)
     }
 
     pub(super) async fn dial_peer(&self, address: &Address) -> Result<Connection, RpcError> {
@@ -160,7 +160,8 @@ impl Mesh {
                 .map_err(|_| unreachable())?;
             let remote: Hello = call(&conn, HELLO, json!(self.hello()), HANDSHAKE_BYTES).await?;
             self.hello().validate(&remote, conn.remote_id())?;
-            self.members.set_connection(&conn, &remote.so_version)?;
+            self.members
+                .set_connection(&conn, &remote.so_version, false)?;
             Ok(conn)
         })
         .await

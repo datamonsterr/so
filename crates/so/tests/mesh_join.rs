@@ -143,3 +143,34 @@ fn link_mesh_identity_survives_restart_with_private_permissions() {
     machine.start().unwrap();
     assert_eq!(before[0]["endpoint_id"], rows(machine)[0]["endpoint_id"]);
 }
+
+#[test]
+fn link_membership_and_invite_use_survive_inviter_restart() {
+    let mut harness =
+        MeshHarness::new(&assert_cmd::cargo::cargo_bin("so"), &["a", "b", "c"]).unwrap();
+    let [a, b, c] = harness.machines.as_mut_slice() else {
+        unreachable!()
+    };
+    a.start().unwrap();
+    b.start().unwrap();
+    let invite = cli(a, &["invite", "--json"]);
+    let link = invite["link"].as_str().unwrap();
+    cli(b, &["join", link, "--json"]);
+
+    a.start().unwrap();
+    c.start().unwrap();
+    // Route the replay from a fresh endpoint to A's new loopback port.
+    let current = cli(a, &["invite", "--json"]);
+    let mut used = ticket(link);
+    used["direct_addrs"] = ticket(current["link"].as_str().unwrap())["direct_addrs"].clone();
+    let replay = format!(
+        "so://join/{}",
+        BASE32_NOPAD.encode(&serde_json::to_vec(&used).unwrap())
+    );
+    rejected(c, &replay, "invite_used");
+
+    // The freshly dialed Peer channel must be usable while B's old channel may look alive.
+    let disconnected = cli(a, &["disconnect", "b", "--yes", "--json"]);
+    assert_eq!(disconnected["remote_removed"], true);
+    assert_eq!(rows(b).len(), 1);
+}
