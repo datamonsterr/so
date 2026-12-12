@@ -202,6 +202,18 @@ impl Drop for Inner {
     }
 }
 
+/// Collaborators and configuration passed when constructing [`RunManager`].
+pub(crate) struct RunManagerDeps {
+    pub(crate) store: Store,
+    pub(crate) config: Config,
+    pub(crate) paths: Paths,
+    pub(crate) host: Option<HostEnv>,
+    pub(crate) socket_path: PathBuf,
+    pub(crate) mcp_exe: Option<PathBuf>,
+    pub(crate) decisions: Arc<so_router::DecisionCache>,
+    pub(crate) http: reqwest::Client,
+}
+
 /// Cheap to clone; all clones share one state.
 #[derive(Clone)]
 pub struct RunManager {
@@ -210,15 +222,17 @@ pub struct RunManager {
 
 impl RunManager {
     /// Must be called inside a tokio runtime: it starts the queue drainer.
-    pub(crate) fn new(
-        store: Store,
-        config: Config,
-        paths: Paths,
-        host: Option<HostEnv>,
-        socket_path: PathBuf,
-        mcp_exe: Option<PathBuf>,
-        decisions: Arc<so_router::DecisionCache>,
-    ) -> Self {
+    pub(crate) fn new(deps: RunManagerDeps) -> Self {
+        let RunManagerDeps {
+            store,
+            config,
+            paths,
+            host,
+            socket_path,
+            mcp_exe,
+            decisions,
+            http,
+        } = deps;
         let mcp_exe = mcp_exe
             .or_else(|| std::env::current_exe().ok())
             .unwrap_or_else(|| PathBuf::from("so"));
@@ -235,10 +249,7 @@ impl RunManager {
             socket_path,
             mcp_exe,
             driver_cfg: DriverConfig::default(),
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap_or_default(),
+            http,
             runs: Mutex::default(),
             connected: Mutex::default(),
             bus: Arc::default(),
@@ -275,8 +286,7 @@ impl RunManager {
     /// Starts sending notifications to the sinks the config asks for (Discord, desktop).
     /// Off by default so tests and embedded use never notify.
     pub fn enable_notifications(&self) {
-        let client = reqwest::Client::new();
-        let sinks = sinks_from_config(&self.inner.config.notifications, &client);
+        let sinks = sinks_from_config(&self.inner.config.notifications, &self.inner.http);
         self.inner.notifications.set_sinks(sinks);
     }
 
@@ -528,15 +538,16 @@ pub(crate) mod testutil {
             .unwrap()
             .save(&paths)
             .unwrap();
-        let m = RunManager::new(
-            Store::open_in_memory().unwrap(),
-            Config::default(),
+        let m = RunManager::new(RunManagerDeps {
+            store: Store::open_in_memory().unwrap(),
+            config: Config::default(),
             paths,
-            None,
-            dir.path().join("s.sock"),
-            None,
-            Default::default(),
-        );
+            host: None,
+            socket_path: dir.path().join("s.sock"),
+            mcp_exe: None,
+            decisions: Default::default(),
+            http: Default::default(),
+        });
         (m, dir)
     }
 

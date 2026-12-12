@@ -215,6 +215,8 @@ fn mesh_harness_starts_isolated_supervisors() -> io::Result<()> {
     for machine in &mut mesh.machines {
         Config::set_in_file(&machine.paths(), "mesh.enabled", "true").map_err(io::Error::other)?;
         machine.start()?;
+        let out = machine.command().args(["machines", "--json"]).output()?;
+        assert!(out.status.success());
         assert!(machine.paths().state_db().is_file());
         assert!(machine.paths().config_dir.join("mesh/secret.key").is_file());
         assert!(machine.log_path().is_file());

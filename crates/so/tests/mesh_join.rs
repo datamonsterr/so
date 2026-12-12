@@ -146,11 +146,11 @@ fn link_mesh_identity_survives_restart_with_private_permissions() {
     let machine = &mut harness.machines[0];
     Config::set_in_file(&machine.paths(), "mesh.enabled", "true").unwrap();
     machine.start().unwrap();
+    let before = rows(machine);
     let dir = machine.paths().config_dir.join("mesh");
     let key = dir.join("secret.key");
     assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(key.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-    let before = rows(machine);
     assert_eq!(before.len(), 1);
     assert_eq!(before[0]["self"], true);
     machine.start().unwrap();

@@ -724,15 +724,16 @@ mod tests {
             .unwrap();
         let mut cfg = Config::default();
         cfg.disk.min_free_gb = 1_000_000_000;
-        let m = RunManager::new(
-            Store::open_in_memory().unwrap(),
-            cfg,
+        let m = RunManager::new(crate::runs::RunManagerDeps {
+            store: Store::open_in_memory().unwrap(),
+            config: cfg,
             paths,
-            None,
-            dir.path().join("s.sock"),
-            None,
-            Default::default(),
-        );
+            host: None,
+            socket_path: dir.path().join("s.sock"),
+            mcp_exe: None,
+            decisions: Default::default(),
+            http: Default::default(),
+        });
         let session = SessionRow {
             id: new_id(),
             kind: so_core::SessionKind::Orchestrator,
@@ -776,15 +777,16 @@ mod tests {
             .unwrap();
         let mut cfg = Config::default();
         cfg.disk.min_free_gb = 0;
-        let m = RunManager::new(
-            Store::open_in_memory().unwrap(),
-            cfg,
+        let m = RunManager::new(crate::runs::RunManagerDeps {
+            store: Store::open_in_memory().unwrap(),
+            config: cfg,
             paths,
-            None,
-            dir.path().join("s.sock"),
-            None,
-            Default::default(),
-        );
+            host: None,
+            socket_path: dir.path().join("s.sock"),
+            mcp_exe: None,
+            decisions: Default::default(),
+            http: Default::default(),
+        });
         let session = SessionRow {
             id: new_id(),
             kind: so_core::SessionKind::Orchestrator,

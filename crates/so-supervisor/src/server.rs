@@ -308,11 +308,16 @@ impl Supervisor {
         } = opts;
 
         let lock = acquire_lock(&paths.config_dir, lock_wait).await?;
-        let (store, operator_token_hash) = {
+        let (store, operator_token_hash, http) = {
             let paths = paths.clone();
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let hash = crate::operator_token::load_or_create_hash(&paths)?;
-                Ok((Store::open(paths.state_db())?, hash))
+                let store = Store::open(paths.state_db())?;
+                let http = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap_or_default();
+                Ok((store, hash, http))
             })
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))??
@@ -320,15 +325,16 @@ impl Supervisor {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let host = host.or_else(|| HostEnv::detect().ok());
         let decisions = Arc::new(so_router::DecisionCache::default());
-        let runs = RunManager::new(
-            store.clone(),
-            config.clone(),
-            paths.clone(),
-            host.clone(),
-            socket_path.clone(),
+        let runs = RunManager::new(crate::runs::RunManagerDeps {
+            store: store.clone(),
+            config: config.clone(),
+            paths: paths.clone(),
+            host: host.clone(),
+            socket_path: socket_path.clone(),
             mcp_exe,
-            decisions.clone(),
-        );
+            decisions: decisions.clone(),
+            http: http.clone(),
+        });
         let state = Arc::new(SupervisorState {
             store,
             config,
@@ -341,10 +347,7 @@ impl Supervisor {
             host,
             runs,
             decisions,
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap_or_default(),
+            http,
             max_inflight,
             started: Instant::now(),
             exe: exe_watch.or_else(so_core::buildinfo::ExeWatch::capture),
@@ -357,12 +360,6 @@ impl Supervisor {
         });
         if let Some(setup) = setup {
             setup(&state);
-        }
-
-        #[cfg(target_os = "linux")]
-        if state.config.mesh.enabled {
-            let mesh = crate::mesh::ActiveMesh::start(&state, &state.config).await?;
-            state.mesh.set(mesh);
         }
 
         {
@@ -402,7 +399,27 @@ impl Supervisor {
             state.clone(),
             shutdown_rx.clone(),
         ));
-        let join = tokio::spawn(accept_loop(state.clone(), listener, lock, shutdown_rx));
+        #[cfg(target_os = "linux")]
+        let mesh_startup = state
+            .config
+            .mesh
+            .enabled
+            .then(|| state.mesh.begin_startup())
+            .flatten();
+        let join = tokio::spawn(accept_loop(
+            state.clone(),
+            listener,
+            lock,
+            shutdown_rx.clone(),
+        ));
+        #[cfg(target_os = "linux")]
+        if let Some(permit) = mesh_startup {
+            tasks.spawn(crate::mesh::start_background(
+                state.clone(),
+                permit,
+                shutdown_rx,
+            ));
+        }
         Ok(SupervisorHandle {
             state,
             socket_path,
@@ -946,7 +963,7 @@ async fn end_orchestrator_session(state: &Arc<SupervisorState>, session_id: Stri
 
 /// Resolves once shutdown was requested. Returns `()` so no `watch::Ref` (not `Send`) is
 /// kept across an await by callers.
-async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|v| *v).await;
 }
 

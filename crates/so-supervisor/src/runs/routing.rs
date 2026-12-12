@@ -513,15 +513,16 @@ mod tests {
             path_var: Some("/usr/bin:/bin".into()),
             platform: Platform::current(),
         };
-        let m = RunManager::new(
-            Store::open_in_memory().unwrap(),
-            Config::default(),
+        let m = RunManager::new(crate::runs::RunManagerDeps {
+            store: Store::open_in_memory().unwrap(),
+            config: Config::default(),
             paths,
-            Some(host),
-            dir.path().join("s.sock"),
-            None,
-            Default::default(),
-        );
+            host: Some(host),
+            socket_path: dir.path().join("s.sock"),
+            mcp_exe: None,
+            decisions: Default::default(),
+            http: Default::default(),
+        });
         (m, dir)
     }
 

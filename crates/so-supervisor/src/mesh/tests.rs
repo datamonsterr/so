@@ -830,6 +830,110 @@ async fn accept_hello_refuses_promotion_when_local_name_collides_with_pending() 
     assert!(!a.mesh.members.is_member(b.mesh.endpoint.id()));
 }
 
+#[tokio::test]
+async fn local_socket_serves_promptly_when_mesh_startup_is_blocked() {
+    use crate::SupervisorClient;
+    use so_core::proto::METHOD_MESH_MACHINES;
+
+    let root = tempfile::Builder::new()
+        .prefix("so-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let dir = root.path().join("cfg");
+    fsutil::create_private_dirs(&dir).unwrap();
+    let paths = so_core::Paths::from_dir(dir);
+    let mut config = Config::default();
+    config.machine.name = Some("local-first".into());
+    config.mesh.enabled = true;
+    config.mesh.relay = "none".into();
+    let sock = root.path().join("run/so.sock");
+
+    let gate = TestGate::new();
+    let gate_setup = Arc::clone(&gate);
+    let opts = SupervisorOptions::new(paths, config, sock.clone()).with_setup(move |state| {
+        default_handlers(state);
+        *state.mesh.startup_gate.lock().unwrap() = Some(gate_setup);
+    });
+
+    let sup = timeout(Duration::from_secs(2), Supervisor::start(opts))
+        .await
+        .expect("Supervisor::start must not block on Mesh")
+        .unwrap();
+    gate.wait_entered().await;
+    assert!(sup.state().mesh.is_active());
+
+    let client = timeout(Duration::from_secs(2), async {
+        let client = SupervisorClient::connect(&sock).await.unwrap();
+        client.hello_inspect("test", "/tmp", None).await.unwrap();
+        let status: Value = client.call(METHOD_STATUS, &()).await.unwrap();
+        assert!(status["pid"].is_number());
+        client
+    })
+    .await
+    .expect("local hello and status must not block on Mesh");
+
+    let machines_fut = tokio::spawn(async move {
+        client
+            .call::<_, Vec<Value>>(METHOD_MESH_MACHINES, Value::Null)
+            .await
+            .unwrap()
+    });
+    tokio::task::yield_now().await;
+    assert!(!machines_fut.is_finished());
+
+    gate.release();
+    let rows = timeout(so_testkit::WAIT_TIMEOUT, machines_fut)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "local-first");
+    assert_eq!(rows[0]["self"], true);
+    sup.shutdown().await;
+}
+
+#[tokio::test]
+async fn local_socket_serves_when_mesh_startup_fails() {
+    use crate::SupervisorClient;
+    use so_core::proto::METHOD_MESH_MACHINES;
+
+    let root = tempfile::Builder::new()
+        .prefix("so-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let dir = root.path().join("cfg");
+    fsutil::create_private_dirs(&dir).unwrap();
+    // Place a regular file at `<config_dir>/mesh` so Mesh directory setup fails.
+    std::fs::write(dir.join("mesh"), b"not-a-dir").unwrap();
+    let paths = so_core::Paths::from_dir(dir);
+    let mut config = Config::default();
+    config.machine.name = Some("mesh-fail".into());
+    config.mesh.enabled = true;
+    config.mesh.relay = "none".into();
+    let sock = root.path().join("run/so.sock");
+
+    let opts = SupervisorOptions::new(paths, config, sock.clone()).with_setup(default_handlers);
+    let sup = timeout(Duration::from_secs(2), Supervisor::start(opts))
+        .await
+        .expect("Supervisor::start must succeed even when Mesh fails")
+        .unwrap();
+
+    let rows: Vec<Value> = timeout(Duration::from_secs(2), async {
+        let client = SupervisorClient::connect(&sock).await.unwrap();
+        client.hello_inspect("test", "/tmp", None).await.unwrap();
+        let status: Value = client.call(METHOD_STATUS, &()).await.unwrap();
+        assert!(status["pid"].is_number());
+        client
+            .call(METHOD_MESH_MACHINES, Value::Null)
+            .await
+            .unwrap()
+    })
+    .await
+    .expect("local RPCs must succeed even when Mesh fails");
+    assert!(rows.is_empty());
+    sup.shutdown().await;
+}
+
 #[derive(Clone, Default)]
 struct MeshLog(Arc<Mutex<Vec<u8>>>);
 

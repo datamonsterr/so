@@ -8,7 +8,7 @@ use so_core::proto::{
     METHOD_MESH_MACHINES, MachineRow, MeshJoinParams, RpcError,
 };
 use so_core::{Config, Paths};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::{ConnCtx, SupervisorState};
 
@@ -16,18 +16,24 @@ use super::{ActiveMesh, Mesh, Ticket, invalid, member_required, unavailable, unr
 
 pub(crate) struct Lifecycle {
     active: Mutex<Option<ActiveMesh>>,
-    operations: Semaphore,
+    operations: Arc<Semaphore>,
+    startup: watch::Sender<bool>,
     #[cfg(test)]
-    pub(crate) peer_waiters: tokio::sync::watch::Sender<usize>,
+    pub(crate) peer_waiters: watch::Sender<usize>,
+    #[cfg(test)]
+    pub(crate) startup_gate: Mutex<Option<Arc<super::TestGate>>>,
 }
 
 impl Default for Lifecycle {
     fn default() -> Self {
         Self {
             active: Mutex::new(None),
-            operations: Semaphore::new(1),
+            operations: Arc::new(Semaphore::new(1)),
+            startup: watch::channel(false).0,
             #[cfg(test)]
-            peer_waiters: tokio::sync::watch::channel(0).0,
+            peer_waiters: watch::channel(0).0,
+            #[cfg(test)]
+            startup_gate: Mutex::default(),
         }
     }
 }
@@ -37,11 +43,35 @@ impl Lifecycle {
         *self.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(active);
     }
 
+    /// Reserves the lifecycle lock before the socket accepts so Mesh RPCs wait for initial startup.
+    pub(crate) fn begin_startup(&self) -> Option<OwnedSemaphorePermit> {
+        let permit = Arc::clone(&self.operations).try_acquire_owned().ok()?;
+        self.startup.send_replace(true);
+        Some(permit)
+    }
+
+    fn finish_startup(&self, active: Option<ActiveMesh>) {
+        if let Some(active) = active {
+            self.set(active);
+        }
+        self.startup.send_replace(false);
+    }
+
+    async fn wait_startup(&self) {
+        if !*self.startup.borrow() {
+            return;
+        }
+        let mut rx = self.startup.subscribe();
+        let _ = rx.wait_for(|starting| !*starting).await;
+    }
+
     pub(crate) fn is_active(&self) -> bool {
-        self.active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        *self.startup.borrow()
+            || self
+                .active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
     }
 
     fn current(&self) -> Option<Arc<Mesh>> {
@@ -89,6 +119,10 @@ pub(crate) async fn handle_local(
                 .is_some_and(|mesh| mesh.members.is_member(peer_id))
         {
             return Some(Err(member_required()));
+        }
+        tokio::select! {
+            _ = ctx.closed() => return Some(Err(unavailable("client disconnected"))),
+            _ = state.mesh.wait_startup() => {}
         }
         return Some(machines(state).await);
     }
@@ -254,6 +288,50 @@ impl Mesh {
             .map_err(|_| unavailable("could not disable Mesh"))?
             .map_err(|_| unavailable("could not disable Mesh"))?;
         Ok(remote_removed)
+    }
+}
+
+struct StartupGuard<'a>(&'a Lifecycle);
+
+impl Drop for StartupGuard<'_> {
+    fn drop(&mut self) {
+        self.0.startup.send_replace(false);
+    }
+}
+
+/// Starts Mesh in the background after the local socket is bound so Mesh never blocks or fails it.
+pub(crate) async fn start_background(
+    state: Arc<SupervisorState>,
+    permit: OwnedSemaphorePermit,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let _permit = permit;
+    let _guard = StartupGuard(&state.mesh);
+    #[cfg(test)]
+    {
+        let gate = state
+            .mesh
+            .startup_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            tokio::select! {
+                _ = crate::server::wait_shutdown(&mut shutdown) => return,
+                _ = gate.pause() => {}
+            }
+        }
+    }
+    let result = tokio::select! {
+        _ = crate::server::wait_shutdown(&mut shutdown) => return,
+        res = ActiveMesh::start(&state, &state.config) => res,
+    };
+    match result {
+        Ok(mesh) => state.mesh.finish_startup(Some(mesh)),
+        Err(err) => {
+            tracing::warn!(error = %err, "could not start Mesh");
+            state.mesh.finish_startup(None);
+        }
     }
 }
 

@@ -33,7 +33,7 @@ use tokio::time::{interval, timeout};
 use crate::SupervisorState;
 
 use identity::private_dir;
-pub(crate) use local::{Lifecycle, handle_local};
+pub(crate) use local::{Lifecycle, handle_local, start_background};
 
 use self::invite::{INVITE_ALPN, Ticket};
 use self::members::Members;
