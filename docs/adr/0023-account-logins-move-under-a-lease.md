@@ -1,0 +1,35 @@
+# Account logins move between machines under a lease
+
+Status: proposed · 2026-12-13
+
+## Context
+
+The person wants account definitions and the logins themselves to be available on every Machine in the mesh (ADR-0022). The harness logins are OAuth sessions with rotating refresh tokens: Codex `auth.json`, Claude `.credentials.json`, opencode `auth.json` and agy `oauth_creds.json`. When two copies of one login both refresh, the first refresh invalidates the other copy, and that Machine has to sign in again. So a login can be live on only one Machine at a time.
+
+## Decision
+
+1. **Definitions are replicated.** Account `.toml` files hold no secrets and are copied to every member on `connect`, `account add`, `import`, `remove`, `enable`, `disable` and `flag`. Each Machine writes its own wrapper and an empty credential home.
+2. **Each login has exactly one Holder.** Every account records `holder = "<machine>"`. Only the Holder has the login files, and only the Holder may launch the account. The Holder's caps, headroom and usage probes apply unchanged, because an account is never live in two places.
+3. **A move transfers the login.** `so account move <name> <machine>`, or an automatic move during routing (ADR-0024):
+   - requires the account to have no active runs or interactive sessions on the current Holder;
+   - reads that harness's auth files on the Holder;
+   - streams them over the peer channel;
+   - writes them into the target's credential home with mode 0600;
+   - deletes them on the old Holder;
+   - sets `holder` on every member.
+
+   The move is atomic from the Holder's point of view: it is blocked during the transfer, and an interrupted move rolls back to the old Holder. The SPEC lists the auth files for each harness, and nothing else in the home is moved: no session history and no config.
+4. **The wrapper on a non-Holder refuses.** `so exec` on another Machine exits non-zero and prints `account held by <machine>; run: so account move <name> <this-machine>`.
+5. **The Claude login on macOS is out of scope.** It lives in the Keychain. The mesh is Linux-only.
+
+## Considered options
+
+- **Copy the login everywhere.** Rejected. Rotating refresh tokens make copies invalidate each other within hours.
+- **Keep logins fixed on their Machine and route runs to them.** Safe, but it does not meet the request that logins be usable on any Machine.
+- **Proxy the harness's token refresh through the Holder.** Would need a per-harness auth proxy. Too invasive.
+
+## Consequences
+
+- Auth files cross the wire only inside the SSH channel. They are never logged, never written to events and never stored in `state.db`. Redaction covers the move RPC.
+- A resumed run whose native session is on an old Holder can be joined only after its account moves back. The run report names the Machine.
+- A Machine that is offline holds its accounts until it returns. `so account move --force <name> <machine>` reassigns the Holder without the files, so the person must sign in again on the target.

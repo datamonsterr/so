@@ -95,6 +95,40 @@ The owner-only persisted secret file that a trusted local client reads to open a
 A single-use browser sign-in secret valid for 60 seconds, minted per `ui_start` call and carried in the login URL fragment. The browser exchanges it for the session cookie; it is never the persistent UI token.
 _Avoid_: One-time token, magic link, session key
 
+### Mesh
+
+**Mesh**:
+The set of Machines joined with `so connect`. Every member knows every other member; there is no hub.
+_Avoid_: Cluster, fleet, network
+
+**Machine**:
+One member of the Mesh: a host with its own supervisor and `state.db`, named uniquely and reached by an SSH destination.
+_Avoid_: Node, host, device, peer (as a noun for the member)
+
+**Peer channel**:
+A long-lived `ssh <dest> so peer` process that bridges stdio to the remote supervisor socket as an Operator connection.
+_Avoid_: Tunnel, remote socket, link
+
+**Holder**:
+The single Machine that holds an account's login files and may launch it.
+_Avoid_: Owner, home machine, primary
+
+**Account move**:
+Moving a login from its Holder to another Machine, then setting the new Holder on every member.
+_Avoid_: Credential sync, login copy
+
+**Remote run**:
+A run that one Machine dispatched and another Machine supervises. The origin keeps a row that points at the run on the Machine that owns it.
+_Avoid_: Proxy run, foreign run
+
+**Repo cache**:
+A bare git repository on a Machine. The origin pushes base commits into it, and remote run worktrees are made from it.
+_Avoid_: Mirror, remote clone
+
+**Machine routing**:
+The stage before the route. It picks the Machine using the strategy (`fill_first`, `round_robin`, `agent` or `decider`) and Machine caps.
+_Avoid_: Device routing, host selection
+
 ### Routing and usage
 
 **Route**:
