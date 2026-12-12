@@ -8,12 +8,12 @@ The person wants account definitions and the logins themselves to be available o
 
 ## Decision
 
-1. **Definitions are replicated.** Account `.toml` files hold no secrets and are copied to every member on `connect`, `account add`, `import`, `remove`, `enable`, `disable` and `flag`. Each Machine writes its own wrapper and an empty credential home.
+1. **Definitions are replicated.** Account `.toml` files hold no secrets and are copied to every member on `join`, `account add`, `import`, `remove`, `enable`, `disable` and `flag`. Each Machine writes its own wrapper and an empty credential home.
 2. **Each login has exactly one Holder.** Every account records `holder = "<machine>"`. Only the Holder has the login files, and only the Holder may launch the account. The Holder's caps, headroom and usage probes apply unchanged, because an account is never live in two places.
 3. **A move transfers the login.** `so account move <name> <machine>`, or an automatic move during routing (ADR-0024):
    - requires the account to have no active runs or interactive sessions on the current Holder;
    - reads that harness's auth files on the Holder;
-   - streams them over the peer channel;
+   - streams them over the Peer channel;
    - writes them into the target's credential home with mode 0600;
    - deletes them on the old Holder;
    - sets `holder` on every member.
@@ -30,6 +30,6 @@ The person wants account definitions and the logins themselves to be available o
 
 ## Consequences
 
-- Auth files cross the wire only inside the SSH channel. They are never logged, never written to events and never stored in `state.db`. Redaction covers the move RPC.
+- Auth files cross the wire only inside the Peer channel (end-to-end encrypted QUIC). They are never logged, never written to events and never stored in `state.db`. Redaction covers the move RPC.
 - A resumed run whose native session is on an old Holder can be joined only after its account moves back. The run report names the Machine.
 - A Machine that is offline holds its accounts until it returns. `so account move --force <name> <machine>` reassigns the Holder without the files, so the person must sign in again on the target.

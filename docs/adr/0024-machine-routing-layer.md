@@ -16,7 +16,7 @@ With a mesh (ADR-0022), a spawn first needs a Machine. The person wants a cap fo
    - `agent`: the orchestrator passes `spawn_agent(machine: "<name>")`. Without it the run stays local. `list_machines` (MCP) gives the agent each Machine's name, description, load, cap and Held accounts.
    - `decider`: an OpenRouter Decisions call with a `choice` question. Its criteria map each eligible Machine name to its `description` and current load (`2/4 runs`). Its instructions are `mesh.router.instruction`, and `state` holds the task text. It uses the same key, model, timeout and fallback chain as SPEC 8.3, and `mesh.router.min_confidence`. A rejected or failed answer falls back to `fill_first`.
 4. **A pin beats the strategy.** `spawn_agent(machine: ...)` works under every strategy. Pinning an account sends the run to the account's Holder unless `machine` is also given, in which case the account moves.
-5. **Failover moves to the next Machine.** If the chosen Machine's route finds no eligible choice, or the peer channel fails before the run starts, the run tries the next Machine in `fill_first` order. Each attempt is recorded. `route --explain` and the run report show the Machine stage.
+5. **Failover moves to the next Machine.** If the chosen Machine's route finds no eligible choice, or the Peer channel fails before the run starts, the run tries the next Machine in `fill_first` order. Each attempt is recorded. `route --explain` and the run report show the Machine stage.
 
 ## Considered options
 

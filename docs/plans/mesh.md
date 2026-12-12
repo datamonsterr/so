@@ -6,7 +6,7 @@ Branch: `datamonsterr/feat-mesh`. Each task is one SO run in its own worktree an
 
 ## Test seam (applies to every task)
 
-`mesh.ssh_command` (default `["ssh", "-o", "BatchMode=yes"]`) is the only way SO reaches another Machine. In tests it points to an `so-testkit` shim, `fake-ssh`. The shim maps a destination to an isolated `HOME`, `XDG_RUNTIME_DIR` and `XDG_CONFIG_HOME`, then execs the command it was given. Two or three supervisors in one test then form a real Mesh without sshd. Real SSH is covered only by the manual smoke test (T9).
+Tests run two or three supervisors in one process tree, each with its own `HOME`, `XDG_RUNTIME_DIR` and `XDG_CONFIG_HOME`. They use real iroh endpoints with `mesh.relay = none` and direct loopback addresses, so there is no network, no mDNS and no relay. `so-testkit` gains a `MeshHarness` helper that sets this up. mDNS, relays and real hosts are covered only by the manual smoke test (T9).
 
 Every task's acceptance includes:
 - `cargo clippy --workspace --all-targets -- -D warnings`
@@ -15,20 +15,29 @@ Every task's acceptance includes:
 
 ## Tasks
 
-### T1. Machine identity, config and the `fake-ssh` testkit
-- **Goal:** each supervisor has `machine_id` (random, persisted) and `machine.name` (default: hostname). Add `machines/<name>.toml` (`dest`, `cap`, `priority`, `enabled`, `description`, `machine_id`) parsing in so-core, the `[mesh]` config (`ssh_command`, `advertise`, `repo_cache`, `[mesh.router]`) and the `fake-ssh` shim in so-testkit.
-- **Acceptance:** `cargo test -p so-core mesh` (round-trip and validation tests: unique names, name regex as for accounts); `cargo test -p so-testkit fake_ssh`.
-- **Out of scope:** any network behavior, CLI commands.
+### T1. Machine identity, config, iroh endpoint and the `MeshHarness` testkit
+- **Goal:**
+  - Add the iroh 1.x dependency (check the current iroh docs first) and make sure `cargo deny check` passes.
+  - Each supervisor gets a persistent secret key (`<config dir>/mesh/secret.key`, 0600), `machine.name` (default: hostname) and the `[mesh]` config: `enabled`, `relay = default|none|<url>`, `repo_cache`, `[mesh.router]`.
+  - Add `machines/<name>.toml` parsing (`endpoint_id`, `cap`, `priority`, `enabled`, `description`).
+  - The supervisor starts the endpoint (ALPN `so/peer/1`) when `mesh.enabled`. Add `MeshHarness` in so-testkit.
+- **Acceptance:** `cargo test -p so-core mesh` (config round-trip, validation, key file mode 0600 and stable across restarts); `cargo test -p so-testkit mesh_harness` (two endpoints connect over loopback); `cargo deny check`.
+- **Out of scope:** the peer protocol, pairing, CLI.
 
-### T2. `so peer` and the Peer channel client
-- **Goal:** `so peer` bridges stdio to the local supervisor socket, starting the supervisor if needed and opening an Operator connection with the local token. Add `PeerChannel` in so-supervisor: it spawns `ssh_command + [dest, "so", "peer"]`, speaks the existing socket protocol, reconnects with backoff and reports `reachable`/`unreachable`. Add a `peer_version` handshake method; a major-version mismatch is refused with both versions in the error.
-- **Acceptance:** `cargo test -p so-supervisor peer_channel` (with `fake-ssh`: calls `list_runs` on a second supervisor, survives a killed channel, refuses a mismatched version). The Operator token never appears in argv, env or logs (assert in test).
-- **Out of scope:** membership, run dispatch.
+### T2. Peer channel
+- **Goal:** add `PeerChannel` in so-supervisor, a QUIC connection to a member that carries the existing socket protocol. The receiving side bridges it as an Operator connection (ADR-0020) and refuses endpoint ids that are not members. Add a `peer_version` handshake that refuses a major-version mismatch and puts both versions in the error. It reconnects with backoff and reports `direct`, `relayed` or `unreachable`.
+- **Acceptance:** `cargo test -p so-supervisor peer_channel` (via `MeshHarness`: calls `list_runs` on the second supervisor; a non-member key is refused; it survives a dropped connection; a version mismatch is refused). No secret key or Operator token appears in logs or events.
+- **Out of scope:** pairing, run dispatch.
 
-### T3. `so connect` / `so disconnect` / `so machines`
-- **Goal:** membership as in ADR-0022 §3: install check, identity exchange, member list merge, broadcast to existing members, reverse reachability probe (`one-way` status). `so machines [--json]` lists name, dest, status, load/cap, version. `so disconnect <name>` removes a Machine everywhere. Add socket methods `mesh_join`, `mesh_members` and `mesh_leave`.
-- **Acceptance:** `cargo test -p so --test mesh_connect` (three supervisors over `fake-ssh`: A connects B, then B connects C, so all three list all three; disconnect propagates; a name clash is refused; a missing `so` on the remote gives a clear error).
-- **Out of scope:** accounts, runs.
+### T3. Invite / join / disconnect / machines
+- **Goal:** ADR-0022 §3.
+  - `so invite [--json]` prints a code and a `so://join/<ticket>` link, single-use and valid for 10 minutes.
+  - `so join <code|link>`: for a code, mDNS lookup of the inviter, then SPAKE2 (RustCrypto `spake2`) over the connection; three failed attempts cancel the Invite. For a link, it dials the ticket and checks its secret.
+  - Then: exchange identities, merge member lists, broadcast the newcomer to every member.
+  - `so machines [--json]`; `so disconnect <name>`, which revokes everywhere.
+  - Add the socket methods `mesh_invite`, `mesh_join`, `mesh_members` and `mesh_leave`.
+- **Acceptance:** `cargo test -p so --test mesh_join` (via `MeshHarness`, with the code path using an injected address lookup instead of mDNS: A invites and B joins by link; B invites and C joins by code; all three list all three; a wrong code ×3 kills the Invite; an expired or reused Invite is refused; disconnect propagates and the revoked key can no longer connect; a name clash is refused).
+- **Out of scope:** accounts, runs, GitHub.
 
 ### T4. Replicate account definitions and add the Holder
 - **Goal:** ADR-0023 §1, §2, §4. Account toml gains `holder`. Definitions are replicated on connect and on every account mutation. Non-Holder Machines write the wrapper and an empty home. `so exec` on a non-Holder refuses with the move hint. Existing accounts default `holder` to the local Machine.
@@ -41,8 +50,13 @@ Every task's acceptance includes:
 - **Out of scope:** automatic moves (T7).
 
 ### T6. Remote runs: repo push, dispatch, relay, review gate
-- **Goal:** ADR-0022 §4–§6. Origin side: create the Repo cache on B, `git push` the base commit, spawn on B over the Peer channel, store the Remote run row (store migration: `runs.machine`, `runs.remote_run_id`), relay events, results and messages, and handle cancel. `get_run(diff)` and `accept_run(merge)` fetch the branch from B first. `join_command` = `ssh -t`. On B, worktrees are made from the Repo cache.
-- **Acceptance:** `cargo test -p so --test mesh_remote_run` (using the existing fake harness from so-testkit: spawn on B from A, `wait_agent` on A gets B's result, the diff matches, merge lands in A's checkout, cancel from A stops B, a dropped Peer channel reconnects and the result still arrives). The supervisor tests that exist today still pass unchanged.
+- **Goal:** ADR-0022 §4–§6.
+  - **Repo:** send an incremental `git bundle` of the base commit into B's Repo cache over the Peer channel.
+  - **Dispatch and relay:** spawn on B; store the Remote run row (store migration: `runs.machine`, `runs.remote_run_id`); relay events, results and messages; handle cancel.
+  - **Review:** `get_run(diff)` and `accept_run(merge)` pull the run branch back as a bundle first.
+  - **Join:** `join_command` names the Machine.
+  - **On B:** worktrees are made from the Repo cache.
+- **Acceptance:** `cargo test -p so --test mesh_remote_run` (using the existing fake harness from so-testkit: spawn on B from A, `wait_agent` on A gets B's result, the diff matches, merge lands in A's checkout, cancel from A stops B, a dropped Peer channel reconnects and the result still arrives; the second run sends only an incremental bundle). The supervisor tests that exist today still pass unchanged.
 - **Out of scope:** choosing the Machine (always pinned with `machine` here), UI.
 
 ### T7. Machine routing
@@ -51,19 +65,24 @@ Every task's acceptance includes:
 - **Out of scope:** UI.
 
 ### T8. Web UI: Machines page and runs across the Mesh
-- **Goal:** ADR-0022 §7. so-web gathers data from every Machine over its Peer channel. Add a Machines page (status, load/cap, Held accounts, version, strategy), a Machine column and filter on Runs and the Dashboard, and run detail and timeline proxied from the Machine that owns the run. An unreachable Machine renders as a degraded row and does not fail the page.
+- **Goal:** ADR-0022 §7. so-web gathers data from every Machine over its Peer channel. Add a Machines page (status, direct or relayed, load/cap, Held accounts, version, strategy, and an "Add machine" dialog showing the code, the link and a QR code), a Machine column and filter on Runs and the Dashboard, and run detail and timeline proxied from the Machine that owns the run. An unreachable Machine renders as a degraded row and does not fail the page.
 - **Acceptance:** `pnpm -C web lint && pnpm -C web typecheck && pnpm -C web test`; `cargo test -p so-web mesh`.
-- **Out of scope:** editing Machine config from the UI. It is read-only in v1.
+- **Out of scope:** editing Machine config from the UI. Apart from "Add machine", it is read-only in v1.
 
 ### T9. Docs, skills, smoke test
-- **Goal:** SPEC §1 non-goals updated (the Mesh is allowed; the UI still binds to loopback), a new SPEC section "Mesh", a `docs/guide` page (setup over a LAN, Tailscale, and a Cloudflare Tunnel `ProxyCommand`), a SECURITY.md note (ADR-0022 consequences), updates to the `use-so-mcp` and `so-cli` skills (`machine`, `list_machines`, `connect`, `account move`), and `scripts/smoke.sh --mesh <dest>` for two real hosts.
+- **Goal:** SPEC §1 non-goals updated (the Mesh is allowed; the UI still binds to loopback), a new SPEC section "Mesh", a `docs/guide` page (join by code on a LAN, join by link across networks, `mesh.relay = none`, self-hosting a relay), a SECURITY.md note (ADR-0022 consequences), updates to the `use-so-mcp` and `so-cli` skills (`machine`, `list_machines`, `invite`, `join`, `account move`), and `scripts/smoke.sh --mesh` for two real hosts (one on the same LAN by code, one across networks by link).
 - **Acceptance:** `cargo test --workspace` (doc and skill lint checks); the manual smoke test runs on two real Machines, with its output pasted into the PR.
 - **Out of scope:** new behavior.
 
+### T10. Join with GitHub (follow-up, after T9)
+- **Goal:** `so join --github`: machines signed in to the same GitHub account find each other through a private gist (`so-mesh`) that lists member endpoint ids and names. It uses `gh auth token` when `gh` is installed, and the device flow otherwise. It is layered on top of the member list; Invites still work. Write an ADR first: the trust model is that anyone holding the GitHub token can add a machine.
+- **Acceptance:** to be set when it is scheduled.
+- **Out of scope:** GitHub organizations or teams.
+
 ## Order
 
-T1 → T2 → T3 → T4 → T5 → T6 → T7 → T8 → T9. T4 and T6 both depend on T3 and could run in parallel. T8 can start after T6 lands. Each task branches from the previous task once that task has merged.
+T1 → T2 → T3 → T4 → T5 → T6 → T7 → T8 → T9 (→ T10 later). T4 and T6 both depend on T3 and could run in parallel. T8 can start after T6 lands. Each task branches from the previous task once that task has merged.
 
 ## Out of scope (whole epic)
 
-macOS and Windows Machines, mDNS discovery, a TCP listener for the supervisor, copying a login to several Machines at once, editing Machine config from the UI, and carrying a dirty worktree to a remote run.
+macOS and Windows Machines, attaching to a remote run through the Mesh, our own relay service, copying a login to several Machines at once, editing Machine config from the UI, and carrying a dirty worktree to a remote run.

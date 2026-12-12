@@ -102,12 +102,16 @@ The set of Machines joined with `so connect`. Every member knows every other mem
 _Avoid_: Cluster, fleet, network
 
 **Machine**:
-One member of the Mesh: a host with its own supervisor and `state.db`, named uniquely and reached by an SSH destination.
+One member of the Mesh: a host with its own supervisor and `state.db`, named uniquely and identified by its iroh endpoint id (a public key).
 _Avoid_: Node, host, device, peer (as a noun for the member)
 
 **Peer channel**:
-A long-lived `ssh <dest> so peer` process that bridges stdio to the remote supervisor socket as an Operator connection.
+A long-lived iroh QUIC connection between two Machines. It carries the supervisor protocol, and the receiving side treats it as an Operator connection.
 _Avoid_: Tunnel, remote socket, link
+
+**Invite**:
+A single-use, 10-minute offer to join the Mesh, created on a member. It is shown as a short code (LAN, checked with SPAKE2) and as a link (any network).
+_Avoid_: Pairing token, join key
 
 **Holder**:
 The single Machine that holds an account's login files and may launch it.
@@ -122,7 +126,7 @@ A run that one Machine dispatched and another Machine supervises. The origin kee
 _Avoid_: Proxy run, foreign run
 
 **Repo cache**:
-A bare git repository on a Machine. The origin pushes base commits into it, and remote run worktrees are made from it.
+A bare git repository on a Machine. The origin sends base commits into it as git bundles, and remote run worktrees are made from it.
 _Avoid_: Mirror, remote clone
 
 **Machine routing**:
