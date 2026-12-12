@@ -1,0 +1,45 @@
+# Mesh latency and consistency rules
+
+Status: proposed · 2026-12-13
+
+## Context
+
+ADR-0022 to ADR-0024 say what the Mesh does. This ADR sets how fast it must be and what stays consistent when several Machines act at once, when connections drop and when Machines go offline. The aims:
+- a spawn adds no network round trip when no Account move is needed;
+- a Machine cap and an account's single Holder hold under concurrent dispatch;
+- no run event is lost across a reconnect.
+
+## Decision
+
+### Latency
+
+1. **Peer channels stay open.** Each Machine keeps one QUIC connection to every member and opens a new stream per call, so there is no handshake per call. iroh starts on a relay and upgrades to a direct path once hole punching succeeds. `so machines` shows which.
+2. **Status is pushed, not pulled.** Each Machine pushes a Status record to every member when it changes, coalesced to one record every 2 s at most. The record holds run count against cap, the headroom of Held accounts, the Repo cache heads per repo and the version. Machine routing and the web UI read the local copy, so picking a Machine needs no round trip. A Status record older than 30 s marks the Machine `stale`, and routing ranks a stale Machine last.
+3. **Repos are pre-warmed.** After a repo's first remote run, the origin sends incremental bundles to every Machine that has that repo's Repo cache. It does this after each `accept_run(merge)` and when the base checkout's HEAD moves, in the background with low priority. A later remote run then usually sends nothing. The first run of a large repo to a new Machine is the only full transfer, and the run report includes the time it took.
+4. **Events stream.** Remote run events reach the origin as soon as they are produced, over the open channel.
+5. **Account moves are small.** A move transfers only the auth files (a few KB) in about one round trip, plus the Holder's lock. Routing prefers accounts the Machine already holds (ADR-0024 §1), so moves happen only when they are needed.
+6. **The decider costs time.** The `decider` strategy adds one OpenRouter call, within `router.jev.timeout`. The other strategies are local and take microseconds.
+
+### Consistency
+
+7. **One shared log replicates all Mesh state.** The membership log of ADR-0022 §4 also carries account definitions, Holder changes and Machine settings (cap, priority, enabled, description). Each entry is signed by its author and carries a Lamport timestamp. Conflicting writes to the same field resolve to the higher `(lamport, endpoint_id)`. Every Machine that has seen the same entries computes the same state.
+8. **Only the Holder writes Holder changes, with fencing.** Each account has a Holder epoch.
+   - Only the current Holder writes the entry that hands the account over. It sets `epoch + 1`, after the target has confirmed that it wrote the files. Concurrent move requests are queued on the Holder, which handles them one at a time.
+   - `--force` (Holder offline) writes `epoch + 1` without the files.
+   - A Machine that sees an epoch higher than the one it holds stops launching the account at once and deletes its stale login files.
+   - A launch checks the epoch under the same lock as the cap check.
+   - So two Machines can never both run an account, even if `--force` is used while the old Holder is cut off but still alive.
+9. **The target Machine decides admission.** A Machine cap is enforced by the target Machine itself when a remote spawn arrives, under the same lock as its local caps. The Status copy that the origin used is only a hint. If two origins dispatch to B at the same moment and only one slot is free, B accepts one. The other gets `machine_full`, and its origin fails over to the next Machine (ADR-0024 §5) without counting it as a run failure.
+10. **Event replay closes gaps.** Remote events carry B's per-run `seq` (ADR-0019) and are stored on B as today. The origin records the last `seq` it applied. After a reconnect, or a `subscription/lagged` notice, it calls `subscribe(run, since_seq)`, and B replays the gap from `state.db` before going live. Events from that replay are idempotent by `(run, seq)`.
+11. **Runs keep going through a partition.** B owns its runs. If B is cut off, its runs continue, and the origin shows them as `unreachable` without changing their state. Results reach the origin on reconnect through replay. If the origin is the one that went offline, B keeps the result until it has been acknowledged.
+
+## Considered options
+
+- **Ask every Machine for its load at each spawn.** Exact, but it adds one round trip per Machine to every spawn, and an unreachable Machine makes the spawn wait. Rejected in favour of pushed Status plus admission at the target.
+- **Consensus such as Raft for Mesh state.** It is strongly consistent, but it needs a majority to be online, and a two-Machine Mesh would stall when one goes offline. The only state that must never diverge is the Holder, and fencing by the Holder covers that. Everything else can converge later.
+- **Holder leases with time-to-live.** They need clocks to agree and have edge cases at expiry. A Holder epoch with only-the-Holder-writes needs no clock.
+
+## Consequences
+
+- Mesh state converges once members can talk again. Membership and settings may differ briefly in between. Holder and Machine caps never go wrong.
+- A forced move while the old Holder is cut off but still running means one sign-in on the target. Any run already going on the old Holder keeps its login in memory until it ends. The old Holder blocks new launches as soon as it sees the new epoch. Until then, being cut off from the Mesh also means it receives no remote dispatches.

@@ -9,7 +9,7 @@ With a mesh (ADR-0022), a spawn first needs a Machine. The person wants a cap fo
 ## Decision
 
 1. **Two stages.** Machine routing picks the Machine. The existing route (SPEC 8.3: levels, eligible models, accounts) then runs on that Machine against the accounts it can use: accounts it holds, plus accounts whose Holder has no active run on them, which are moved first (ADR-0023). Accounts the Machine already holds are preferred.
-2. **Each Machine has a cap.** `machines/<name>.toml` sets `cap` (the most concurrent runs on that Machine, default that Machine's `limits.global_cap`), `priority`, `enabled` and an optional `description`. A Machine at its cap, disabled or unreachable is not eligible.
+2. **Each Machine has a cap.** `machines/<name>.toml` sets `cap` (the most concurrent runs on that Machine, default that Machine's `limits.global_cap`), `priority`, `enabled` and an optional `description`. A Machine at its cap, disabled or unreachable is not eligible. Eligibility is read from the pushed Status (ADR-0025 §2), and the target enforces the cap when the run arrives (ADR-0025 §9).
 3. **The strategy is configurable.** `[mesh.router] strategy`:
    - `fill_first` (default): the highest `priority` eligible Machine, with the local Machine winning ties.
    - `round_robin`: rotates through the eligible Machines in name order. The cursor is kept on the origin Machine.
