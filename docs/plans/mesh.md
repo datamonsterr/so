@@ -52,7 +52,7 @@ Every task's acceptance includes:
 ### T6. Remote runs: repo push, dispatch, relay, review gate
 - **Goal:** ADR-0022 §5–§7.
   - **Repo:** send an incremental `git bundle` of the base commit into B's Repo cache over the Peer channel.
-  - **Pre-warm:** background incremental bundles after `accept_run(merge)` and when HEAD moves (ADR-0025 §3).
+  - **Pre-warm:** background incremental bundles after `accept_run(merge)` and when HEAD moves; B sends each new run-branch commit back to the origin (ADR-0025 §3).
   - **Replay:** `subscribe(run, since_seq)` replays the gap from `state.db`; apply events idempotently by `(run, seq)`; B keeps a result until the origin acknowledges it (ADR-0025 §10, §11).
   - **Automatic failover (ADR-0025 §12):** fail over to the next Machine when a dispatch is not acknowledged within 10 s; re-dispatch after `mesh.failover.unreachable_after`, continuing from B's last fetched commit when there is one; number the attempts and cancel B's older attempt when it returns; superseded results are never delivered; add `mesh.failover.mode = wait`.
   - **Dispatch and relay:** spawn on B; store the Remote run row (store migration: `runs.machine`, `runs.remote_run_id`); relay events, results and messages; handle cancel.
