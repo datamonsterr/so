@@ -30,13 +30,13 @@ Every task's acceptance includes:
 - **Out of scope:** pairing, run dispatch.
 
 ### T3. Invite / join / disconnect / machines
-- **Goal:** ADR-0022 §3.
+- **Goal:** ADR-0022 §3–§4.
   - `so invite [--json]` prints a code and a `so://join/<ticket>` link, single-use and valid for 10 minutes.
   - `so join <code|link>`: for a code, mDNS lookup of the inviter, then SPAKE2 (RustCrypto `spake2`) over the connection; three failed attempts cancel the Invite. For a link, it dials the ticket and checks its secret.
-  - Then: exchange identities, merge member lists, broadcast the newcomer to every member.
+  - Then the membership log of ADR-0022 §4: signed `joined` and `left` entries with Lamport timestamps and tombstones. Pairing exchanges both logs; each side pushes the merged log to every member; members compare log hashes on every connect and every 60 s; each Machine dials every member it learns about; name clashes get a `-2` suffix.
   - `so machines [--json]`; `so disconnect <name>`, which revokes everywhere.
   - Add the socket methods `mesh_invite`, `mesh_join`, `mesh_members` and `mesh_leave`.
-- **Acceptance:** `cargo test -p so --test mesh_join` (via `MeshHarness`, with the code path using an injected address lookup instead of mDNS: A invites and B joins by link; B invites and C joins by code; all three list all three; a wrong code ×3 kills the Invite; an expired or reused Invite is refused; disconnect propagates and the revoked key can no longer connect; a name clash is refused).
+- **Acceptance:** `cargo test -p so --test mesh_join` (via `MeshHarness`, with the code path using an injected address lookup instead of mDNS: A invites and B joins by link; B invites and C joins by code; A and C then list each other and connect directly, with no pairing between them; two 2-machine meshes {A,B} and {C,D} merge into four after one join between B and C; a member offline during a join catches up when it comes back; a disconnected Machine is not brought back by an old log; a name clash is renamed with `-2`; a wrong code ×3 kills the Invite; an expired or reused Invite is refused; disconnect propagates and the revoked key can no longer connect).
 - **Out of scope:** accounts, runs, GitHub.
 
 ### T4. Replicate account definitions and add the Holder
@@ -50,7 +50,7 @@ Every task's acceptance includes:
 - **Out of scope:** automatic moves (T7).
 
 ### T6. Remote runs: repo push, dispatch, relay, review gate
-- **Goal:** ADR-0022 §4–§6.
+- **Goal:** ADR-0022 §5–§7.
   - **Repo:** send an incremental `git bundle` of the base commit into B's Repo cache over the Peer channel.
   - **Dispatch and relay:** spawn on B; store the Remote run row (store migration: `runs.machine`, `runs.remote_run_id`); relay events, results and messages; handle cancel.
   - **Review:** `get_run(diff)` and `accept_run(merge)` pull the run branch back as a bundle first.
@@ -65,7 +65,7 @@ Every task's acceptance includes:
 - **Out of scope:** UI.
 
 ### T8. Web UI: Machines page and runs across the Mesh
-- **Goal:** ADR-0022 §7. so-web gathers data from every Machine over its Peer channel. Add a Machines page (status, direct or relayed, load/cap, Held accounts, version, strategy, and an "Add machine" dialog showing the code, the link and a QR code), a Machine column and filter on Runs and the Dashboard, and run detail and timeline proxied from the Machine that owns the run. An unreachable Machine renders as a degraded row and does not fail the page.
+- **Goal:** ADR-0022 §8. so-web gathers data from every Machine over its Peer channel. Add a Machines page (status, direct or relayed, load/cap, Held accounts, version, strategy, and an "Add machine" dialog showing the code, the link and a QR code), a Machine column and filter on Runs and the Dashboard, and run detail and timeline proxied from the Machine that owns the run. An unreachable Machine renders as a degraded row and does not fail the page.
 - **Acceptance:** `pnpm -C web lint && pnpm -C web typecheck && pnpm -C web test`; `cargo test -p so-web mesh`.
 - **Out of scope:** editing Machine config from the UI. Apart from "Add machine", it is read-only in v1.
 

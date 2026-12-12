@@ -98,7 +98,7 @@ _Avoid_: One-time token, magic link, session key
 ### Mesh
 
 **Mesh**:
-The set of Machines joined with `so connect`. Every member knows every other member; there is no hub.
+The set of Machines joined by Invites. Joining is transitive, so every member knows and can dial every other member after one join. There is no hub.
 _Avoid_: Cluster, fleet, network
 
 **Machine**:
