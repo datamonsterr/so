@@ -109,6 +109,10 @@ _Avoid_: Node, host, device, peer (as a noun for the member)
 A long-lived iroh QUIC connection between two Machines. It carries the supervisor protocol, and the receiving side treats it as an Operator connection.
 _Avoid_: Tunnel, remote socket, link
 
+**Peer connection**:
+The supervisor connection a Peer channel opens on the receiving Machine. It has Operator rights, plus remote spawn, the Mesh methods and account move.
+_Avoid_: Remote operator, mesh session
+
 **Invite**:
 A single-use, 10-minute offer to join the Mesh, created on a member. It is shown as a short code (LAN, checked with SPAKE2) and as a link (any network).
 _Avoid_: Pairing token, join key
