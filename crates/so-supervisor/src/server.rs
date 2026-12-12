@@ -142,6 +142,8 @@ pub struct SupervisorState {
     pub config: Config,
     pub paths: Paths,
     pub(crate) operator_token_hash: [u8; 32],
+    #[cfg(target_os = "linux")]
+    pub(crate) mesh: tokio::sync::Mutex<Option<crate::mesh::ActiveMesh>>,
     pub(crate) logins: crate::account_login::LoginRegistry,
     pub router: Router,
     /// `None` when the host environment could not be detected (no `HOME`).
@@ -153,7 +155,7 @@ pub struct SupervisorState {
     /// Shared HTTP client for outbound calls (the route decider). Never follows redirects, so
     /// the bearer key cannot be forwarded to another host.
     pub http: reqwest::Client,
-    max_inflight: usize,
+    pub(crate) max_inflight: usize,
     pub(crate) started: Instant,
     /// The daemon's own executable as it was at start; see [`SupervisorState::stale`].
     exe: Option<so_core::buildinfo::ExeWatch>,
@@ -332,6 +334,8 @@ impl Supervisor {
             config,
             paths,
             operator_token_hash,
+            #[cfg(target_os = "linux")]
+            mesh: Default::default(),
             logins: Default::default(),
             router: Router::default(),
             host,
@@ -353,6 +357,12 @@ impl Supervisor {
         });
         if let Some(setup) = setup {
             setup(&state);
+        }
+
+        #[cfg(target_os = "linux")]
+        if state.config.mesh.enabled {
+            let mesh = crate::mesh::ActiveMesh::start(&state, &state.config).await?;
+            *state.mesh.lock().await = Some(mesh);
         }
 
         {
@@ -511,7 +521,11 @@ async fn idle_monitor(
             _ = tokio::time::sleep(tick) => {}
         }
         let epoch = state.epoch.load(Ordering::SeqCst);
-        if epoch != seen_epoch || state.connected_clients() > 0 || state.busy() {
+        #[cfg(target_os = "linux")]
+        let mesh_active = state.mesh.lock().await.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let mesh_active = false;
+        if epoch != seen_epoch || state.connected_clients() > 0 || state.busy() || mesh_active {
             seen_epoch = epoch;
             idle_since = Instant::now();
         } else if idle_since.elapsed() >= idle_exit {

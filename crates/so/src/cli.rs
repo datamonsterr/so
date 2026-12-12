@@ -44,8 +44,14 @@ pub enum Command {
     /// Inspect and control runs
     #[command(subcommand)]
     Runs(RunsCmd),
-    /// Attach to a run's native session
+    /// Join a Mesh with an Invite link or attach to a run's native session
     Join(JoinArgs),
+    /// Create an Invite for another Machine
+    Invite,
+    /// List Machines in this Mesh
+    Machines,
+    /// Disconnect a Machine from the Mesh
+    Disconnect { name: String },
     /// Open the terminal UI: overview, accounts, runs and setup
     Tui,
     /// Start the web UI
@@ -381,12 +387,32 @@ pub struct WatchArgs {
     pub workflow: Option<String>,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args)]
 pub struct JoinArgs {
+    /// Run id, unique run prefix or Mesh Invite link
+    #[arg(value_name = "RUN_OR_LINK")]
     pub run: String,
     /// Run the join command instead of printing it
-    #[arg(long)]
+    #[arg(long, conflicts_with = "name")]
     pub exec: bool,
+    /// Local Machine name when joining a Mesh
+    #[arg(long)]
+    pub name: Option<String>,
+}
+
+impl std::fmt::Debug for JoinArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let target = if self.run.starts_with("so://") {
+            "[REDACTED]"
+        } else {
+            &self.run
+        };
+        f.debug_struct("JoinArgs")
+            .field("run", &target)
+            .field("exec", &self.exec)
+            .field("name", &self.name)
+            .finish()
+    }
 }
 
 #[derive(Subcommand, Debug)]

@@ -31,6 +31,10 @@ pub const DECIDER_UNREACHABLE: i64 = -32006;
 
 // Method names.
 pub const METHOD_HELLO: &str = "hello";
+pub const METHOD_MESH_INVITE: &str = "mesh_invite";
+pub const METHOD_MESH_JOIN: &str = "mesh_join";
+pub const METHOD_MESH_MACHINES: &str = "mesh_machines";
+pub const METHOD_MESH_DISCONNECT: &str = "mesh_disconnect";
 pub const METHOD_STATUS: &str = "status";
 pub const METHOD_ROUTE: &str = "route";
 pub const METHOD_SPAWN_AGENT: &str = "spawn_agent";
@@ -108,13 +112,40 @@ impl std::fmt::Debug for Request {
             .field("jsonrpc", &self.jsonrpc)
             .field("id", &self.id)
             .field("method", &self.method);
-        if self.method == METHOD_HELLO {
+        if matches!(self.method.as_str(), METHOD_HELLO | METHOD_MESH_JOIN) {
             debug.field("params", &"[REDACTED]");
         } else {
             debug.field("params", &self.params);
         }
         debug.finish()
     }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct MeshJoinParams {
+    pub link: String,
+    pub name: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct MeshInviteResult {
+    pub link: String,
+    pub code: String,
+    pub expires: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct MachineRow {
+    pub name: String,
+    pub endpoint_id: String,
+    #[serde(rename = "self")]
+    pub is_self: bool,
+    pub status: String,
+    pub runs: Option<u32>,
+    pub cap: Option<u32>,
+    pub held_accounts: Option<u32>,
+    pub so_version: String,
+    pub status_age_s: Option<u64>,
 }
 
 impl Request {
@@ -162,7 +193,7 @@ impl RpcError {
 }
 
 /// A JSON-RPC response carrying either `result` or `error`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Response {
     #[serde(default = "jsonrpc")]
     pub jsonrpc: String,
@@ -171,6 +202,25 @@ pub struct Response {
     pub result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
+}
+
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("Response");
+        debug.field("jsonrpc", &self.jsonrpc).field("id", &self.id);
+        if self
+            .result
+            .as_ref()
+            .and_then(|result| result.get("link"))
+            .and_then(Value::as_str)
+            .is_some_and(|link| link.starts_with("so://join/"))
+        {
+            debug.field("result", &"[REDACTED]");
+        } else {
+            debug.field("result", &self.result);
+        }
+        debug.field("error", &self.error).finish()
+    }
 }
 
 impl Response {

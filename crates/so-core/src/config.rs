@@ -11,6 +11,11 @@ use crate::error::{CoreError, Result};
 use crate::paths::Paths;
 use crate::types::{Choice, Harness};
 
+mod mesh;
+pub use mesh::{
+    Machine, Mesh, MeshFailover, MeshFailoverMode, MeshRouter, MeshStrategy, valid_machine_name,
+};
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
@@ -1055,6 +1060,8 @@ impl Default for Advisor {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub machine: Machine,
+    pub mesh: Mesh,
     pub limits: Limits,
     pub runs: Runs,
     pub workflows: Workflows,
@@ -1077,7 +1084,9 @@ pub struct Config {
 const OLD_CHOICES_HINT: &str = "list models on each [[router.levels]] entry as harness/model/effort, e.g. models = [\"codex/gpt-6.1-sol/high\"] (docs/guide/routing.md)";
 
 /// Optional keys are absent from the default value tree, so they are listed here.
-const OPTION_KEYS: [&str; 7] = [
+const OPTION_KEYS: [&str; 9] = [
+    "machine.name",
+    "mesh.router.instruction",
     "advisor.model",
     "ui.token",
     "router.jev.key_file",
@@ -1117,6 +1126,7 @@ fn to_edit_value(v: &toml::Value) -> toml_edit::Value {
 
 impl Config {
     fn validate(&self) -> std::result::Result<(), String> {
+        self.mesh.validate(&self.machine)?;
         if self
             .accounts
             .pass_env
@@ -2039,6 +2049,8 @@ mod tests {
     #[test]
     fn option_keys_lists_every_option_field() {
         let mut full = Config::default();
+        full.machine.name = Some("gpu-box".into());
+        full.mesh.router.instruction = Some("Prefer the GPU box".into());
         full.ui.token = Some("t".into());
         full.router.jev.key_file = Some("f".into());
         full.router.clef.min_confidence = Some(0.4);

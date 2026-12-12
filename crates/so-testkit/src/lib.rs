@@ -12,6 +12,11 @@ use so_core::config::Level;
 use so_store::Store;
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
+mod mesh;
+#[cfg(target_os = "linux")]
+pub use mesh::{MeshHarness, MeshMachine};
+
 pub const CLAUDE_TRANSCRIPT: &str =
     include_str!("../../so-harness/tests/fixtures/claude/transcript.jsonl");
 
@@ -45,18 +50,21 @@ where
 /// from a build directory (`target/debug/build/...`) or with a target directory unrelated
 /// to `current_exe()`, so guessing the path from the running test is not reliable.
 pub fn harness_bin(bin: &str) -> PathBuf {
+    build_test_bin("so-harness", bin, &["--features", "test-support"])
+}
+
+fn build_test_bin(package: &str, bin: &str, args: &[&str]) -> PathBuf {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let out = Command::new(cargo)
         .args([
             "build",
             "-p",
-            "so-harness",
-            "--features",
-            "test-support",
+            package,
             "--bin",
             bin,
             "--message-format=json",
         ])
+        .args(args)
         .output()
         .expect("run cargo build for test-support binary");
     assert!(

@@ -43,6 +43,7 @@ The supervisor socket already supports what a remote peer needs: an Operator con
 
 ## Consequences
 
+- **Pairing rollout.** US-01 uses a dedicated `so/invite/1` ALPN and bilateral member files. US-03 adds signed log exchange and transitive membership.
 - **New dependency.** iroh 1.x (MIT or Apache-2.0) with mDNS address lookup. `cargo deny` must pass.
 - **Relays.** With the default relays, n0 sees endpoint ids and IP addresses but not traffic, which is end-to-end encrypted. n0 describes its public relays as having no SLA, so the guide documents `mesh.relay = none` for LAN-only use and how to self-host a relay.
 - **Exposure.** A Machine now accepts network connections, but only from member keys and only on SO's ALPN. Any member controls every member, with Operator rights. `so disconnect` revokes a member, and SECURITY.md says both.

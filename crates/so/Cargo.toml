@@ -39,6 +39,7 @@ toml.workspace = true
 toml_edit = "0.25"
 
 [dev-dependencies]
+data-encoding = "2"
 insta.workspace = true
 assert_cmd.workspace = true
 predicates.workspace = true

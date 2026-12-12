@@ -36,6 +36,11 @@ allow = [
 # crate may use MPL-2.0 without a new reviewed entry here.
 exceptions = [
   { allow = ["MPL-2.0"], crate = "option-ext" },
+  # The Unlicense is a permissive public-domain dedication with a fallback grant.
+  # These crates are only in iroh-relay's WebAssembly dependency graph.
+  { allow = ["Unlicense"], crate = "async_io_stream" },
+  { allow = ["Unlicense"], crate = "pharos" },
+  { allow = ["Unlicense"], crate = "ws_stream_wasm" },
 ]
 
 [bans]

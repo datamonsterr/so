@@ -11,6 +11,7 @@ pub mod init;
 pub mod install;
 pub mod levels;
 pub mod mcp;
+pub mod mesh;
 pub mod migrate;
 pub mod models;
 pub mod monitor;

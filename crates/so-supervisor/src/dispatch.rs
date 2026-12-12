@@ -164,11 +164,18 @@ pub struct ConnCtx {
     cancelled: Option<watch::Receiver<bool>>,
     /// The caller is the web UI, not an orchestrator or run (recorded in event data).
     pub via_ui: bool,
-    /// This connection proved knowledge of the Operator token during hello.
-    pub(crate) operator: bool,
+    kind: ConnectionKind,
     /// Keeps the `closed` channel open for contexts that have no connection.
     _keep: Option<Arc<watch::Sender<bool>>>,
     subs: Arc<ConnectionSubs>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ConnectionKind {
+    Local,
+    Operator,
+    #[cfg(target_os = "linux")]
+    Peer,
 }
 
 impl ConnCtx {
@@ -182,10 +189,28 @@ impl ConnCtx {
             closed,
             cancelled: None,
             via_ui: false,
-            operator: false,
+            kind: ConnectionKind::Local,
             _keep: None,
             subs: Arc::default(),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn peer(
+        notifier: Notifier,
+        closed: watch::Receiver<bool>,
+        subs: Arc<ConnectionSubs>,
+    ) -> Self {
+        Self {
+            kind: ConnectionKind::Peer,
+            greeted: true,
+            subs,
+            ..Self::new(notifier, closed)
+        }
+    }
+
+    pub(crate) fn is_operator(&self) -> bool {
+        !matches!(self.kind, ConnectionKind::Local)
     }
 
     /// An Inspect connection has completed hello without opening a Session or claiming a Run.
@@ -195,7 +220,7 @@ impl ConnCtx {
 
     /// Who is acting, for event data.
     pub fn actor(&self) -> &'static str {
-        if self.operator {
+        if self.is_operator() {
             "operator"
         } else if self.via_ui {
             "ui"
@@ -207,7 +232,7 @@ impl ConnCtx {
     /// Scope a single run control call to the target's session, preserving the actor
     /// and the connection's cancellation signal.
     pub(crate) fn operator_in(&self, session_id: String) -> Self {
-        debug_assert!(self.operator && self.is_inspect());
+        debug_assert!(self.is_operator() && self.is_inspect());
         Self {
             session_id: Some(session_id),
             ..self.clone()
@@ -237,7 +262,7 @@ impl ConnCtx {
             closed,
             cancelled: None,
             via_ui: true,
-            operator: false,
+            kind: ConnectionKind::Local,
             _keep: Some(Arc::new(closed_tx)),
             subs: Arc::default(),
         }
@@ -392,9 +417,14 @@ pub(crate) async fn handle_other(
 ) -> Response {
     // `hello` never gets here: the connection loop runs it through `handle_hello`.
     let method = req.method.as_str();
+    #[cfg(target_os = "linux")]
+    if let Some(result) = crate::mesh::handle_local(state, &ctx, method, &req.params).await {
+        return into_response(req.id, result);
+    }
     let account_operator_method = crate::handlers::accounts::OPERATOR_METHODS.contains(&method);
     let inspect_allowed = INSPECT_METHODS.contains(&method)
-        || (ctx.operator && (account_operator_method || OPERATOR_RUN_METHODS.contains(&method)));
+        || (ctx.is_operator()
+            && (account_operator_method || OPERATOR_RUN_METHODS.contains(&method)));
     let r = if !ctx.greeted {
         Err(RpcError::new(INVALID_REQUEST, "hello required"))
     } else if [
@@ -413,7 +443,7 @@ pub(crate) async fn handle_other(
                 req.method
             ),
         ))
-    } else if account_operator_method && !ctx.operator {
+    } else if account_operator_method && !ctx.is_operator() {
         Err(RpcError::new(
             INVALID_REQUEST,
             "an operator connection is required",
@@ -474,13 +504,13 @@ async fn hello(
         if !bool::from(token_hash(token).ct_eq(&state.operator_token_hash)) {
             return Err(RpcError::new(INVALID_REQUEST, "invalid operator token"));
         }
-        ctx.operator = true;
+        ctx.kind = ConnectionKind::Operator;
     }
     if p.inspect && p.run_id.is_none() {
         // Inspection only: no session row, so a `status` or `runs show` leaves no trace.
         ctx.greeted = true;
         let mut result = hello_result(state, String::new(), None, 0);
-        result.operator = ctx.operator;
+        result.operator = ctx.is_operator();
         return serde_json::to_value(result).map_err(internal);
     }
     let result = if let Some(run_id) = p.run_id {
