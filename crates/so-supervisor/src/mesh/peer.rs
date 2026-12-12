@@ -113,12 +113,20 @@ impl Wire {
     }
 
     pub async fn result<T: DeserializeOwned>(&mut self, max: usize) -> Result<T, RpcError> {
+        self.result_with(max, |error| error).await
+    }
+
+    pub async fn result_with<T: DeserializeOwned>(
+        &mut self,
+        max: usize,
+        map_error: fn(RpcError) -> RpcError,
+    ) -> Result<T, RpcError> {
         let response: Response = self.read(max).await?;
         if response.jsonrpc != JSONRPC || response.id != json!(1) {
             return Err(invalid("invalid Mesh reply"));
         }
         if let Some(err) = response.error {
-            return Err(err);
+            return Err(map_error(err));
         }
         serde_json::from_value(response.result.unwrap_or_default())
             .map_err(|_| invalid("invalid Mesh reply"))
@@ -198,7 +206,7 @@ impl Mesh {
             timeout(Duration::from_secs(3), self.call(id, DISCONNECT, Value::Null)).await,
             Ok(Ok(reply)) if reply["ok"] == true
         );
-        if let Some(conn) = self.members.remove(id)? {
+        if let Some(conn) = self.members.remove(id).await? {
             conn.close(1u32.into(), b"Machine disconnected");
         }
         Ok(remote_removed)
@@ -253,7 +261,7 @@ async fn serve_call(
         return;
     }
     if request.method == DISCONNECT {
-        let removed = members.remove(conn.remote_id());
+        let removed = members.remove(conn.remote_id()).await;
         let close = removed.is_ok();
         let _ = wire.reply(id, removed.map(|_| json!({"ok": true}))).await;
         wire.finish().await;

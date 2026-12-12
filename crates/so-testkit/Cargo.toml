@@ -17,3 +17,6 @@ so-core = { path = "../so-core" }
 so-store = { path = "../so-store" }
 tempfile.workspace = true
 tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+data-encoding = "2"

@@ -143,7 +143,7 @@ pub struct SupervisorState {
     pub paths: Paths,
     pub(crate) operator_token_hash: [u8; 32],
     #[cfg(target_os = "linux")]
-    pub(crate) mesh: tokio::sync::Mutex<Option<crate::mesh::ActiveMesh>>,
+    pub(crate) mesh: crate::mesh::Lifecycle,
     pub(crate) logins: crate::account_login::LoginRegistry,
     pub router: Router,
     /// `None` when the host environment could not be detected (no `HOME`).
@@ -362,7 +362,7 @@ impl Supervisor {
         #[cfg(target_os = "linux")]
         if state.config.mesh.enabled {
             let mesh = crate::mesh::ActiveMesh::start(&state, &state.config).await?;
-            *state.mesh.lock().await = Some(mesh);
+            state.mesh.set(mesh);
         }
 
         {
@@ -522,7 +522,7 @@ async fn idle_monitor(
         }
         let epoch = state.epoch.load(Ordering::SeqCst);
         #[cfg(target_os = "linux")]
-        let mesh_active = state.mesh.lock().await.is_some();
+        let mesh_active = state.mesh.is_active();
         #[cfg(not(target_os = "linux"))]
         let mesh_active = false;
         if epoch != seen_epoch || state.connected_clients() > 0 || state.busy() || mesh_active {

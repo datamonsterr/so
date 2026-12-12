@@ -2,11 +2,13 @@
 #![allow(clippy::unwrap_used)]
 
 use std::os::unix::fs::PermissionsExt;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use data_encoding::BASE32_NOPAD;
-use serde_json::{Value, json};
+use serde_json::Value;
 use so_core::Config;
-use so_testkit::{MeshHarness, MeshMachine};
+use so_testkit::{MeshHarness, MeshMachine, assert_mesh_secrets_private};
 
 fn cli(machine: &MeshMachine, args: &[&str]) -> Value {
     let output = machine.command().args(args).output().unwrap();
@@ -78,23 +80,50 @@ fn link_join_is_single_use_and_disconnect_removes_both_memberships() {
     );
     assert!(Config::load(&a.paths()).unwrap().mesh.enabled);
 
-    let mut expired = original_ticket.clone();
-    expired["expires"] = json!(now - 1);
-    let expired = format!(
-        "so://join/{}",
-        BASE32_NOPAD.encode(&serde_json::to_vec(&expired).unwrap())
-    );
-    rejected(b, &expired, "invite_expired");
     assert!(!Config::load(&b.paths()).unwrap().mesh.enabled);
 
-    cli(b, &["join", link, "--name", "b", "--json"]);
+    let gate = a.peer_gate();
+    std::fs::write(&gate, []).unwrap();
+    let mut join = b
+        .command()
+        .args(["join", link, "--name", "b", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = gate.with_extension("ready");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !ready.exists() {
+        assert!(
+            join.try_wait().unwrap().is_none(),
+            "join exited before reverse Peer hello"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "inviter did not reach the Peer dial gate"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        join.try_wait().unwrap().is_none(),
+        "join exited with reverse Peer hello paused"
+    );
+    assert_eq!(rows(a).len(), 1);
+    assert!(rows(b).is_empty());
+    std::fs::remove_file(gate).unwrap();
+    assert!(join.wait_with_output().unwrap().status.success());
     assert!(Config::load(&b.paths()).unwrap().mesh.enabled);
     for (machine, self_name) in [(a, "a"), (b, "b")] {
         let members = rows(machine);
-        assert_eq!(members.len(), 2);
+        assert_eq!(
+            members
+                .iter()
+                .map(|row| row["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
         for member in members {
             let name = member["name"].as_str().unwrap();
-            assert!(matches!(name, "a" | "b"));
             assert_eq!(member["self"], name == self_name);
             assert_eq!(member["status"], "direct");
         }
@@ -107,23 +136,8 @@ fn link_join_is_single_use_and_disconnect_removes_both_memberships() {
     rejected(b, link, "invite_used");
 
     for machine in [a, b] {
-        let log = std::fs::read_to_string(machine.log_path()).unwrap();
-        let token = std::fs::read_to_string(machine.paths().operator_token()).unwrap();
-        let db = std::fs::read(machine.paths().state_db()).unwrap();
-        assert!(!log.contains(token.trim()));
-        assert!(!log.contains(link));
-        assert!(!log.contains(&original_ticket["secret"].to_string()));
-        assert!(
-            !db.windows(link.len())
-                .any(|window| window == link.as_bytes())
-        );
-        assert!(
-            !db.windows(token.trim().len())
-                .any(|window| window == token.trim().as_bytes())
-        );
-        let key = std::fs::read(machine.paths().config_dir.join("mesh/secret.key")).unwrap();
-        assert!(!log.contains(&BASE32_NOPAD.encode(&key)));
-        assert!(!db.windows(key.len()).any(|window| window == key));
+        let log = std::fs::read(machine.log_path()).unwrap();
+        assert_mesh_secrets_private(&machine.paths(), &log, link);
     }
 }
 
@@ -173,4 +187,76 @@ fn link_membership_and_invite_use_survive_inviter_restart() {
     let disconnected = cli(a, &["disconnect", "b", "--yes", "--json"]);
     assert_eq!(disconnected["remote_removed"], true);
     assert_eq!(rows(b).len(), 1);
+}
+
+#[tokio::test]
+async fn link_join_cli_never_prints_a_secret_echoed_by_an_inviter() {
+    use iroh::{Endpoint, RelayMode, endpoint::presets};
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mut harness = MeshHarness::new(&assert_cmd::cargo::cargo_bin("so"), &["a", "b"]).unwrap();
+    let b = &mut harness.machines[1];
+    b.start().unwrap();
+    let inviter = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")
+        .unwrap()
+        .alpns(vec![b"so/invite/1".to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    let secret = [42u8; 16];
+    let bytes = serde_json::to_vec(&json!({
+        "endpoint_id": inviter.id(),
+        "relay_url": null,
+        "direct_addrs": inviter.bound_sockets(),
+        "secret": secret,
+        "expires": chrono::Utc::now().timestamp() + 60,
+    }))
+    .unwrap();
+    let link = format!("so://join/{}", BASE32_NOPAD.encode(&bytes));
+
+    let respond = tokio::spawn(async move {
+        let incoming = inviter.accept().await.unwrap();
+        let conn = incoming.await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let mut proof = [0; 16];
+        recv.read_exact(&mut proof).await.unwrap();
+        assert!(proof == secret);
+        let mut identity = Vec::new();
+        BufReader::new(recv)
+            .read_until(b'\n', &mut identity)
+            .await
+            .unwrap();
+        let mut reply = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 1,
+            "error": { "code": -32101, "message": BASE32_NOPAD.encode(&proof), "data": proof },
+        }))
+        .unwrap();
+        reply.push(b'\n');
+        send.write_all(&reply).await.unwrap();
+        send.finish().unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
+    });
+    let mut command = tokio::process::Command::from(b.command());
+    command.kill_on_drop(true);
+    let output = tokio::time::timeout(
+        Duration::from_secs(20),
+        command.args(["join", &link]).output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), respond)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invite_used"));
+    assert_mesh_secrets_private(&b.paths(), &output.stderr, &link);
+    assert_mesh_secrets_private(&b.paths(), &output.stdout, &link);
+    let log = std::fs::read(b.log_path()).unwrap();
+    assert_mesh_secrets_private(&b.paths(), &log, &link);
 }

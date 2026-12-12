@@ -1,0 +1,263 @@
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use so_core::config::valid_machine_name;
+use so_core::proto::{
+    INVALID_REQUEST, METHOD_MESH_DISCONNECT, METHOD_MESH_INVITE, METHOD_MESH_JOIN,
+    METHOD_MESH_MACHINES, MachineRow, MeshJoinParams, RpcError,
+};
+use so_core::{Config, Paths};
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
+
+use crate::{ConnCtx, SupervisorState};
+
+use super::{ActiveMesh, HANDSHAKE_TIMEOUT, Mesh, Ticket, invalid, unavailable, unreachable};
+
+pub(crate) struct Lifecycle {
+    active: Mutex<Option<ActiveMesh>>,
+    operations: Semaphore,
+}
+
+impl Default for Lifecycle {
+    fn default() -> Self {
+        Self {
+            active: Mutex::new(None),
+            operations: Semaphore::new(1),
+        }
+    }
+}
+
+impl Lifecycle {
+    pub(crate) fn set(&self, active: ActiveMesh) {
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(active);
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    fn current(&self) -> Option<Arc<Mesh>> {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|active| Arc::clone(&active.mesh))
+    }
+
+    fn clear(&self) {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(active);
+    }
+}
+
+pub(crate) async fn handle_local(
+    state: &Arc<SupervisorState>,
+    ctx: &ConnCtx,
+    method: &str,
+    params: &Value,
+) -> Option<Result<Value, RpcError>> {
+    if !matches!(
+        method,
+        METHOD_MESH_INVITE | METHOD_MESH_JOIN | METHOD_MESH_MACHINES | METHOD_MESH_DISCONNECT
+    ) {
+        return None;
+    }
+    if !ctx.greeted || (method != METHOD_MESH_MACHINES && !ctx.is_operator()) {
+        return Some(Err(RpcError::new(
+            INVALID_REQUEST,
+            "an Operator connection is required",
+        )));
+    }
+    if method == METHOD_MESH_MACHINES {
+        return Some(machines(state).await);
+    }
+    // Once admitted, a lifecycle change completes even if the local client leaves.
+    let state = Arc::clone(state);
+    let method = method.to_owned();
+    let params = params.clone();
+    Some(
+        tokio::spawn(async move { local_call(&state, &method, &params).await })
+            .await
+            .unwrap_or_else(|_| Err(unavailable("Mesh operation failed"))),
+    )
+}
+
+async fn local_call(
+    state: &Arc<SupervisorState>,
+    method: &str,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let _operation = state
+        .mesh
+        .operations
+        .acquire()
+        .await
+        .map_err(|_| unreachable())?;
+    let active = state.mesh.current();
+    match method {
+        METHOD_MESH_INVITE => {
+            let mesh = match active {
+                Some(mesh) => {
+                    enable(&state.paths, None).await?;
+                    mesh
+                }
+                None => {
+                    let active = start_mesh(state).await?;
+                    enable(&state.paths, None).await?;
+                    let mesh = Arc::clone(&active.mesh);
+                    state.mesh.set(active);
+                    mesh
+                }
+            };
+            serde_json::to_value(mesh.invite().await?)
+                .map_err(|_| unavailable("could not encode Invite"))
+        }
+        METHOD_MESH_JOIN => {
+            let params: MeshJoinParams = serde_json::from_value(params.clone())
+                .map_err(|_| invalid("invalid Invite link"))?;
+            let ticket = Ticket::parse(&params.link)?;
+            if params
+                .name
+                .as_deref()
+                .is_some_and(|name| !valid_machine_name(name))
+            {
+                return Err(invalid("Machine name must match ^[a-z][a-z0-9-]{0,31}$"));
+            }
+            let new_mesh = if active.is_none() {
+                Some(start_mesh(state).await?)
+            } else {
+                None
+            };
+            let mesh = active
+                .as_ref()
+                .or_else(|| new_mesh.as_ref().map(|mesh| &mesh.mesh))
+                .ok_or_else(unreachable)?;
+            let name = timeout(HANDSHAKE_TIMEOUT, mesh.join(state, ticket, params.name))
+                .await
+                .map_err(|_| unreachable())??;
+            if let Some(mesh) = new_mesh {
+                state.mesh.set(mesh);
+            }
+            Ok(json!({"name": name}))
+        }
+        METHOD_MESH_DISCONNECT => {
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("Machine name required"))?;
+            let mesh = active.ok_or_else(|| invalid("Mesh is disabled"))?;
+            let remote_removed = if name == mesh.hello().name {
+                let remote_removed = mesh.disconnect_self(&state.paths).await?;
+                state.mesh.clear();
+                remote_removed
+            } else {
+                let member = mesh
+                    .members
+                    .member_named(name)
+                    .ok_or_else(|| invalid("Machine not found"))?;
+                mesh.disconnect(&member).await?
+            };
+            Ok(json!({"name": name, "remote_removed": remote_removed}))
+        }
+        _ => unreachable!("checked Mesh method"),
+    }
+}
+
+async fn machines(state: &Arc<SupervisorState>) -> Result<Value, RpcError> {
+    let Some(mesh) = state.mesh.current() else {
+        return Ok(json!([]));
+    };
+    let local = mesh.hello();
+    let runs = state.db(|store| store.count_active_runs()).await?;
+    let mut rows = vec![MachineRow {
+        name: local.name,
+        endpoint_id: local.endpoint_id.to_string(),
+        is_self: true,
+        status: "direct".into(),
+        runs: Some(u32::try_from(runs).unwrap_or(u32::MAX)),
+        cap: Some(state.config.limits.global_cap),
+        held_accounts: None,
+        so_version: local.so_version,
+        status_age_s: Some(0),
+    }];
+    rows.extend(mesh.members.list().into_iter().map(|(member, conn)| {
+        MachineRow {
+            name: member.name,
+            endpoint_id: member.address.endpoint_id.to_string(),
+            is_self: false,
+            status: match conn {
+                Some(conn)
+                    if conn
+                        .paths()
+                        .iter()
+                        .any(|path| path.is_selected() && path.is_relay()) =>
+                {
+                    "relayed"
+                }
+                Some(_) => "direct",
+                None => "unreachable",
+            }
+            .into(),
+            runs: None,
+            cap: None,
+            held_accounts: None,
+            so_version: member.version,
+            status_age_s: None,
+        }
+    }));
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    serde_json::to_value(rows).map_err(|_| unavailable("could not encode Machines"))
+}
+
+impl Mesh {
+    pub(super) async fn disconnect_self(&self, paths: &Paths) -> Result<bool, RpcError> {
+        self.members.stop_pairing().await?;
+        let invites = Arc::clone(&self.invites);
+        tokio::task::spawn_blocking(move || {
+            invites.lock().unwrap_or_else(|e| e.into_inner()).cancel()
+        })
+        .await
+        .map_err(|_| unavailable("could not cancel Invites"))??;
+        let mut remote_removed = true;
+        for (member, _) in self.members.list() {
+            remote_removed &= self.disconnect(&member).await?;
+        }
+        let paths = paths.clone();
+        tokio::task::spawn_blocking(move || Config::set_in_file(&paths, "mesh.enabled", "false"))
+            .await
+            .map_err(|_| unavailable("could not disable Mesh"))?
+            .map_err(|_| unavailable("could not disable Mesh"))?;
+        Ok(remote_removed)
+    }
+}
+
+async fn start_mesh(state: &Arc<SupervisorState>) -> Result<ActiveMesh, RpcError> {
+    let paths = state.paths.clone();
+    let config = tokio::task::spawn_blocking(move || Config::load(&paths))
+        .await
+        .map_err(|_| unavailable("could not load Mesh config"))?
+        .map_err(|_| unavailable("could not load Mesh config"))?;
+    ActiveMesh::start(state, &config).await.map_err(|err| {
+        tracing::warn!(error = %err, "could not start Mesh");
+        unavailable("could not start Mesh")
+    })
+}
+
+pub(super) async fn enable(paths: &Paths, name: Option<String>) -> Result<(), RpcError> {
+    let paths = paths.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut keys = vec![("mesh.enabled", "true")];
+        if let Some(name) = name.as_deref() {
+            keys.push(("machine.name", name));
+        }
+        Config::set_many_in_file(&paths, &keys)
+            .map_err(|_| unavailable("could not save Mesh config"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| unavailable("could not save Mesh config"))?
+}

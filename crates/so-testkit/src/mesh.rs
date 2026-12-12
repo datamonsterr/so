@@ -8,6 +8,66 @@ use std::time::{Duration, Instant};
 use so_core::{Config, Paths, config::valid_machine_name, fsutil::create_private_dirs};
 use tempfile::TempDir;
 
+/// Checks the live database and WAL, decoded event payloads, and captured supervisor output.
+#[allow(clippy::unwrap_used)]
+pub fn assert_mesh_secrets_private(paths: &Paths, log: &[u8], link: &str) {
+    use data_encoding::{BASE32_NOPAD, HEXLOWER, HEXUPPER};
+    let ticket = BASE32_NOPAD
+        .decode(link.strip_prefix("so://join/").unwrap().as_bytes())
+        .unwrap();
+    let ticket: serde_json::Value = serde_json::from_slice(&ticket).unwrap();
+    let invite_secret: Vec<u8> = serde_json::from_value(ticket["secret"].clone()).unwrap();
+    let key = std::fs::read(paths.config_dir.join("mesh/secret.key")).unwrap();
+    let token = std::fs::read_to_string(paths.operator_token()).unwrap();
+    let mut secrets = vec![link.as_bytes().to_vec(), token.trim().as_bytes().to_vec()];
+    for secret in [&key, &invite_secret] {
+        secrets.extend([
+            secret.clone(),
+            BASE32_NOPAD.encode(secret).into_bytes(),
+            BASE32_NOPAD
+                .encode(secret)
+                .to_ascii_lowercase()
+                .into_bytes(),
+            HEXLOWER.encode(secret).into_bytes(),
+            HEXUPPER.encode(secret).into_bytes(),
+            serde_json::to_vec(secret).unwrap(),
+            format!("{secret:?}").into_bytes(),
+        ]);
+    }
+    let assert_private = |label: &str, bytes: &[u8]| {
+        for secret in &secrets {
+            assert!(!secret.is_empty());
+            assert!(
+                !bytes
+                    .windows(secret.len())
+                    .any(|candidate| candidate == secret),
+                "Mesh secret leaked into {label}"
+            );
+        }
+    };
+    assert_private("logs", log);
+    let db = paths.state_db();
+    assert_private("database", &std::fs::read(&db).unwrap());
+    match std::fs::read(db.with_file_name("state.db-wal")) {
+        Ok(wal) => assert_private("database WAL", &wal),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => panic!("could not read test WAL: {err}"),
+    }
+    let store = so_store::Store::open(&db).unwrap();
+    let events = store
+        .query_events(&so_store::EventQuery {
+            limit: usize::MAX >> 1,
+            ..Default::default()
+        })
+        .unwrap();
+    for event in events {
+        assert_private(
+            "persisted event payload",
+            &serde_json::to_vec(&event.data).unwrap(),
+        );
+    }
+}
+
 /// Starts isolated supervisors with real iroh endpoints restricted to loopback.
 pub struct MeshHarness {
     pub machines: Vec<MeshMachine>,
@@ -79,6 +139,7 @@ impl MeshMachine {
             .env("XDG_STATE_HOME", self.dir.join("state"))
             .env("XDG_CACHE_HOME", self.dir.join("cache"))
             .env("SO_MESH_LOOPBACK", "1")
+            .env("SO_MESH_TEST_PEER_GATE", self.peer_gate())
             .env("SO_LOG", "debug")
             .env("TOKIO_WORKER_THREADS", "2");
         cmd
@@ -86,6 +147,10 @@ impl MeshMachine {
 
     pub fn log_path(&self) -> PathBuf {
         self.dir.join("supervisor.log")
+    }
+
+    pub fn peer_gate(&self) -> PathBuf {
+        self.dir.join("peer-gate")
     }
 
     pub fn start(&mut self) -> io::Result<()> {

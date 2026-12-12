@@ -49,6 +49,9 @@ serde_json.workspace = true
 so-testkit = { path = "../so-testkit" }
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+iroh = { version = "1.7", default-features = false, features = ["tls-aws-lc-rs"] }
+
 [features]
 # Builds `e2e-seed`, the fixture that fills a supervisor for the web UI's real-server browser
 # tests. Never shipped.

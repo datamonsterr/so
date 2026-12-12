@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use so_core::fsutil::write_atomic;
 use so_core::proto::RpcError;
 use tokio::sync::Notify;
 
+use super::invite::{Claim, Invites};
 use super::{Address, invalid, member_required, private_dir, unavailable};
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -25,12 +27,24 @@ pub(super) struct Member {
     pub version: String,
     /// The inviter dials so both Machines can share one bidirectional connection.
     pub dial: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_invite: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_join: Option<PendingJoin>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct PendingJoin {
+    pub digest: String,
+    pub expires: i64,
+    pub local_name: String,
 }
 
 #[derive(Debug)]
 struct Entry {
     member: Member,
     committed: bool,
+    reserved: bool,
     connection: Option<WeakConnectionHandle>,
     dialing: bool,
     next_dial: Instant,
@@ -42,6 +56,7 @@ impl Entry {
         Self {
             member,
             committed,
+            reserved: false,
             connection: None,
             dialing: false,
             next_dial: Instant::now(),
@@ -54,11 +69,13 @@ impl Entry {
 pub(super) struct Members {
     dir: PathBuf,
     entries: Mutex<BTreeMap<EndpointId, Entry>>,
+    changes: Mutex<()>,
+    pairing: AtomicBool,
     changed: Notify,
 }
 
 impl Members {
-    pub fn load(config_dir: &Path) -> io::Result<Self> {
+    pub fn load(config_dir: &Path, invites: &Invites) -> io::Result<Self> {
         let dir = config_dir.join("machines");
         private_dir(&dir)?;
         let mut entries = BTreeMap::new();
@@ -72,19 +89,36 @@ impl Members {
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Machine file"))?;
             if !valid_machine_name(&member.name)
                 || path.file_stem().and_then(|s| s.to_str()) != Some(&member.name)
-                || entries
-                    .insert(member.address.endpoint_id, Entry::new(member, true))
-                    .is_some()
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid Machine membership",
                 ));
             }
+            if member
+                .accepted_invite
+                .as_ref()
+                .is_some_and(|digest| !invites.used_by(digest, member.address.endpoint_id))
+            {
+                // The membership write preceded the Invite commit. A retry may overwrite it.
+                continue;
+            }
+            let committed = member.pending_join.is_none();
+            if entries
+                .insert(member.address.endpoint_id, Entry::new(member, committed))
+                .is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate Machine key",
+                ));
+            }
         }
         Ok(Self {
             dir,
             entries: Mutex::new(entries),
+            changes: Mutex::new(()),
+            pairing: AtomicBool::new(true),
             changed: Notify::new(),
         })
     }
@@ -98,11 +132,41 @@ impl Members {
         self: &Arc<Self>,
         member: Member,
         local_name: &str,
+        resume: Option<&str>,
     ) -> Result<Reservation, RpcError> {
         let id = member.address.endpoint_id;
         let mut entries = self.entries();
-        if entries.contains_key(&id) {
-            return Err(invalid("Machine is already a member or joining"));
+        if !self.pairing() {
+            return Err(unavailable("Mesh pairing is stopped"));
+        }
+        entries.retain(|_, entry| {
+            entry.committed
+                || entry.reserved
+                || entry
+                    .member
+                    .pending_join
+                    .as_ref()
+                    .is_some_and(|pending| pending.expires > chrono::Utc::now().timestamp())
+        });
+        if let Some(entry) = entries.get_mut(&id) {
+            let may_resume = !entry.committed
+                && !entry.reserved
+                && entry.member.name == member.name
+                && entry
+                    .member
+                    .pending_join
+                    .as_ref()
+                    .is_some_and(|old| Some(old.digest.as_str()) == resume);
+            if !may_resume {
+                return Err(invalid("Machine is already a member or joining"));
+            }
+            entry.member.address = member.address;
+            entry.member.version = member.version;
+            entry.reserved = true;
+            return Ok(Reservation {
+                members: Arc::clone(self),
+                id,
+            });
         }
         if member.name == local_name
             || entries
@@ -111,7 +175,9 @@ impl Members {
         {
             return Err(invalid("Machine name is already in use"));
         }
-        entries.insert(id, Entry::new(member, false));
+        let mut entry = Entry::new(member, false);
+        entry.reserved = true;
+        entries.insert(id, entry);
         Ok(Reservation {
             members: Arc::clone(self),
             id,
@@ -119,7 +185,39 @@ impl Members {
     }
 
     pub fn allows_hello(&self, id: EndpointId) -> bool {
-        self.entries().contains_key(&id)
+        self.entries()
+            .get(&id)
+            .is_some_and(|entry| entry.committed || (entry.reserved && self.pairing()))
+    }
+
+    pub fn pairing(&self) -> bool {
+        self.pairing.load(Ordering::Acquire)
+    }
+
+    pub async fn stop_pairing(self: &Arc<Self>) -> Result<(), RpcError> {
+        let members = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _guard = members.changes.lock().unwrap_or_else(|e| e.into_inner());
+            members.pairing.store(false, Ordering::Release);
+        })
+        .await
+        .map_err(|_| unavailable("could not stop Mesh pairing"))
+    }
+
+    pub fn pending_join(&self, id: EndpointId, digest: &str) -> Option<PendingJoin> {
+        self.entries()
+            .get(&id)
+            .and_then(|entry| entry.member.pending_join.as_ref())
+            .filter(|pending| {
+                pending.digest == digest && pending.expires > chrono::Utc::now().timestamp()
+            })
+            .cloned()
+    }
+
+    pub fn accepted_invite(&self, id: EndpointId, digest: &str) -> bool {
+        self.entries().get(&id).is_some_and(|entry| {
+            entry.committed && entry.member.accepted_invite.as_deref() == Some(digest)
+        })
     }
 
     pub fn is_member(&self, id: EndpointId) -> bool {
@@ -233,13 +331,25 @@ impl Members {
         }
     }
 
-    pub fn remove(&self, id: EndpointId) -> Result<Option<Connection>, RpcError> {
-        let mut entries = self.entries();
-        let Some(entry) = entries.get(&id) else {
+    pub async fn remove(self: &Arc<Self>, id: EndpointId) -> Result<Option<Connection>, RpcError> {
+        let members = Arc::clone(self);
+        tokio::task::spawn_blocking(move || members.remove_blocking(id))
+            .await
+            .map_err(|_| unavailable("could not remove Machine membership"))?
+    }
+
+    fn remove_blocking(&self, id: EndpointId) -> Result<Option<Connection>, RpcError> {
+        let _guard = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(member) = self
+            .entries()
+            .get(&id)
+            .filter(|entry| entry.committed || entry.member.pending_join.is_some())
+            .map(|entry| entry.member.clone())
+        else {
             return Ok(None);
         };
-        if entry.committed {
-            let path = self.dir.join(&entry.member.name).with_extension("toml");
+        {
+            let path = self.dir.join(&member.name).with_extension("toml");
             match fs::remove_file(path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -249,7 +359,8 @@ impl Members {
                 let _ = dir.sync_all();
             }
         }
-        let removed = entries
+        let removed = self
+            .entries()
             .remove(&id)
             .and_then(|entry| entry.connection?.upgrade());
         self.changed.notify_waiters();
@@ -271,19 +382,57 @@ pub(super) struct Reservation {
 }
 
 impl Reservation {
-    pub fn commit(self) -> Result<(), RpcError> {
-        let mut entries = self.members.entries();
-        let entry = entries.get_mut(&self.id).ok_or_else(member_required)?;
-        let file = self
+    pub async fn prepare(self, pending: PendingJoin) -> Result<Self, RpcError> {
+        tokio::task::spawn_blocking(move || {
+            self.write(Some(pending), None)?;
+            Ok(self)
+        })
+        .await
+        .map_err(|_| unavailable("could not persist Machine membership"))?
+    }
+
+    pub async fn commit(self, claim: Option<Claim>) -> Result<(), RpcError> {
+        tokio::task::spawn_blocking(move || self.write(None, claim))
+            .await
+            .map_err(|_| unavailable("could not persist Machine membership"))?
+    }
+
+    fn write(&self, pending: Option<PendingJoin>, claim: Option<Claim>) -> Result<(), RpcError> {
+        let _guard = self
             .members
-            .dir
-            .join(&entry.member.name)
-            .with_extension("toml");
-        let data = toml::to_string(&entry.member)
+            .changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.members.pairing() {
+            return Err(unavailable("Mesh pairing is stopped"));
+        }
+        if let Some(claim) = &claim {
+            claim.check_expiry()?;
+        }
+        let mut member = self
+            .members
+            .entries()
+            .get(&self.id)
+            .filter(|entry| entry.reserved)
+            .ok_or_else(member_required)?
+            .member
+            .clone();
+        member.pending_join = pending;
+        let file = self.members.dir.join(&member.name).with_extension("toml");
+        let data = toml::to_string(&member)
             .map_err(|_| unavailable("could not encode Machine membership"))?;
         write_atomic(&file, data.as_bytes())
             .map_err(|_| unavailable("could not persist Machine membership"))?;
-        entry.committed = true;
+        if let Some(claim) = claim {
+            // The Invite record is the commit marker for the membership file. Until
+            // it is durable, both the in-memory gate and startup treat the file as pending.
+            claim.mark_used()?;
+        }
+        let mut entries = self.members.entries();
+        let entry = entries.get_mut(&self.id).ok_or_else(member_required)?;
+        entry.committed = member.pending_join.is_none();
+        entry.member = member;
+        self.members.changed.notify_waiters();
         Ok(())
     }
 }
@@ -291,12 +440,16 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         let mut entries = self.members.entries();
-        if entries.get(&self.id).is_some_and(|entry| !entry.committed)
-            && let Some(conn) = entries
-                .remove(&self.id)
-                .and_then(|entry| entry.connection?.upgrade())
-        {
-            conn.close(1u32.into(), b"join cancelled");
+        if let Some(entry) = entries.get_mut(&self.id) {
+            entry.reserved = false;
+            if !entry.committed {
+                if let Some(conn) = entry.connection.take().and_then(|conn| conn.upgrade()) {
+                    conn.close(1u32.into(), b"join cancelled");
+                }
+                if entry.member.pending_join.is_none() {
+                    entries.remove(&self.id);
+                }
+            }
         }
     }
 }

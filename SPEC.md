@@ -960,7 +960,7 @@ The Codex plugin is in `plugin-codex/`, separate from the Claude Code `plugin/`:
 - **Unit tests:** routing score, Jev response validation and gate, event normalisation per harness, account environment building, agent materialisation, worktree naming, config parsing.
 - **Driver tests** use recorded fixtures (codex app-server JSON-RPC transcripts, opencode SSE, claude and agy stream-json) and fake harness binaries that replay them. They cover live messages, cancel, resume, quota errors and failover.
 - **Store tests** use a temporary `state.db` and include a crash and reconcile of the supervisor.
-- **Mesh tests** use `so-testkit`'s `MeshHarness`: supervisors with separate homes and real iroh endpoints on loopback with `mesh.relay = none`. US-01 passes direct loopback addresses in the Invite exchange. Real LAN, relay and cross-network joins are covered by `scripts/smoke.sh --mesh`.
+- **Mesh tests** use `so-testkit`'s `MeshHarness`: supervisors with separate homes and real iroh endpoints on loopback with `mesh.relay = none`. US-01 passes direct loopback addresses in the Invite exchange. US-10 adds the manual smoke test for LAN, relay and cross-network joins.
 - **MCP tests** drive `so mcp` over stdio with an rmcp client: tools, tasks, progress, depth and cap errors.
 - **UI tests:** API contract tests in Rust and component tests for the timeline in the frontend.
 - **CI:** GitHub Actions on Ubuntu, Arch (container) and macOS, running `cargo test`, `cargo clippy -D warnings`, `cargo fmt --check` and the frontend build. Windows CI checks all supervisor targets and runs the named pipe transport tests. CI never logs in to real accounts.
@@ -977,7 +977,7 @@ A Mesh joins several Linux machines, each running its own supervisor, so that an
   - `machine.name` defaults to the hostname. Machine names match `^[a-z][a-z0-9-]{0,31}$`. The default is lowercased, characters outside the rule become `-`, and the result is made to fit the rule.
 - **Transport.** It uses iroh 1.x QUIC with ALPN `so/peer/1`. The supervisor runs the endpoint while `mesh.enabled` is true. Joining or inviting sets it to true.
   - **Address lookup:** mDNS on the LAN, plus iroh DNS lookup unless `mesh.relay = "none"`.
-  - **Relay** (`mesh.relay`): `default` uses n0's public relays; a URL names a relay the person runs; `none` means direct connections on the LAN only.
+  - **Relay** (`mesh.relay`): `default` uses n0's public relays; a URL names a relay the person runs; `none` uses relay-free direct connections.
 - **Peer channel.**
   - One QUIC connection to each member, kept open, with one bidirectional stream per call.
   - Frames are the supervisor socket's JSON-RPC.
@@ -994,7 +994,7 @@ A Mesh joins several Linux machines, each running its own supervisor, so that an
 - **`so join <code|link> [--name N]`**:
   - **Code:** it browses mDNS for an inviter that advertises an Invite. It then runs SPAKE2 (`spake2` crate, Ed25519 group) with the code as the password and confirms the keys before it sends any identity. Three failed confirmations on the inviter cancel the Invite.
   - **Link:** it dials the ticket's endpoint on the `so/invite/1` ALPN and proves it knows `secret`. This ALPN only handles the Invite handshake.
-  - **Then:** both sides exchange `{endpoint_id, name}`. US-01 persists bilateral membership in `<config dir>/machines/<name>.toml` and requires distinct names. US-03 adds the exchange and merge of Mesh logs (22.3). The joiner sets `mesh.enabled = true`.
+  - **Then:** both sides exchange `{endpoint_id, name}`. US-01 persists bilateral membership in `<config dir>/machines/<name>.toml` and requires distinct names. US-03 adds the exchange and merge of Mesh logs (22.3). The inviter keeps the redemption bound to the joiner’s endpoint until the Invite expires or the joiner confirms durable membership. A pending redemption has no Operator rights. The joiner sets `mesh.enabled = true` on completion.
   - **Exit status:** it exits 0 once the inviter has reached the joiner over a Peer channel. Otherwise it exits 1 with the reason: `invite_expired`, `invite_used`, `code_mismatch`, `peer_version_mismatch` or `unreachable`.
 - **Transitive membership.** One join makes every Machine of both sides a member of every other. Each Machine dials every member it knows. Joining two existing Meshes merges them.
 - **`so disconnect <name> [--yes]`** removes the local membership, removes the matching membership on the other Machine when reachable, and closes the Peer channel. Machines that removed the membership refuse the key from then on. US-03 writes a `left` entry and spreads it to every member. A Machine that disconnects itself also clears its own member list and sets `mesh.enabled = false`.

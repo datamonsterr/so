@@ -15,7 +15,7 @@ use tempfile::TempDir;
 #[cfg(target_os = "linux")]
 mod mesh;
 #[cfg(target_os = "linux")]
-pub use mesh::{MeshHarness, MeshMachine};
+pub use mesh::{MeshHarness, MeshMachine, assert_mesh_secrets_private};
 
 pub const CLAUDE_TRANSCRIPT: &str =
     include_str!("../../so-harness/tests/fixtures/claude/transcript.jsonl");
