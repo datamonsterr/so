@@ -54,11 +54,12 @@ Every task's acceptance includes:
   - **Repo:** send an incremental `git bundle` of the base commit into B's Repo cache over the Peer channel.
   - **Pre-warm:** background incremental bundles after `accept_run(merge)` and when HEAD moves (ADR-0025 §3).
   - **Replay:** `subscribe(run, since_seq)` replays the gap from `state.db`; apply events idempotently by `(run, seq)`; B keeps a result until the origin acknowledges it (ADR-0025 §10, §11).
+  - **Automatic failover (ADR-0025 §12):** fail over to the next Machine when a dispatch is not acknowledged within 10 s; re-dispatch after `mesh.failover.unreachable_after`, continuing from B's last fetched commit when there is one; number the attempts and cancel B's older attempt when it returns; superseded results are never delivered; add `mesh.failover.mode = wait`.
   - **Dispatch and relay:** spawn on B; store the Remote run row (store migration: `runs.machine`, `runs.remote_run_id`); relay events, results and messages; handle cancel.
   - **Review:** `get_run(diff)` and `accept_run(merge)` pull the run branch back as a bundle first.
   - **Join:** `join_command` names the Machine.
   - **On B:** worktrees are made from the Repo cache.
-- **Acceptance:** `cargo test -p so --test mesh_remote_run` (using the existing fake harness from so-testkit: spawn on B from A, `wait_agent` on A gets B's result, the diff matches, merge lands in A's checkout, cancel from A stops B, a dropped Peer channel reconnects and the result still arrives; the second run sends only an incremental bundle; after pre-warm the next run sends nothing; no event is lost or applied twice across a forced reconnect and a forced lag; a result produced while A is offline arrives once A is back). The supervisor tests that exist today still pass unchanged.
+- **Acceptance:** `cargo test -p so --test mesh_remote_run` (using the existing fake harness from so-testkit: spawn on B from A, `wait_agent` on A gets B's result, the diff matches, merge lands in A's checkout, cancel from A stops B, a dropped Peer channel reconnects and the result still arrives; the second run sends only an incremental bundle; after pre-warm the next run sends nothing; no event is lost or applied twice across a forced reconnect and a forced lag; a result produced while A is offline arrives once A is back; with B killed mid-run and `unreachable_after = 2s`, the run finishes on C and the parent's single `wait_agent` returns C's result with no agent action; when B returns, its attempt is cancelled and its result is marked superseded; `mode = wait` does not re-dispatch). The supervisor tests that exist today still pass unchanged.
 - **Out of scope:** choosing the Machine (always pinned with `machine` here), UI.
 
 ### T7. Machine routing

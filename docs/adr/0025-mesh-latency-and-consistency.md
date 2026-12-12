@@ -32,6 +32,17 @@ ADR-0022 to ADR-0024 say what the Mesh does. This ADR sets how fast it must be a
 9. **The target Machine decides admission.** A Machine cap is enforced by the target Machine itself when a remote spawn arrives, under the same lock as its local caps. The Status copy that the origin used is only a hint. If two origins dispatch to B at the same moment and only one slot is free, B accepts one. The other gets `machine_full`, and its origin fails over to the next Machine (ADR-0024 §5) without counting it as a run failure.
 10. **Event replay closes gaps.** Remote events carry B's per-run `seq` (ADR-0019) and are stored on B as today. The origin records the last `seq` it applied. After a reconnect, or a `subscription/lagged` notice, it calls `subscribe(run, since_seq)`, and B replays the gap from `state.db` before going live. Events from that replay are idempotent by `(run, seq)`.
 11. **Runs keep going through a partition.** B owns its runs. If B is cut off, its runs continue, and the origin shows them as `unreachable` without changing their state. Results reach the origin on reconnect through replay. If the origin is the one that went offline, B keeps the result until it has been acknowledged.
+12. **Failover is automatic. The agent does nothing.** Every case is handled by the supervisor, and the parent's `wait_agent` simply returns the result from whichever Machine finished:
+    - **Before dispatch:** a Machine that is unreachable or `stale` is skipped by Machine routing.
+    - **Dispatch not acknowledged:** if the channel fails or B does not acknowledge within 10 s, the run goes to the next Machine (ADR-0024 §5).
+    - **Account failover on B:** quota, auth and harness errors fail over on B itself, as on one Machine (SPEC 8.5).
+    - **B lost mid-run:** when B stays unreachable for `mesh.failover.unreachable_after` (default `10m`), the origin starts a new attempt for the run on another Machine.
+      - The attempt starts from the same base commit and the same prompt.
+      - It routes only to accounts not held by B: logins are never force-moved automatically.
+      - If B kept the run's branch pushed into the origin's view (ADR-0025 §3), the attempt continues from B's last fetched commit instead.
+      - The parent gets one `state_changed` event with `reason: machine_unreachable` (for information only), and the run report lists every attempt.
+    - **Attempt fencing:** each attempt has a number. If B comes back, the origin cancels B's older attempt, and any result from it is stored as a superseded attempt, never delivered as the run's result. Exactly one result reaches the parent.
+    - **Opting out:** `mesh.failover.mode = "wait"` turns off the mid-run re-dispatch for people who prefer to wait for B. Nested runs owned by B are re-dispatched by their own parent run, not by the origin.
 
 ## Considered options
 
@@ -41,5 +52,6 @@ ADR-0022 to ADR-0024 say what the Mesh does. This ADR sets how fast it must be a
 
 ## Consequences
 
+- A Machine that is cut off but still running may do up to `unreachable_after` of work that is then thrown away. That is the price of not stalling the parent.
 - Mesh state converges once members can talk again. Membership and settings may differ briefly in between. Holder and Machine caps never go wrong.
 - A forced move while the old Holder is cut off but still running means one sign-in on the target. Any run already going on the old Holder keeps its login in memory until it ends. The old Holder blocks new launches as soon as it sees the new epoch. Until then, being cut off from the Mesh also means it receives no remote dispatches.
