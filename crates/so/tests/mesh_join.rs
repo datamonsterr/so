@@ -260,3 +260,37 @@ async fn link_join_cli_never_prints_a_secret_echoed_by_an_inviter() {
     let log = std::fs::read(b.log_path()).unwrap();
     assert_mesh_secrets_private(&b.paths(), &log, &link);
 }
+
+#[test]
+fn link_join_rejects_genuinely_expired_invite_and_keeps_secrets_private() {
+    let mut harness = MeshHarness::new(&assert_cmd::cargo::cargo_bin("so"), &["a", "b"]).unwrap();
+    let [a, b] = harness.machines.as_mut_slice() else {
+        unreachable!()
+    };
+    let issued_at = 1_700_000_000i64;
+    std::fs::write(a.clock_file(), issued_at.to_string()).unwrap();
+    a.start().unwrap();
+    b.start().unwrap();
+
+    let invite = cli(a, &["invite", "--json"]);
+    let link = invite["link"].as_str().unwrap();
+    assert_eq!(invite["expires"].as_i64().unwrap(), issued_at + 600);
+
+    std::fs::write(a.clock_file(), (issued_at + 600).to_string()).unwrap();
+    let output = b.command().args(["join", link]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("invite_expired"),
+        "join should report invite_expired, got: {stderr}"
+    );
+    assert_eq!(rows(a).len(), 1);
+    assert!(rows(b).is_empty());
+
+    assert_mesh_secrets_private(&b.paths(), &output.stderr, link);
+    assert_mesh_secrets_private(&b.paths(), &output.stdout, link);
+    for machine in [a, b] {
+        let log = std::fs::read(machine.log_path()).unwrap();
+        assert_mesh_secrets_private(&machine.paths(), &log, link);
+    }
+}

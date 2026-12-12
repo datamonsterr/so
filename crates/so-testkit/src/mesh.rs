@@ -140,6 +140,7 @@ impl MeshMachine {
             .env("XDG_CACHE_HOME", self.dir.join("cache"))
             .env("SO_MESH_LOOPBACK", "1")
             .env("SO_MESH_TEST_PEER_GATE", self.peer_gate())
+            .env("SO_MESH_TEST_CLOCK", self.clock_file())
             .env("SO_LOG", "debug")
             .env("TOKIO_WORKER_THREADS", "2");
         cmd
@@ -151,6 +152,10 @@ impl MeshMachine {
 
     pub fn peer_gate(&self) -> PathBuf {
         self.dir.join("peer-gate")
+    }
+
+    pub fn clock_file(&self) -> PathBuf {
+        self.dir.join("mesh-clock")
     }
 
     pub fn start(&mut self) -> io::Result<()> {

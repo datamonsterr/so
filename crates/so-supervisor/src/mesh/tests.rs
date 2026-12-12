@@ -1,12 +1,15 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use iroh::SecretKey;
 use serde_json::{Value, json};
 use so_core::fsutil;
-use so_core::proto::{METHOD_LIST_RUNS, METHOD_STATUS};
+use so_core::proto::{
+    METHOD_LIST_RUNS, METHOD_MESH_DISCONNECT, METHOD_MESH_INVITE, METHOD_MESH_JOIN, METHOD_STATUS,
+};
 
 use super::*;
-use crate::{Supervisor, SupervisorHandle, SupervisorOptions, default_handlers};
+use crate::{ConnCtx, Supervisor, SupervisorHandle, SupervisorOptions, default_handlers};
 use tokio::io::AsyncReadExt;
 
 async fn machine(
@@ -111,6 +114,8 @@ async fn peer_channel_refuses_untrusted_keys_and_reconnects_after_close() {
 
 #[tokio::test]
 async fn peer_channel_join_reports_both_versions_on_major_mismatch() {
+    let log = MeshLog::default();
+    let _capture = log.capture();
     let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     let (a_supervisor, a) = machine(root.path(), "a", 1, "1.2.3").await;
     let (b_supervisor, b) = machine(root.path(), "b", 2, "2.3.4").await;
@@ -129,6 +134,9 @@ async fn peer_channel_join_reports_both_versions_on_major_mismatch() {
     assert!(error.message.contains("so 2.3.4"));
     assert!(a.mesh.members.list().is_empty());
     assert!(b.mesh.members.list().is_empty());
+    for state in [a_supervisor.state(), b_supervisor.state()] {
+        so_testkit::assert_mesh_secrets_private(&state.paths, &log.0.lock().unwrap(), &offer.link);
+    }
     a_supervisor.shutdown().await;
     b_supervisor.shutdown().await;
 }
@@ -239,17 +247,72 @@ fn decode_ticket(link: &str) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-/// Stops after the inviter's reverse hello and leaves confirmation under the test's control.
-async fn prepare_invite(
-    a: &Mesh,
-    b: &Mesh,
-    link: &str,
-) -> (
-    Connection,
-    peer::Wire,
-    members::Reservation,
-    members::PendingJoin,
-) {
+#[tokio::test]
+async fn peer_channel_hello_itself_promotes_the_claimed_endpoint() {
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (a_state, a) = machine(root.path(), "a", 1, "1.0.0").await;
+    let (_b_state, b) = machine(root.path(), "b", 1, "1.0.0").await;
+    let offer = a.mesh.invite().await.unwrap();
+    let (invite_conn, mut wire) = send_invite_claim(&a.mesh, &b.mesh, &offer.link).await;
+    let _: Value = wire.result(peer::HANDSHAKE_BYTES).await.unwrap();
+    let file = a_state.state().paths.config_dir.join("machines/b.toml");
+    assert!(!file.exists());
+
+    // The joiner persists its membership and then makes a separate Peer hello.
+    let address = a.mesh.address().await;
+    b.mesh
+        .members
+        .add_member(
+            members::Member {
+                name: "a".into(),
+                address: address.clone(),
+                version: "1.0.0".into(),
+                dial: false,
+                accepted_invite: None,
+            },
+            "b".into(),
+        )
+        .await
+        .unwrap();
+    let conn = b
+        .mesh
+        .endpoint
+        .connect(b.mesh.dial_address(&address), PEER_ALPN)
+        .await
+        .unwrap();
+    let _: Value = peer::call(
+        &conn,
+        "peer_hello",
+        json!(b.mesh.hello()),
+        peer::HANDSHAKE_BYTES,
+    )
+    .await
+    .unwrap();
+    assert!(file.is_file());
+    assert!(a.mesh.members.is_member(b.mesh.endpoint.id()));
+    invite_conn.close(0u32.into(), b"test completed");
+}
+
+#[tokio::test]
+async fn peer_channel_expiry_is_decided_by_the_inviter() {
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (_a_state, a) = machine(root.path(), "a", 1, "1.0.0").await;
+    let (b_state, b) = machine(root.path(), "b", 1, "1.0.0").await;
+    let expired = a.mesh.issue_invite(-120).await.unwrap();
+    let _new_offer = a.mesh.invite().await.unwrap();
+    let ticket =
+        Ticket::parse(&expired.link).expect("client must let the inviter classify the ticket");
+    assert_eq!(
+        b.mesh
+            .join(b_state.state(), ticket, None)
+            .await
+            .unwrap_err()
+            .message,
+        "invite_expired"
+    );
+}
+
+async fn send_invite_claim(a: &Mesh, b: &Mesh, link: &str) -> (Connection, peer::Wire) {
     let data = decode_ticket(link);
     let proof: [u8; 16] = serde_json::from_value(data["secret"].clone()).unwrap();
     let address = a.address().await;
@@ -263,38 +326,64 @@ async fn prepare_invite(
     wire.write(&json!({"hello": b.hello(), "address": b.address().await}))
         .await
         .unwrap();
-    let _: Value = wire.result(peer::HANDSHAKE_BYTES).await.unwrap();
-    let member = members::Member {
-        name: a.hello().name,
-        address,
-        version: a.hello().so_version,
-        dial: false,
-        accepted_invite: None,
-        pending_join: None,
-    };
-    let reserved = b.members.reserve(member, &b.hello().name, None).unwrap();
-    wire.write(&true).await.unwrap();
-    assert!(wire.result::<bool>(peer::HANDSHAKE_BYTES).await.unwrap());
-    let pending = members::PendingJoin {
-        digest: invite::digest(&proof),
-        expires: data["expires"].as_i64().unwrap(),
-        local_name: b.hello().name,
-    };
-    (conn, wire, reserved, pending)
+    (conn, wire)
 }
 
 #[tokio::test]
-async fn peer_channel_invite_lost_reply_can_resume_from_the_bound_key() {
+async fn peer_channel_pending_endpoint_cannot_call_non_hello_rpcs() {
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (a_state, a) = machine(root.path(), "a", 1, "1.0.0").await;
+    let (_b_state, b) = machine(root.path(), "b", 1, "1.0.0").await;
+    let offer = a.mesh.invite().await.unwrap();
+    let (_invite_conn, mut wire) = send_invite_claim(&a.mesh, &b.mesh, &offer.link).await;
+    let _: Value = wire.result(peer::HANDSHAKE_BYTES).await.unwrap();
+    assert!(a.mesh.members.is_pending(b.mesh.endpoint.id()));
+
+    let raw = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .secret_key(b.mesh.endpoint.secret_key().clone())
+        .bind()
+        .await
+        .unwrap();
+    let address = a.mesh.address().await;
+    let conn = raw
+        .connect(b.mesh.dial_address(&address), PEER_ALPN)
+        .await
+        .unwrap();
+    let err = peer::call::<Value>(&conn, METHOD_LIST_RUNS, json!({}), peer::HANDSHAKE_BYTES)
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("peer_hello required"), "{err:?}");
+    assert!(!a.mesh.members.is_member(b.mesh.endpoint.id()));
+    assert!(
+        !a_state
+            .state()
+            .paths
+            .config_dir
+            .join("machines/b.toml")
+            .exists()
+    );
+    raw.close().await;
+}
+
+#[tokio::test]
+async fn peer_channel_lost_invite_reply_allows_same_endpoint_retry_and_blocks_others() {
     let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     let (_a_state, a) = machine(root.path(), "a", 1, "1.0.0").await;
     let (b_state, b) = machine(root.path(), "b", 1, "1.0.0").await;
     let (c_state, c) = machine(root.path(), "c", 1, "1.0.0").await;
     let offer = a.mesh.invite().await.unwrap();
-    let (conn, _wire, reserved, _) = prepare_invite(&a.mesh, &b.mesh, &offer.link).await;
+
+    let (conn, _wire) = send_invite_claim(&a.mesh, &b.mesh, &offer.link).await;
+    a.mesh.members.wait_pending(b.mesh.endpoint.id()).await;
+    // Simulate a lost Invite reply before B reads or persists anything.
+    conn.close(1u32.into(), b"lost reply");
     assert!(!a.mesh.members.is_member(b.mesh.endpoint.id()));
     assert!(a.mesh.members.allows_hello(b.mesh.endpoint.id()));
-    conn.close(1u32.into(), b"lost reply");
-    drop(reserved);
+
     assert_eq!(
         c.mesh
             .join(c_state.state(), Ticket::parse(&offer.link).unwrap(), None)
@@ -304,38 +393,31 @@ async fn peer_channel_invite_lost_reply_can_resume_from_the_bound_key() {
         "invite_used"
     );
     assert!(!a.mesh.members.is_member(c.mesh.endpoint.id()));
+
     b.mesh
         .join(b_state.state(), Ticket::parse(&offer.link).unwrap(), None)
         .await
         .unwrap();
     assert!(a.mesh.members.is_member(b.mesh.endpoint.id()));
+    assert!(b.mesh.members.is_member(a.mesh.endpoint.id()));
 }
 
 #[tokio::test]
-async fn peer_channel_invite_lost_final_ack_resumes_prepared_join() {
+async fn peer_channel_disconnect_between_claim_and_promotion_prevents_later_promotion() {
     let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
-    let (_a_state, a) = machine(root.path(), "a", 1, "1.0.0").await;
+    let (a_state, a) = machine(root.path(), "a", 1, "1.0.0").await;
     let (b_state, b) = machine(root.path(), "b", 1, "1.0.0").await;
     let offer = a.mesh.invite().await.unwrap();
-    let (conn, mut wire, reserved, pending) = prepare_invite(&a.mesh, &b.mesh, &offer.link).await;
-    let reserved = reserved.prepare(pending).await.unwrap();
-    wire.write(&true).await.unwrap();
-    timeout(Duration::from_secs(5), async {
-        while !a.mesh.members.is_member(b.mesh.endpoint.id()) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    // The endpoint disappears before reading the last acknowledgement.
-    conn.close(1u32.into(), b"lost acknowledgement");
-    drop(reserved);
-    assert!(!b.mesh.members.is_member(a.mesh.endpoint.id()));
-    b.mesh
-        .join(b_state.state(), Ticket::parse(&offer.link).unwrap(), None)
-        .await
-        .unwrap();
-    assert!(b.mesh.members.is_member(a.mesh.endpoint.id()));
+    let (_invite_conn, mut wire) = send_invite_claim(&a.mesh, &b.mesh, &offer.link).await;
+    let _: Value = wire.result(peer::HANDSHAKE_BYTES).await.unwrap();
+    assert!(a.mesh.members.is_pending(b.mesh.endpoint.id()));
+
+    // Disconnect the pending entry before peer_hello arrives.
+    let member = a.mesh.members.member_named("b").unwrap();
+    assert!(!a.mesh.disconnect(&member).await.unwrap());
+    assert!(!a.mesh.members.is_pending(b.mesh.endpoint.id()));
+    assert!(!a.mesh.members.allows_hello(b.mesh.endpoint.id()));
+    key_must_be_refused(&a.mesh, b.mesh.endpoint.secret_key().clone()).await;
     assert_eq!(
         b.mesh
             .join(b_state.state(), Ticket::parse(&offer.link).unwrap(), None)
@@ -344,26 +426,38 @@ async fn peer_channel_invite_lost_final_ack_resumes_prepared_join() {
             .message,
         "invite_used"
     );
-}
+    assert!(!a.mesh.members.is_member(b.mesh.endpoint.id()));
 
-#[tokio::test]
-async fn peer_channel_self_disconnect_fences_inflight_confirmation() {
-    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
-    let (a_state, a) = machine(root.path(), "a", 1, "1.0.0").await;
-    let (_b_state, b) = machine(root.path(), "b", 1, "1.0.0").await;
-    let offer = a.mesh.invite().await.unwrap();
-    let (_conn, mut wire, reserved, pending) = prepare_invite(&a.mesh, &b.mesh, &offer.link).await;
-    let _prepared = reserved.prepare(pending).await.unwrap();
-
+    // Also verify self-disconnect serialized with an in-flight peer_hello fences promotion.
+    let offer2 = a.mesh.invite().await.unwrap();
+    let gate = TestGate::new();
+    *a.mesh.peer_hello_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let join_task = tokio::spawn({
+        let b_mesh = Arc::clone(&b.mesh);
+        let b_state = Arc::clone(b_state.state());
+        let ticket = Ticket::parse(&offer2.link).unwrap();
+        async move { b_mesh.join(&b_state, ticket, None).await }
+    });
+    gate.wait_entered().await;
     assert!(
         a.mesh
             .disconnect_self(&a_state.state().paths)
             .await
             .unwrap()
     );
-    wire.write(&true).await.unwrap();
-    assert!(wire.result::<bool>(peer::HANDSHAKE_BYTES).await.is_err());
+    gate.release();
+    assert!(join_task.await.unwrap().is_err());
     assert!(!a.mesh.members.is_member(b.mesh.endpoint.id()));
+    assert!(!b.mesh.members.is_member(a.mesh.endpoint.id()));
+    assert!(
+        !b_state
+            .state()
+            .paths
+            .config_dir
+            .join("machines/a.toml")
+            .exists()
+    );
+
     drop(a);
     let paths = &a_state.state().paths;
     let config = Config::set_in_file(paths, "mesh.enabled", "true").unwrap();
@@ -374,16 +468,222 @@ async fn peer_channel_self_disconnect_fences_inflight_confirmation() {
 }
 
 #[tokio::test]
-async fn peer_channel_inviter_rejects_a_genuinely_expired_invite() {
+async fn peer_channel_pending_expiry_within_grace_vs_after_grace() {
     let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     let (_a_state, a) = machine(root.path(), "a", 1, "1.0.0").await;
     let (b_state, b) = machine(root.path(), "b", 1, "1.0.0").await;
-    let offer = a.mesh.issue_invite(2).await.unwrap();
+    let (c_state, c) = machine(root.path(), "c", 1, "1.0.0").await;
+    a.mesh.members.set_test_time(1_000_000);
+    let offer = a.mesh.invite().await.unwrap();
+    let (invite_conn, mut wire) = send_invite_claim(&a.mesh, &b.mesh, &offer.link).await;
+    let _: Value = wire.result(peer::HANDSHAKE_BYTES).await.unwrap();
+    invite_conn.close(0u32.into(), b"claim completed");
+
+    // Past Invite expiry, within grace: other endpoints get invite_used; same endpoint can complete.
+    a.mesh.members.set_test_time(offer.expires + 10);
+    assert_eq!(
+        c.mesh
+            .join(c_state.state(), Ticket::parse(&offer.link).unwrap(), None)
+            .await
+            .unwrap_err()
+            .message,
+        "invite_used"
+    );
+    b.mesh
+        .join(b_state.state(), Ticket::parse(&offer.link).unwrap(), None)
+        .await
+        .unwrap();
+    assert!(a.mesh.members.is_member(b.mesh.endpoint.id()));
+
+    // Past Invite expiry + grace: pending entry is deleted, Peer channel is refused, and retries get invite_expired.
+    let (_a2_state, a2) = machine(root.path(), "a2", 1, "1.0.0").await;
+    let (b2_state, b2) = machine(root.path(), "b2", 1, "1.0.0").await;
+    let (c2_state, c2) = machine(root.path(), "c2", 1, "1.0.0").await;
+    a2.mesh.members.set_test_time(2_000_000);
+    let offer2 = a2.mesh.invite().await.unwrap();
+    let (invite_conn2, mut wire2) = send_invite_claim(&a2.mesh, &b2.mesh, &offer2.link).await;
+    let _: Value = wire2.result(peer::HANDSHAKE_BYTES).await.unwrap();
+    invite_conn2.close(0u32.into(), b"claim completed");
+
+    a2.mesh
+        .members
+        .set_test_time(offer2.expires + invite::GRACE_SECONDS);
+    key_must_be_refused(&a2.mesh, b2.mesh.endpoint.secret_key().clone()).await;
+    assert!(!a2.mesh.members.is_pending(b2.mesh.endpoint.id()));
+    assert_eq!(
+        b2.mesh
+            .join(b2_state.state(), Ticket::parse(&offer2.link).unwrap(), None)
+            .await
+            .unwrap_err()
+            .message,
+        "invite_expired"
+    );
+    assert_eq!(
+        c2.mesh
+            .join(c2_state.state(), Ticket::parse(&offer2.link).unwrap(), None)
+            .await
+            .unwrap_err()
+            .message,
+        "invite_expired"
+    );
+}
+
+#[tokio::test]
+async fn peer_channel_queued_mutation_behind_disconnect_is_refused() {
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (a_state, a) = machine(root.path(), "a", 1, "1.0.0").await;
+    let (b_state, b) = machine(root.path(), "b", 1, "1.0.0").await;
+    let offer = a.mesh.invite().await.unwrap();
+    b.mesh
+        .join(b_state.state(), Ticket::parse(&offer.link).unwrap(), None)
+        .await
+        .unwrap();
+
+    let b_id = b.mesh.endpoint.id();
+    let a_id = a.mesh.endpoint.id();
+    let a_mesh = Arc::clone(&a.mesh);
+    let b_mesh = Arc::clone(&b.mesh);
+    let invites_before =
+        std::fs::read_to_string(a_state.state().paths.config_dir.join("mesh/invites.toml"))
+            .unwrap();
+    a_state.state().mesh.set(a);
+
+    let gate = TestGate::new();
+    *b_mesh.disconnect_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let mut peer_waiters = a_state.state().mesh.peer_waiters.subscribe();
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let (_closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+    let mut operator_conn = ConnCtx::new(crate::dispatch::Notifier::new(tx), closed_rx);
+    operator_conn.make_test_operator();
+
+    let disconnect_task = tokio::spawn({
+        let state = Arc::clone(a_state.state());
+        async move {
+            local::handle_local(
+                &state,
+                &operator_conn,
+                METHOD_MESH_DISCONNECT,
+                &json!({"name": "b"}),
+            )
+            .await
+            .unwrap()
+        }
+    });
+
+    gate.wait_entered().await;
+    // A is holding the lifecycle permit while waiting on B's peer_disconnect reply.
+    // Queue both a direct Peer-context lifecycle call and a live Peer RPC behind it.
+    let (ptx, _prx) = tokio::sync::mpsc::channel(1);
+    let (_pclosed_tx, pclosed_rx) = tokio::sync::watch::channel(false);
+    let peer_ctx = ConnCtx::peer(
+        crate::dispatch::Notifier::new(ptx),
+        pclosed_rx,
+        Default::default(),
+        b_id,
+    );
+    let queued_local = tokio::spawn({
+        let state = Arc::clone(a_state.state());
+        async move {
+            local::handle_local(&state, &peer_ctx, METHOD_MESH_INVITE, &Value::Null)
+                .await
+                .unwrap()
+        }
+    });
+    let peer_mutation =
+        tokio::spawn(async move { b_mesh.call(a_id, METHOD_MESH_INVITE, Value::Null).await });
+
+    peer_waiters.wait_for(|count| *count >= 2).await.unwrap();
+    gate.release();
+
+    let disconnected = disconnect_task.await.unwrap().unwrap();
+    assert_eq!(disconnected["remote_removed"], true);
+    let local_err = queued_local.await.unwrap().unwrap_err();
+    assert!(
+        local_err.message.contains("membership required"),
+        "{local_err:?}"
+    );
+    assert!(peer_mutation.await.unwrap().is_err());
+    assert!(!a_mesh.members.is_member(b_id));
+    assert_eq!(
+        std::fs::read_to_string(a_state.state().paths.config_dir.join("mesh/invites.toml"))
+            .unwrap(),
+        invites_before
+    );
+}
+
+#[tokio::test]
+async fn peer_channel_join_awaits_persistence_beyond_network_timeout() {
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (_a_state, a) = machine(root.path(), "a", 1, "1.0.0").await;
+    let (b_state, b) = machine(root.path(), "b", 1, "1.0.0").await;
+    let offer = a.mesh.invite().await.unwrap();
+
+    // Pause persistence in remove() after dial_peer_as hits its network timeout.
+    // Proves handle_local awaits persistence completion before returning and releasing the permit.
+    let hello_gate = TestGate::new();
+    *a.mesh.peer_hello_gate.lock().unwrap() = Some(Arc::clone(&hello_gate));
+    *b.mesh.handshake_timeout.write().unwrap() = Duration::from_millis(150);
+    let b_mesh = Arc::clone(&b.mesh);
+    b_state.state().mesh.set(b);
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let (_closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+    let mut operator_conn = ConnCtx::new(crate::dispatch::Notifier::new(tx), closed_rx);
+    operator_conn.make_test_operator();
+
+    let mut join_task = tokio::spawn({
+        let state = Arc::clone(b_state.state());
+        let link = offer.link.clone();
+        async move {
+            local::handle_local(
+                &state,
+                &operator_conn,
+                METHOD_MESH_JOIN,
+                &json!({"link": link}),
+            )
+            .await
+            .unwrap()
+        }
+    });
+
+    // At this point exchange_invite and add_member already succeeded; dial_peer_as is waiting on A.
+    hello_gate.wait_entered().await;
+    let member_file = b_state.state().paths.config_dir.join("machines/a.toml");
+    assert!(member_file.is_file());
+
+    let remove_gate = members::BlockingGate::new();
+    *b_mesh.members.persist_gate.lock().unwrap() = Some(Arc::clone(&remove_gate));
+    remove_gate.wait_entered().await;
+
+    // Network timeout has fired and cleanup persistence is running: permit stays held and task stays alive.
+    assert!(b_state.state().mesh.is_operation_locked());
+    assert!(
+        timeout(Duration::from_millis(50), &mut join_task)
+            .await
+            .is_err(),
+        "persistence cleanup must not be cancelled by timeout"
+    );
+    remove_gate.release();
+    let err = join_task.await.unwrap().unwrap_err();
+    assert_eq!(err.message, "unreachable");
+    assert!(!member_file.exists());
+    assert!(!b_mesh.members.is_member(a.mesh.endpoint.id()));
+    assert!(!b_state.state().mesh.is_operation_locked());
+    hello_gate.release();
+}
+
+#[tokio::test]
+async fn peer_channel_inviter_rejects_a_genuinely_expired_invite() {
+    let log = MeshLog::default();
+    let _capture = log.capture();
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (a_state, a) = machine(root.path(), "a", 1, "1.0.0").await;
+    let (b_state, b) = machine(root.path(), "b", 1, "1.0.0").await;
+    a.mesh.members.set_test_time(1_000_000);
+    let offer = a.mesh.invite().await.unwrap();
     let ticket = Ticket::parse(&offer.link).unwrap();
-    while chrono::Utc::now().timestamp() < offer.expires {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    // Parsing happened before expiry. Only the inviter can reject this attempt.
+    a.mesh.members.set_test_time(offer.expires);
     let err = b
         .mesh
         .join(b_state.state(), ticket, None)
@@ -391,6 +691,9 @@ async fn peer_channel_inviter_rejects_a_genuinely_expired_invite() {
         .unwrap_err();
     assert_eq!(err.message, "invite_expired");
     assert!(a.mesh.members.list().is_empty());
+    for state in [a_state.state(), b_state.state()] {
+        so_testkit::assert_mesh_secrets_private(&state.paths, &log.0.lock().unwrap(), &offer.link);
+    }
 }
 
 #[tokio::test]

@@ -16,6 +16,7 @@ use crate::dispatch::{self, ConnCtx, ConnectionSubs, Notifier};
 use crate::lines::{Line, read_line};
 use crate::{MAX_LINE_BYTES, SupervisorState};
 
+use super::invite::contains_proof;
 use super::members::Member;
 use super::{Address, HANDSHAKE_TIMEOUT, Mesh, invalid, member_required, unreachable};
 
@@ -33,6 +34,10 @@ pub(super) struct Hello {
 }
 
 impl Hello {
+    pub fn contains_proof(&self, secret: &[u8; 16]) -> bool {
+        contains_proof([self.so_version.as_str(), self.name.as_str()], secret)
+    }
+
     pub fn validate(&self, remote: &Self, authenticated: EndpointId) -> Result<(), RpcError> {
         if remote.endpoint_id != authenticated
             || !valid_machine_name(&remote.name)
@@ -112,6 +117,7 @@ impl Wire {
         self.write(&response).await
     }
 
+    #[cfg(test)]
     pub async fn result<T: DeserializeOwned>(&mut self, max: usize) -> Result<T, RpcError> {
         self.result_with(max, |error| error).await
     }
@@ -140,43 +146,112 @@ impl Wire {
 
 impl Mesh {
     pub(super) async fn accept_peer(&self, conn: &Connection) -> Result<(), RpcError> {
-        let mut stream = Wire::accept(conn).await?;
-        let request: Request = stream.read(HANDSHAKE_BYTES).await?;
-        let result = self.peer_hello(conn, &request);
+        let network_timeout = self.handshake_timeout();
+        let (mut stream, request) = timeout(network_timeout, async {
+            let mut stream = Wire::accept(conn).await?;
+            let request: Request = stream.read(HANDSHAKE_BYTES).await?;
+            Ok::<_, RpcError>((stream, request))
+        })
+        .await
+        .map_err(|_| unreachable())??;
+        let result = match self.validate_peer_hello(conn, &request) {
+            Ok(remote) => {
+                if self.members.is_pending(conn.remote_id())
+                    && let Err(err) = self.wait_peer_gate().await
+                {
+                    Err(err)
+                } else {
+                    self.members
+                        .accept_hello(conn.clone(), remote.name, remote.so_version)
+                        .await
+                }
+            }
+            Err(err) => Err(err),
+        };
         let reply = result.clone().map(|()| json!(self.hello()));
-        let written = stream.reply(request.id, reply).await;
-        stream.finish().await;
+        let written = timeout(network_timeout, async {
+            let written = stream.reply(request.id, reply).await;
+            stream.finish().await;
+            written
+        })
+        .await
+        .map_err(|_| unreachable())?;
         result.and(written)
     }
 
-    fn peer_hello(&self, conn: &Connection, request: &Request) -> Result<(), RpcError> {
+    fn validate_peer_hello(&self, conn: &Connection, request: &Request) -> Result<Hello, RpcError> {
         if request.jsonrpc != JSONRPC || request.method != HELLO {
             return Err(invalid("peer_hello required"));
         }
         let remote: Hello = serde_json::from_value(request.params.clone())
             .map_err(|_| invalid("invalid Peer hello"))?;
         self.hello().validate(&remote, conn.remote_id())?;
-        self.members.set_connection(conn, &remote.so_version, true)
+        Ok(remote)
     }
 
     pub(super) async fn dial_peer(&self, address: &Address) -> Result<Connection, RpcError> {
-        timeout(HANDSHAKE_TIMEOUT, async {
+        self.dial_peer_with(address, &self.hello(), None, |error| error)
+            .await
+    }
+
+    pub(super) async fn dial_peer_as(
+        &self,
+        address: &Address,
+        local: &Hello,
+        secret: &[u8; 16],
+    ) -> Result<Connection, RpcError> {
+        self.dial_peer_with(address, local, Some(secret), super::invite::remote_error)
+            .await
+    }
+
+    async fn dial_peer_with(
+        &self,
+        address: &Address,
+        local: &Hello,
+        secret: Option<&[u8; 16]>,
+        map_error: fn(RpcError) -> RpcError,
+    ) -> Result<Connection, RpcError> {
+        let (conn, remote) = timeout(self.handshake_timeout(), async {
             let conn = self
                 .endpoint
                 .connect(self.dial_address(address), PEER_ALPN)
                 .await
                 .map_err(|_| unreachable())?;
-            let remote: Hello = call(&conn, HELLO, json!(self.hello()), HANDSHAKE_BYTES).await?;
-            self.hello().validate(&remote, conn.remote_id())?;
-            self.members
-                .set_connection(&conn, &remote.so_version, false)?;
-            Ok(conn)
+            let reply: Result<Hello, RpcError> =
+                call_with(&conn, HELLO, json!(local), HANDSHAKE_BYTES, map_error).await;
+            match reply {
+                Ok(remote) => Ok((conn, remote)),
+                Err(err) => {
+                    conn.close(1u32.into(), b"Peer hello failed");
+                    Err(err)
+                }
+            }
         })
         .await
-        .map_err(|_| unreachable())?
+        .map_err(|_| unreachable())??;
+        if secret.is_some_and(|secret| remote.contains_proof(secret)) {
+            conn.close(1u32.into(), b"Peer hello invalid");
+            return Err(unreachable());
+        }
+        if let Err(err) = local.validate(&remote, conn.remote_id()) {
+            conn.close(1u32.into(), b"Peer hello invalid");
+            return Err(err);
+        }
+        if let Err(err) = self
+            .members
+            .set_connection(&conn, &remote.so_version, false)
+        {
+            conn.close(1u32.into(), b"Peer hello rejected");
+            return Err(err);
+        }
+        Ok(conn)
     }
 
-    pub(super) async fn serve_peer(&self, conn: Connection, state: Weak<SupervisorState>) {
+    pub(super) async fn serve_peer(
+        self: &Arc<Self>,
+        conn: Connection,
+        state: Weak<SupervisorState>,
+    ) {
         let mut streams = JoinSet::new();
         let subs = Arc::new(ConnectionSubs::default());
         loop {
@@ -191,8 +266,8 @@ impl Mesh {
                     }
                     let subs = Arc::clone(&subs);
                     let conn = conn.clone();
-                    let members = Arc::clone(&self.members);
-                    streams.spawn(serve_call(state, members, conn, subs, Wire::new(send, recv)));
+                    let mesh = Arc::clone(self);
+                    streams.spawn(serve_call(state, mesh, conn, subs, Wire::new(send, recv)));
                 }
                 _ = streams.join_next(), if !streams.is_empty() => {}
             }
@@ -202,11 +277,25 @@ impl Mesh {
 
     pub(super) async fn disconnect(&self, member: &Member) -> Result<bool, RpcError> {
         let id = member.address.endpoint_id;
-        let remote_removed = matches!(
-            timeout(Duration::from_secs(3), self.call(id, DISCONNECT, Value::Null)).await,
-            Ok(Ok(reply)) if reply["ok"] == true
-        );
+        let mut remote_removed = if self.members.is_member(id) {
+            matches!(
+                timeout(Duration::from_secs(3), self.call(id, DISCONNECT, Value::Null)).await,
+                Ok(Ok(reply)) if reply["ok"] == true
+            )
+        } else {
+            false
+        };
         if let Some(conn) = self.members.remove(id).await? {
+            if !remote_removed {
+                remote_removed = matches!(
+                    timeout(
+                        Duration::from_secs(3),
+                        call::<Value>(&conn, DISCONNECT, Value::Null, MAX_LINE_BYTES),
+                    )
+                    .await,
+                    Ok(Ok(reply)) if reply["ok"] == true
+                );
+            }
             conn.close(1u32.into(), b"Machine disconnected");
         }
         Ok(remote_removed)
@@ -233,16 +322,26 @@ pub(super) async fn call<T: DeserializeOwned>(
     params: Value,
     max: usize,
 ) -> Result<T, RpcError> {
+    call_with(conn, method, params, max, |error| error).await
+}
+
+async fn call_with<T: DeserializeOwned>(
+    conn: &Connection,
+    method: &str,
+    params: Value,
+    max: usize,
+    map_error: fn(RpcError) -> RpcError,
+) -> Result<T, RpcError> {
     let mut stream = Wire::open(conn).await?;
     let request = Request::new(1, method, params).map_err(|_| invalid("invalid Peer request"))?;
     stream.write(&request).await?;
     let _ = stream.send.finish();
-    stream.result(max).await
+    stream.result_with(max, map_error).await
 }
 
 async fn serve_call(
     state: Arc<SupervisorState>,
-    members: Arc<super::members::Members>,
+    mesh: Arc<Mesh>,
     conn: Connection,
     subs: Arc<ConnectionSubs>,
     mut wire: Wire,
@@ -252,7 +351,7 @@ async fn serve_call(
         return;
     };
     let id = request.id.clone();
-    if !members.is_member(conn.remote_id()) {
+    if !mesh.members.is_member(conn.remote_id()) {
         let _ = wire.reply(id, Err(member_required())).await;
         return;
     }
@@ -261,7 +360,18 @@ async fn serve_call(
         return;
     }
     if request.method == DISCONNECT {
-        let removed = members.remove(conn.remote_id()).await;
+        #[cfg(test)]
+        {
+            let gate = mesh
+                .disconnect_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                gate.pause().await;
+            }
+        }
+        let removed = mesh.members.remove(conn.remote_id()).await;
         let close = removed.is_ok();
         let _ = wire.reply(id, removed.map(|_| json!({"ok": true}))).await;
         wire.finish().await;
@@ -274,7 +384,7 @@ async fn serve_call(
     let (tx, mut rx) = mpsc::channel(64);
     let (closed, closed_rx) = watch::channel(false);
     let notifier = Notifier::new(tx);
-    let ctx = ConnCtx::peer(notifier.clone(), closed_rx, subs);
+    let ctx = ConnCtx::peer(notifier.clone(), closed_rx, subs, conn.remote_id());
     let dispatch = async move {
         let response = dispatch::handle_other(&state, ctx, request).await;
         if let Ok(line) = serde_json::to_string(&response) {

@@ -1,11 +1,8 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::Utc;
 use data_encoding::{BASE32_NOPAD, HEXLOWER};
 use iroh::EndpointId;
 use iroh::endpoint::Connection;
@@ -15,34 +12,47 @@ use sha2::{Digest, Sha256};
 use so_core::fsutil::write_atomic;
 use so_core::proto::{MeshInviteResult, RpcError};
 use tokio::io::AsyncReadExt;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 use crate::SupervisorState;
 
 use super::local::enable;
-use super::members::{Member, PendingJoin};
+use super::members::Member;
 use super::peer::{HANDSHAKE_BYTES, Hello, Wire};
-use super::{Address, Mesh, invalid, unavailable, unreachable};
+use super::{Address, Mesh, invalid, member_required, unavailable, unreachable};
 
 pub(super) const INVITE_ALPN: &[u8] = b"so/invite/1";
 const PREFIX: &str = "so://join/";
 const VALID_SECONDS: i64 = 600;
+pub(super) const GRACE_SECONDS: i64 = 60;
 const BAD_PROOF_DELAY: Duration = Duration::from_millis(250);
 const EXPIRED: i64 = -32100;
 const USED: i64 = -32101;
+const NAME_IN_USE: i64 = -32102;
+const ALREADY_MEMBER: i64 = -32103;
 
-fn expired() -> RpcError {
+pub(super) fn expired() -> RpcError {
     RpcError::new(EXPIRED, "invite_expired")
 }
 
-fn used() -> RpcError {
+pub(super) fn used() -> RpcError {
     RpcError::new(USED, "invite_used")
 }
 
-fn remote_error(error: RpcError) -> RpcError {
+pub(super) fn name_in_use() -> RpcError {
+    RpcError::new(NAME_IN_USE, "Machine name is already in use")
+}
+
+pub(super) fn already_member() -> RpcError {
+    RpcError::new(ALREADY_MEMBER, "Machine is already a member")
+}
+
+pub(super) fn remote_error(error: RpcError) -> RpcError {
     match error.code {
         EXPIRED => expired(),
         USED => used(),
+        NAME_IN_USE => name_in_use(),
+        ALREADY_MEMBER => already_member(),
         _ => unreachable(),
     }
 }
@@ -65,24 +75,23 @@ impl Ticket {
         let bytes = BASE32_NOPAD
             .decode(ticket.as_bytes())
             .map_err(|_| invalid_link())?;
-        let ticket: Self = serde_json::from_slice(&bytes).map_err(|_| invalid_link())?;
-        if ticket.expires <= Utc::now().timestamp() {
-            return Err(expired());
-        }
-        Ok(ticket)
+        serde_json::from_slice(&bytes).map_err(|_| invalid_link())
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Record {
     expires: i64,
     used: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     endpoint: Option<EndpointId>,
-    #[serde(skip)]
-    claimed: Arc<AtomicBool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<Member>,
+    #[serde(default)]
+    cancelled: bool,
 }
 
+#[derive(Debug)]
 pub(super) struct Invites {
     file: PathBuf,
     records: BTreeMap<String, Record>,
@@ -110,138 +119,109 @@ impl Invites {
             .is_some_and(|r| r.used && r.endpoint == Some(id))
     }
 
-    pub fn cancel(&mut self) -> Result<(), RpcError> {
-        let previous = std::mem::take(&mut self.records);
-        self.records = previous
+    pub fn has_pending(&self, digest: Option<&str>) -> bool {
+        digest
+            .and_then(|digest| self.records.get(digest))
+            .is_some_and(|record| record.pending.is_some())
+    }
+
+    pub fn pending(&self) -> impl Iterator<Item = (&str, &Member)> {
+        self.records
             .iter()
-            .filter(|(_, r)| r.used)
-            .map(|(id, r)| (id.clone(), r.clone()))
-            .collect();
-        if let Err(error) = self.save() {
-            self.records = previous;
-            return Err(error);
-        }
-        Ok(())
+            .filter_map(|(id, record)| record.pending.as_ref().map(|member| (id.as_str(), member)))
     }
 
-    fn save(&self) -> Result<(), RpcError> {
-        let error = || unavailable("could not persist Invite state");
-        let data = toml::to_string(&self.records).map_err(|_| error())?;
-        write_atomic(&self.file, data.as_bytes()).map_err(|_| error())
-    }
-
-    fn issue(&mut self, id: String, expires: i64) -> Result<(), RpcError> {
-        self.records.retain(|_, record| {
-            record.used
-                || record.expires > Utc::now().timestamp()
-                || record.claimed.load(Ordering::Acquire)
-        });
-        self.records.insert(
-            id.clone(),
-            Record {
-                expires,
-                used: false,
-                endpoint: None,
-                claimed: Arc::default(),
-            },
-        );
-        if let Err(err) = self.save() {
-            self.records.remove(&id);
-            return Err(err);
-        }
-        Ok(())
-    }
-}
-
-/// A redemption binds to its TLS endpoint until it commits or expires.
-pub(super) struct Claim {
-    invites: Arc<Mutex<Invites>>,
-    id: String,
-    claimed: Arc<AtomicBool>,
-}
-
-enum Redemption {
-    Pending(Claim),
-    Complete,
-}
-
-impl Claim {
-    async fn take(
-        invites: Arc<Mutex<Invites>>,
-        id: String,
-        endpoint: EndpointId,
-        resume: bool,
-    ) -> Result<Redemption, RpcError> {
-        tokio::task::spawn_blocking(move || {
-            let claimed = {
-                let mut state = invites.lock().unwrap_or_else(|e| e.into_inner());
-                let record = state.records.get_mut(&id).ok_or_else(unreachable)?;
-                if record.expires <= Utc::now().timestamp() {
-                    return Err(expired());
-                }
-                if record.used {
-                    return if resume && record.endpoint == Some(endpoint) {
-                        Ok(Redemption::Complete)
-                    } else {
-                        Err(used())
-                    };
-                }
-                if record.endpoint.is_some_and(|bound| bound != endpoint)
-                    || record.claimed.swap(true, Ordering::AcqRel)
-                {
-                    return Err(used());
-                }
-                let bind = record.endpoint.is_none();
-                record.endpoint = Some(endpoint);
-                let claimed = Arc::clone(&record.claimed);
-                if bind && let Err(error) = state.save() {
-                    if let Some(record) = state.records.get_mut(&id) {
-                        record.endpoint = None;
-                        record.claimed.store(false, Ordering::Release);
-                    }
-                    return Err(error);
-                }
-                claimed
-            };
-            Ok(Redemption::Pending(Self {
-                invites,
-                id,
-                claimed,
-            }))
+    pub fn issue(&mut self, digest: String, expires: i64) -> Result<(), RpcError> {
+        self.update(|records| {
+            records.insert(
+                digest,
+                Record {
+                    expires,
+                    used: false,
+                    endpoint: None,
+                    pending: None,
+                    cancelled: false,
+                },
+            );
         })
-        .await
-        .map_err(|_| unreachable())?
     }
 
-    pub fn check_expiry(&self) -> Result<(), RpcError> {
-        let state = self.invites.lock().unwrap_or_else(|e| e.into_inner());
-        let record = state.records.get(&self.id).ok_or_else(unreachable)?;
-        if record.expires <= Utc::now().timestamp() {
+    pub fn check_claim(&self, digest: &str, id: EndpointId, now: i64) -> Result<(), RpcError> {
+        let record = self.records.get(digest).ok_or_else(unreachable)?;
+        if record.used {
+            return Err(used());
+        }
+        if !record.cancelled && record.endpoint.is_some() && record.pending.is_none() {
             return Err(expired());
+        }
+        let deadline = if record.endpoint.is_some() {
+            record.expires.saturating_add(GRACE_SECONDS)
+        } else {
+            record.expires
+        };
+        if now >= deadline {
+            return Err(expired());
+        }
+        if record.cancelled || record.endpoint.is_some_and(|bound| bound != id) {
+            return Err(used());
         }
         Ok(())
     }
 
-    pub fn mark_used(&self) -> Result<(), RpcError> {
-        let mut state = self.invites.lock().unwrap_or_else(|e| e.into_inner());
-        let record = state.records.get_mut(&self.id).ok_or_else(unreachable)?;
-        if record.expires <= Utc::now().timestamp() {
-            return Err(expired());
-        }
-        record.used = true;
-        if let Err(error) = state.save() {
-            if let Some(record) = state.records.get_mut(&self.id) {
-                record.used = false;
+    pub fn claim(&mut self, digest: &str, member: Member) -> Result<(), RpcError> {
+        self.update(|records| {
+            if let Some(record) = records.get_mut(digest) {
+                record.endpoint = Some(member.address.endpoint_id);
+                record.pending = Some(member);
             }
-            return Err(error);
-        }
-        Ok(())
+        })
     }
-}
 
-impl Drop for Claim {
-    fn drop(&mut self) {
-        self.claimed.store(false, Ordering::Release);
+    pub fn confirm(&mut self, digest: &str) -> Result<(), RpcError> {
+        self.update(|records| {
+            if let Some(record) = records.get_mut(digest) {
+                record.used = true;
+                record.pending = None;
+            }
+        })
+    }
+
+    /// Keep the tombstones so old links continue to report the authoritative reason.
+    pub fn clear_pending(
+        &mut self,
+        id: Option<EndpointId>,
+        now: Option<i64>,
+    ) -> Result<(), RpcError> {
+        let should_clear = |record: &Record| {
+            !record.used
+                && !record.cancelled
+                && id.is_none_or(|id| record.endpoint == Some(id))
+                && now.is_none_or(|now| {
+                    record.pending.is_some() && now >= record.expires.saturating_add(GRACE_SECONDS)
+                })
+        };
+        if !self.records.values().any(should_clear) {
+            return Ok(());
+        }
+        self.update(|records| {
+            for record in records.values_mut().filter(|record| should_clear(record)) {
+                record.pending = None;
+                record.cancelled = now.is_none();
+            }
+        })
+    }
+
+    fn update(
+        &mut self,
+        apply: impl FnOnce(&mut BTreeMap<String, Record>),
+    ) -> Result<(), RpcError> {
+        let mut records = self.records.clone();
+        apply(&mut records);
+        let error = || unavailable("could not persist Invite state");
+        let data = toml::to_string(&records).map_err(|_| error())?;
+        write_atomic(&self.file, data.as_bytes()).map_err(|_| error())?;
+        self.records = records;
+        Ok(())
     }
 }
 
@@ -249,24 +229,25 @@ impl Drop for Claim {
 struct Identity {
     hello: Hello,
     address: Address,
-    #[serde(default)]
-    resume: bool,
-    #[serde(default)]
-    completed: bool,
+}
+
+pub(super) fn contains_proof<'a>(
+    fields: impl IntoIterator<Item = &'a str>,
+    secret: &[u8; 16],
+) -> bool {
+    let base32 = BASE32_NOPAD.encode(secret).to_ascii_lowercase();
+    let hex = HEXLOWER.encode(secret);
+    fields.into_iter().any(|text| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains(&base32)
+            || lower.contains(&hex)
+            || std::str::from_utf8(secret).is_ok_and(|secret| text.contains(secret))
+    })
 }
 
 impl Identity {
     fn contains_proof(&self, secret: &[u8; 16]) -> bool {
-        let base32 = BASE32_NOPAD.encode(secret).to_ascii_lowercase();
-        let hex = HEXLOWER.encode(secret);
-        [&self.hello.so_version, &self.hello.name]
-            .into_iter()
-            .any(|text| {
-                let lower = text.to_ascii_lowercase();
-                lower.contains(&base32)
-                    || lower.contains(&hex)
-                    || std::str::from_utf8(secret).is_ok_and(|secret| text.contains(secret))
-            })
+        self.hello.contains_proof(secret)
     }
 
     fn member(self, local: &Hello, conn: &Connection, dial: bool) -> Result<Member, RpcError> {
@@ -280,7 +261,6 @@ impl Identity {
             version: self.hello.so_version,
             dial,
             accepted_invite: None,
-            pending_join: None,
         })
     }
 }
@@ -308,31 +288,18 @@ impl Mesh {
     }
 
     pub(super) async fn issue_invite(&self, ttl: i64) -> Result<MeshInviteResult, RpcError> {
-        if !self.members.pairing() {
-            return Err(unreachable());
-        }
         let address = self.address().await;
         let mut secret = [0u8; 16];
         getrandom::fill(&mut secret).map_err(|_| unavailable("could not generate Invite"))?;
-        let expires = Utc::now().timestamp() + ttl;
+        let code = invite_code()?;
+        let expires = self.members.issue(digest(&secret), ttl).await?;
         let ticket = Ticket {
             address,
             secret,
             expires,
         };
-        let code = invite_code()?;
         let bytes =
             serde_json::to_vec(&ticket).map_err(|_| unavailable("could not encode Invite"))?;
-        let invites = Arc::clone(&self.invites);
-        let id = digest(&secret);
-        tokio::task::spawn_blocking(move || {
-            invites
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .issue(id, expires)
-        })
-        .await
-        .map_err(|_| unreachable())??;
         Ok(MeshInviteResult {
             link: format!("{PREFIX}{}", BASE32_NOPAD.encode(&bytes)),
             code,
@@ -340,117 +307,66 @@ impl Mesh {
         })
     }
 
-    pub(super) async fn accept_invite(
-        &self,
-        conn: &Connection,
-    ) -> Result<Option<Connection>, RpcError> {
-        let mut wire = Wire::accept(conn).await?;
-        let result = self.pair_inviter(conn, &mut wire).await;
-        if let Err(err) = &result {
-            let _ = wire.reply(json!(1), Err(remote_error(err.clone()))).await;
-        }
-        wire.finish().await;
-        conn.close(0u32.into(), b"Invite finished");
-        result
-    }
-
-    async fn pair_inviter(
-        &self,
-        conn: &Connection,
-        wire: &mut Wire,
-    ) -> Result<Option<Connection>, RpcError> {
-        if !self.members.pairing() {
-            return Err(unreachable());
-        }
-        let mut secret = [0u8; 16];
-        wire.recv
-            .read_exact(&mut secret)
-            .await
-            .map_err(|_| unreachable())?;
-        let remote: Identity = wire.read(HANDSHAKE_BYTES).await?;
-        let id = digest(&secret);
-        let local = self.hello();
-
-        // Supply the inviter version as identity data. Each side constructs any
-        // version mismatch locally, and errors never carry remote text to the CLI.
-        let remote_version = remote.hello.clone();
-        let resume = remote.resume;
-        let redemption = match Claim::take(
-            Arc::clone(&self.invites),
-            id.clone(),
-            conn.remote_id(),
-            resume,
-        )
+    pub(super) async fn accept_invite(&self, conn: &Connection) -> Result<(), RpcError> {
+        let network_timeout = self.handshake_timeout();
+        let (mut wire, secret, remote): (_, _, Identity) = timeout(network_timeout, async {
+            let mut wire = Wire::accept(conn).await?;
+            let mut secret = [0u8; 16];
+            wire.recv
+                .read_exact(&mut secret)
+                .await
+                .map_err(|_| unreachable())?;
+            let remote = wire.read(HANDSHAKE_BYTES).await?;
+            Ok::<_, RpcError>((wire, secret, remote))
+        })
         .await
-        {
-            Ok(redemption) => redemption,
-            Err(err) => {
-                sleep(BAD_PROOF_DELAY).await;
-                return Err(err);
+        .map_err(|_| unreachable())??;
+
+        let local = self.hello();
+        let mismatch =
+            remote.hello.proto != local.proto && remote.address.endpoint_id == conn.remote_id();
+        let result = match remote.member(&local, conn, true) {
+            Ok(member) => {
+                self.members
+                    .claim(
+                        digest(&secret),
+                        conn.remote_id(),
+                        Some(member),
+                        local.name.clone(),
+                    )
+                    .await
             }
+            Err(err) if mismatch && err.message.starts_with("peer_version_mismatch") => {
+                self.members
+                    .claim(digest(&secret), conn.remote_id(), None, local.name.clone())
+                    .await
+            }
+            Err(err) => Err(err),
         };
-        let complete = matches!(redemption, Redemption::Complete);
-        if complete && !self.members.accepted_invite(conn.remote_id(), &id) {
-            return Err(used());
+        if result.is_err() {
+            sleep(BAD_PROOF_DELAY).await;
         }
-
-        let identity = Identity {
-            hello: local.clone(),
-            address: self.address().await,
-            resume: false,
-            completed: complete,
+        // Return typed identity for a genuine version mismatch. The joiner builds
+        // its own message. Incompatible identities cannot create a pending entry.
+        let reply = match result {
+            Ok(()) => Ok(json!(Identity {
+                hello: local,
+                address: self.address().await,
+            })),
+            Err(error) => Err(remote_error(error)),
         };
-        wire.reply(json!(1), Ok(json!(identity))).await?;
-        local.validate(&remote_version, conn.remote_id())?;
-        let Redemption::Pending(claim) = redemption else {
-            return Ok(None);
-        };
-        let mut member = remote.member(&local, conn, true)?;
-        member.accepted_invite = Some(id);
-        let address = member.address.clone();
-        let pending = self.members.reserve(member, &local.name, None)?;
-
-        if !wire.read::<bool>(HANDSHAKE_BYTES).await? {
-            return Err(unreachable());
-        }
-        self.wait_peer_gate().await?;
-        let channel = self.dial_peer(&address).await?;
-        // A proven reverse hello permits the joiner to prepare its membership.
-        // The local member remains pending until that endpoint confirms persistence.
-        wire.reply(json!(1), Ok(json!(true))).await?;
-        if !wire.read::<bool>(HANDSHAKE_BYTES).await? {
-            return Err(unreachable());
-        }
-        pending.commit(Some(claim)).await?;
-        let _ = wire.reply(json!(1), Ok(json!(true))).await;
-        Ok(Some(channel))
+        timeout(network_timeout, async {
+            let sent = wire.reply(json!(1), reply).await;
+            wire.finish().await;
+            sent
+        })
+        .await
+        .map_err(|_| unreachable())??;
+        conn.close(0u32.into(), b"Invite finished");
+        Ok(())
     }
 
-    pub(super) async fn join(
-        &self,
-        state: &SupervisorState,
-        ticket: Ticket,
-        name: Option<String>,
-    ) -> Result<String, RpcError> {
-        if ticket.address.endpoint_id == self.endpoint.id() {
-            return Err(invalid("cannot join this Machine's own Invite"));
-        }
-        let id = digest(&ticket.secret);
-        let saved = self.members.pending_join(ticket.address.endpoint_id, &id);
-        if let Some(saved) = &saved
-            && name.as_ref().is_some_and(|name| *name != saved.local_name)
-        {
-            return Err(invalid("retry the Invite with the same Machine name"));
-        }
-        let name = name.or_else(|| saved.as_ref().map(|pending| pending.local_name.clone()));
-        let mut local = self.hello();
-        if let Some(name) = &name {
-            if *name != local.name && !self.members.list().is_empty() {
-                return Err(invalid("cannot rename a Machine with existing members"));
-            }
-            local.name.clone_from(name);
-        }
-        let resume = saved.is_some();
+    async fn exchange_invite(&self, ticket: &Ticket, local: &Hello) -> Result<Member, RpcError> {
         let conn = self
             .endpoint
             .connect(self.dial_address(&ticket.address), INVITE_ALPN)
@@ -466,48 +382,63 @@ impl Mesh {
             .write(&Identity {
                 hello: local.clone(),
                 address: self.address().await,
-                resume,
-                completed: false,
             })
             .await?;
         let remote: Identity = stream.result_with(HANDSHAKE_BYTES, remote_error).await?;
+        conn.close(0u32.into(), b"Invite finished");
         if remote.contains_proof(&ticket.secret) {
             return Err(unreachable());
         }
-        let completed = remote.completed;
-        let member = remote.member(&local, &conn, false)?;
-        let inviter = member.name.clone();
-        let mut pending = self.members.reserve(member, &local.name, Some(&id))?;
-        if !completed {
-            stream.write(&true).await?;
-            if !stream
-                .result_with::<bool>(HANDSHAKE_BYTES, remote_error)
-                .await?
-                || self.members.connection(conn.remote_id()).is_none()
-            {
-                return Err(unreachable());
-            }
-            pending = pending
-                .prepare(PendingJoin {
-                    digest: id,
-                    expires: ticket.expires,
-                    local_name: local.name.clone(),
-                })
-                .await?;
-            stream.write(&true).await?;
-            if !stream
-                .result_with::<bool>(HANDSHAKE_BYTES, remote_error)
-                .await?
-            {
-                return Err(unreachable());
-            }
-        } else if !resume {
-            return Err(unreachable());
+        remote.member(local, &conn, false)
+    }
+
+    pub(super) async fn join(
+        &self,
+        state: &SupervisorState,
+        ticket: Ticket,
+        name: Option<String>,
+    ) -> Result<String, RpcError> {
+        if ticket.address.endpoint_id == self.endpoint.id() {
+            return Err(invalid("cannot join this Machine's own Invite"));
         }
-        enable(&state.paths, name).await?;
-        pending.commit(None).await?;
-        self.hello.write().unwrap_or_else(|e| e.into_inner()).name = local.name;
-        stream.finish().await;
-        Ok(inviter)
+        let mut local = self.hello();
+        if let Some(name) = &name {
+            if *name != local.name && !self.members.list().is_empty() {
+                return Err(invalid("cannot rename a Machine with existing members"));
+            }
+            local.name.clone_from(name);
+        }
+        let member = timeout(
+            self.handshake_timeout(),
+            self.exchange_invite(&ticket, &local),
+        )
+        .await
+        .map_err(|_| unreachable())??;
+        let id = member.address.endpoint_id;
+        let address = member.address.clone();
+        let inviter = member.name.clone();
+        self.members.add_member(member, local.name.clone()).await?;
+
+        let result = async {
+            let conn = self.dial_peer_as(&address, &local, &ticket.secret).await?;
+            if conn.close_reason().is_some() || !self.members.is_member(id) {
+                conn.close(1u32.into(), b"join did not complete");
+                return Err(member_required());
+            }
+            enable(&state.paths, name).await?;
+            self.hello.write().unwrap_or_else(|e| e.into_inner()).name = local.name;
+            if self.established.send(conn.clone()).is_err() {
+                conn.close(1u32.into(), b"join did not complete");
+                return Err(unreachable());
+            }
+            Ok(inviter)
+        }
+        .await;
+        if result.is_err()
+            && let Some(conn) = self.members.remove(id).await?
+        {
+            conn.close(1u32.into(), b"join did not complete");
+        }
+        result
     }
 }

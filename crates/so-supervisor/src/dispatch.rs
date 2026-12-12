@@ -175,7 +175,7 @@ enum ConnectionKind {
     Local,
     Operator,
     #[cfg(target_os = "linux")]
-    Peer,
+    Peer(iroh::EndpointId),
 }
 
 impl ConnCtx {
@@ -200,17 +200,32 @@ impl ConnCtx {
         notifier: Notifier,
         closed: watch::Receiver<bool>,
         subs: Arc<ConnectionSubs>,
+        endpoint_id: iroh::EndpointId,
     ) -> Self {
         Self {
-            kind: ConnectionKind::Peer,
+            kind: ConnectionKind::Peer(endpoint_id),
             greeted: true,
             subs,
             ..Self::new(notifier, closed)
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn peer_endpoint(&self) -> Option<iroh::EndpointId> {
+        match self.kind {
+            ConnectionKind::Peer(id) => Some(id),
+            ConnectionKind::Local | ConnectionKind::Operator => None,
+        }
+    }
+
     pub(crate) fn is_operator(&self) -> bool {
         !matches!(self.kind, ConnectionKind::Local)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn make_test_operator(&mut self) {
+        self.greeted = true;
+        self.kind = ConnectionKind::Operator;
     }
 
     /// An Inspect connection has completed hello without opening a Session or claiming a Run.

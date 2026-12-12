@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use iroh::EndpointId;
 use serde_json::{Value, json};
 use so_core::config::valid_machine_name;
 use so_core::proto::{
@@ -8,15 +9,16 @@ use so_core::proto::{
 };
 use so_core::{Config, Paths};
 use tokio::sync::Semaphore;
-use tokio::time::timeout;
 
 use crate::{ConnCtx, SupervisorState};
 
-use super::{ActiveMesh, HANDSHAKE_TIMEOUT, Mesh, Ticket, invalid, unavailable, unreachable};
+use super::{ActiveMesh, Mesh, Ticket, invalid, member_required, unavailable, unreachable};
 
 pub(crate) struct Lifecycle {
     active: Mutex<Option<ActiveMesh>>,
     operations: Semaphore,
+    #[cfg(test)]
+    pub(crate) peer_waiters: tokio::sync::watch::Sender<usize>,
 }
 
 impl Default for Lifecycle {
@@ -24,6 +26,8 @@ impl Default for Lifecycle {
         Self {
             active: Mutex::new(None),
             operations: Semaphore::new(1),
+            #[cfg(test)]
+            peer_waiters: tokio::sync::watch::channel(0).0,
         }
     }
 }
@@ -46,6 +50,11 @@ impl Lifecycle {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|active| Arc::clone(&active.mesh))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_operation_locked(&self) -> bool {
+        self.operations.available_permits() == 0
     }
 
     fn clear(&self) {
@@ -73,14 +82,23 @@ pub(crate) async fn handle_local(
         )));
     }
     if method == METHOD_MESH_MACHINES {
+        if let Some(peer_id) = ctx.peer_endpoint()
+            && !state
+                .mesh
+                .current()
+                .is_some_and(|mesh| mesh.members.is_member(peer_id))
+        {
+            return Some(Err(member_required()));
+        }
         return Some(machines(state).await);
     }
     // Once admitted, a lifecycle change completes even if the local client leaves.
     let state = Arc::clone(state);
+    let peer = ctx.peer_endpoint();
     let method = method.to_owned();
     let params = params.clone();
     Some(
-        tokio::spawn(async move { local_call(&state, &method, &params).await })
+        tokio::spawn(async move { local_call(&state, peer, &method, &params).await })
             .await
             .unwrap_or_else(|_| Err(unavailable("Mesh operation failed"))),
     )
@@ -88,9 +106,14 @@ pub(crate) async fn handle_local(
 
 async fn local_call(
     state: &Arc<SupervisorState>,
+    peer: Option<EndpointId>,
     method: &str,
     params: &Value,
 ) -> Result<Value, RpcError> {
+    #[cfg(test)]
+    if peer.is_some() {
+        state.mesh.peer_waiters.send_modify(|count| *count += 1);
+    }
     let _operation = state
         .mesh
         .operations
@@ -98,6 +121,13 @@ async fn local_call(
         .await
         .map_err(|_| unreachable())?;
     let active = state.mesh.current();
+    if let Some(peer_id) = peer
+        && !active
+            .as_ref()
+            .is_some_and(|mesh| mesh.members.is_member(peer_id))
+    {
+        return Err(member_required());
+    }
     match method {
         METHOD_MESH_INVITE => {
             let mesh = match active {
@@ -136,9 +166,7 @@ async fn local_call(
                 .as_ref()
                 .or_else(|| new_mesh.as_ref().map(|mesh| &mesh.mesh))
                 .ok_or_else(unreachable)?;
-            let name = timeout(HANDSHAKE_TIMEOUT, mesh.join(state, ticket, params.name))
-                .await
-                .map_err(|_| unreachable())??;
+            let name = mesh.join(state, ticket, params.name).await?;
             if let Some(mesh) = new_mesh {
                 state.mesh.set(mesh);
             }
@@ -216,12 +244,6 @@ async fn machines(state: &Arc<SupervisorState>) -> Result<Value, RpcError> {
 impl Mesh {
     pub(super) async fn disconnect_self(&self, paths: &Paths) -> Result<bool, RpcError> {
         self.members.stop_pairing().await?;
-        let invites = Arc::clone(&self.invites);
-        tokio::task::spawn_blocking(move || {
-            invites.lock().unwrap_or_else(|e| e.into_inner()).cancel()
-        })
-        .await
-        .map_err(|_| unavailable("could not cancel Invites"))??;
         let mut remote_removed = true;
         for (member, _) in self.members.list() {
             remote_removed &= self.disconnect(&member).await?;
