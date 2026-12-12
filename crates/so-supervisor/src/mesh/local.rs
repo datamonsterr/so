@@ -179,9 +179,9 @@ async fn local_call(
                 .ok_or_else(|| invalid("Machine name required"))?;
             let mesh = active.ok_or_else(|| invalid("Mesh is disabled"))?;
             let remote_removed = if name == mesh.hello().name {
-                let remote_removed = mesh.disconnect_self(&state.paths).await?;
+                let result = mesh.disconnect_self(&state.paths).await;
                 state.mesh.clear();
-                remote_removed
+                result?
             } else {
                 let member = mesh
                     .members

@@ -162,7 +162,12 @@ impl Mesh {
                     Err(err)
                 } else {
                     self.members
-                        .accept_hello(conn.clone(), remote.name, remote.so_version)
+                        .accept_hello(
+                            conn.clone(),
+                            remote.name,
+                            remote.so_version,
+                            self.hello().name,
+                        )
                         .await
                 }
             }
@@ -211,7 +216,7 @@ impl Mesh {
         secret: Option<&[u8; 16]>,
         map_error: fn(RpcError) -> RpcError,
     ) -> Result<Connection, RpcError> {
-        let (conn, remote) = timeout(self.handshake_timeout(), async {
+        let (conn, remote) = timeout(self.dial_timeout(), async {
             let conn = self
                 .endpoint
                 .connect(self.dial_address(address), PEER_ALPN)

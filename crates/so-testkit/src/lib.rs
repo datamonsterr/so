@@ -53,6 +53,14 @@ pub fn harness_bin(bin: &str) -> PathBuf {
     build_test_bin("so-harness", bin, &["--features", "test-support"])
 }
 
+/// Builds `so-test` with `test-support` enabled for Mesh integration tests and returns its path.
+#[must_use]
+pub fn mesh_bin() -> PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| build_test_bin("so", "so-test", &["--features", "test-support"]))
+        .clone()
+}
+
 fn build_test_bin(package: &str, bin: &str, args: &[&str]) -> PathBuf {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let out = Command::new(cargo)

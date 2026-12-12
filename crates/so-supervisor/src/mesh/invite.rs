@@ -403,8 +403,11 @@ impl Mesh {
         }
         let mut local = self.hello();
         if let Some(name) = &name {
-            if *name != local.name && !self.members.list().is_empty() {
-                return Err(invalid("cannot rename a Machine with existing members"));
+            if *name != local.name {
+                let _ = self.members.expire_pending().await;
+                if !self.members.list().is_empty() || self.members.has_pending() {
+                    return Err(invalid("cannot rename a Machine with existing members"));
+                }
             }
             local.name.clone_from(name);
         }

@@ -210,7 +210,7 @@ impl Drop for MeshMachine {
 #[cfg(test)]
 #[test]
 fn mesh_harness_starts_isolated_supervisors() -> io::Result<()> {
-    let so = crate::build_test_bin("so", "so", &[]);
+    let so = crate::mesh_bin();
     let mut mesh = MeshHarness::new(&so, &["a", "b", "c"])?;
     for machine in &mut mesh.machines {
         Config::set_in_file(&machine.paths(), "mesh.enabled", "true").map_err(io::Error::other)?;

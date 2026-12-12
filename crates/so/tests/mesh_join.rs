@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use data_encoding::BASE32_NOPAD;
 use serde_json::Value;
 use so_core::Config;
-use so_testkit::{MeshHarness, MeshMachine, assert_mesh_secrets_private};
+use so_testkit::{MeshHarness, MeshMachine, assert_mesh_secrets_private, mesh_bin};
 
 fn cli(machine: &MeshMachine, args: &[&str]) -> Value {
     let output = machine.command().args(args).output().unwrap();
@@ -42,8 +42,7 @@ fn rejected(machine: &MeshMachine, link: &str, reason: &str) {
 
 #[test]
 fn link_join_is_single_use_and_disconnect_removes_both_memberships() {
-    let mut harness =
-        MeshHarness::new(&assert_cmd::cargo::cargo_bin("so"), &["a", "b-old"]).unwrap();
+    let mut harness = MeshHarness::new(&mesh_bin(), &["a", "b-old"]).unwrap();
     for machine in &mut harness.machines {
         machine.start().unwrap();
     }
@@ -143,7 +142,7 @@ fn link_join_is_single_use_and_disconnect_removes_both_memberships() {
 
 #[test]
 fn link_mesh_identity_survives_restart_with_private_permissions() {
-    let mut harness = MeshHarness::new(&assert_cmd::cargo::cargo_bin("so"), &["a", "b"]).unwrap();
+    let mut harness = MeshHarness::new(&mesh_bin(), &["a", "b"]).unwrap();
     let machine = &mut harness.machines[0];
     Config::set_in_file(&machine.paths(), "mesh.enabled", "true").unwrap();
     machine.start().unwrap();
@@ -160,8 +159,7 @@ fn link_mesh_identity_survives_restart_with_private_permissions() {
 
 #[test]
 fn link_membership_and_invite_use_survive_inviter_restart() {
-    let mut harness =
-        MeshHarness::new(&assert_cmd::cargo::cargo_bin("so"), &["a", "b", "c"]).unwrap();
+    let mut harness = MeshHarness::new(&mesh_bin(), &["a", "b", "c"]).unwrap();
     let [a, b, c] = harness.machines.as_mut_slice() else {
         unreachable!()
     };
@@ -195,7 +193,7 @@ async fn link_join_cli_never_prints_a_secret_echoed_by_an_inviter() {
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let mut harness = MeshHarness::new(&assert_cmd::cargo::cargo_bin("so"), &["a", "b"]).unwrap();
+    let mut harness = MeshHarness::new(&mesh_bin(), &["a", "b"]).unwrap();
     let b = &mut harness.machines[1];
     b.start().unwrap();
     let inviter = Endpoint::builder(presets::Minimal)
@@ -263,7 +261,7 @@ async fn link_join_cli_never_prints_a_secret_echoed_by_an_inviter() {
 
 #[test]
 fn link_join_rejects_genuinely_expired_invite_and_keeps_secrets_private() {
-    let mut harness = MeshHarness::new(&assert_cmd::cargo::cargo_bin("so"), &["a", "b"]).unwrap();
+    let mut harness = MeshHarness::new(&mesh_bin(), &["a", "b"]).unwrap();
     let [a, b] = harness.machines.as_mut_slice() else {
         unreachable!()
     };
@@ -293,4 +291,37 @@ fn link_join_rejects_genuinely_expired_invite_and_keeps_secrets_private() {
         let log = std::fs::read(machine.log_path()).unwrap();
         assert_mesh_secrets_private(&machine.paths(), &log, link);
     }
+}
+
+#[cfg(not(feature = "test-support"))]
+#[test]
+fn default_so_binary_ignores_mesh_test_env_vars() {
+    let default_so = assert_cmd::cargo::cargo_bin("so");
+    let binary = std::fs::read(&default_so).unwrap();
+    for needle in [
+        b"MESH_LOOPBACK".as_slice(),
+        b"MESH_TEST_CLOCK",
+        b"MESH_TEST_PEER_GATE",
+    ] {
+        assert!(
+            !binary.windows(needle.len()).any(|window| window == needle),
+            "non-test-support so binary must not embed {}",
+            String::from_utf8_lossy(needle)
+        );
+    }
+
+    let now_before = chrono::Utc::now().timestamp();
+    let mut harness = MeshHarness::new(&default_so, &["a"]).unwrap();
+    let a = &mut harness.machines[0];
+    std::fs::write(a.clock_file(), "1700000000").unwrap();
+    std::fs::write(a.peer_gate(), []).unwrap();
+    a.start().unwrap();
+
+    let invite = cli(a, &["invite", "--json"]);
+    let expires = invite["expires"].as_i64().unwrap();
+    assert!(
+        expires >= now_before + 590,
+        "default so binary must ignore SO_MESH_TEST_CLOCK (got expires={expires}, now_before={now_before})"
+    );
+    assert!(!a.peer_gate().with_extension("ready").exists());
 }

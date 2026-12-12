@@ -593,7 +593,13 @@ async fn peer_channel_queued_mutation_behind_disconnect_is_refused() {
     let peer_mutation =
         tokio::spawn(async move { b_mesh.call(a_id, METHOD_MESH_INVITE, Value::Null).await });
 
-    peer_waiters.wait_for(|count| *count >= 2).await.unwrap();
+    timeout(
+        so_testkit::WAIT_TIMEOUT,
+        peer_waiters.wait_for(|count| *count >= 2),
+    )
+    .await
+    .expect("timed out waiting for queued Peer mutations")
+    .unwrap();
     gate.release();
 
     let disconnected = disconnect_task.await.unwrap().unwrap();
@@ -620,10 +626,12 @@ async fn peer_channel_join_awaits_persistence_beyond_network_timeout() {
     let offer = a.mesh.invite().await.unwrap();
 
     // Pause persistence in remove() after dial_peer_as hits its network timeout.
-    // Proves handle_local awaits persistence completion before returning and releasing the permit.
+    // Arm remove_gate before join starts so it cannot race the short dial timeout.
     let hello_gate = TestGate::new();
+    let remove_gate = members::BlockingGate::new();
     *a.mesh.peer_hello_gate.lock().unwrap() = Some(Arc::clone(&hello_gate));
-    *b.mesh.handshake_timeout.write().unwrap() = Duration::from_millis(150);
+    *b.mesh.dial_timeout.write().unwrap() = Duration::from_millis(150);
+    *b.mesh.members.remove_gate.lock().unwrap() = Some(Arc::clone(&remove_gate));
     let b_mesh = Arc::clone(&b.mesh);
     b_state.state().mesh.set(b);
 
@@ -647,14 +655,10 @@ async fn peer_channel_join_awaits_persistence_beyond_network_timeout() {
         }
     });
 
-    // At this point exchange_invite and add_member already succeeded; dial_peer_as is waiting on A.
-    hello_gate.wait_entered().await;
+    // At this point exchange_invite and add_member already succeeded and dial_peer_as timed out into remove().
+    remove_gate.wait_entered().await;
     let member_file = b_state.state().paths.config_dir.join("machines/a.toml");
     assert!(member_file.is_file());
-
-    let remove_gate = members::BlockingGate::new();
-    *b_mesh.members.persist_gate.lock().unwrap() = Some(Arc::clone(&remove_gate));
-    remove_gate.wait_entered().await;
 
     // Network timeout has fired and cleanup persistence is running: permit stays held and task stays alive.
     assert!(b_state.state().mesh.is_operation_locked());
@@ -725,6 +729,105 @@ async fn peer_channel_hello_rejects_existing_member_on_major_mismatch() {
     for state in [a_state.state(), b_state.state()] {
         so_testkit::assert_mesh_secrets_private(&state.paths, &log.0.lock().unwrap(), &offer.link);
     }
+}
+
+#[tokio::test]
+async fn local_disconnect_self_error_still_clears_active_mesh() {
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (a_state, a) = machine(root.path(), "a", 1, "1.0.0").await;
+    a_state.state().mesh.set(a);
+    assert!(a_state.state().mesh.is_active());
+
+    // Cause Config::set_in_file inside disconnect_self to fail after stop_pairing().
+    std::fs::write(
+        a_state.state().paths.config_dir.join("config.toml"),
+        "not = [valid toml",
+    )
+    .unwrap();
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let (_closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+    let mut operator_conn = ConnCtx::new(crate::dispatch::Notifier::new(tx), closed_rx);
+    operator_conn.make_test_operator();
+
+    let err = local::handle_local(
+        a_state.state(),
+        &operator_conn,
+        METHOD_MESH_DISCONNECT,
+        &json!({"name": "a"}),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(!err.message.is_empty());
+    assert!(!a_state.state().mesh.is_active());
+}
+
+#[tokio::test]
+async fn join_with_name_is_refused_while_pending_joiner_exists() {
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (a_state, a) = machine(root.path(), "a", 1, "1.0.0").await;
+    let (_b_state, b) = machine(root.path(), "b", 1, "1.0.0").await;
+    let (_c_state, c) = machine(root.path(), "c", 1, "1.0.0").await;
+
+    let offer = a.mesh.invite().await.unwrap();
+    let (_invite_conn, mut wire) = send_invite_claim(&a.mesh, &b.mesh, &offer.link).await;
+    let _: Value = wire.result(peer::HANDSHAKE_BYTES).await.unwrap();
+    assert!(a.mesh.members.is_pending(b.mesh.endpoint.id()));
+
+    let c_offer = c.mesh.invite().await.unwrap();
+    let err = a
+        .mesh
+        .join(
+            a_state.state(),
+            Ticket::parse(&c_offer.link).unwrap(),
+            Some("b".into()),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.message
+            .contains("cannot rename a Machine with existing members"),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn accept_hello_refuses_promotion_when_local_name_collides_with_pending() {
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (_a_state, a) = machine(root.path(), "a", 1, "1.0.0").await;
+    let (_b_state, b) = machine(root.path(), "b", 1, "1.0.0").await;
+
+    let offer = a.mesh.invite().await.unwrap();
+    let (_invite_conn, mut wire) = send_invite_claim(&a.mesh, &b.mesh, &offer.link).await;
+    let _: Value = wire.result(peer::HANDSHAKE_BYTES).await.unwrap();
+    assert!(a.mesh.members.is_pending(b.mesh.endpoint.id()));
+
+    b.mesh
+        .members
+        .add_member(
+            members::Member {
+                name: "a".into(),
+                address: a.mesh.address().await,
+                version: "1.0.0".into(),
+                dial: false,
+                accepted_invite: None,
+            },
+            "b".into(),
+        )
+        .await
+        .unwrap();
+
+    a.mesh.hello.write().unwrap().name = "b".into();
+    let secret: [u8; 16] =
+        serde_json::from_value(decode_ticket(&offer.link)["secret"].clone()).unwrap();
+    let err = b
+        .mesh
+        .dial_peer_as(&a.mesh.address().await, &b.mesh.hello(), &secret)
+        .await
+        .unwrap_err();
+    assert_eq!(err.message, "Machine name is already in use");
+    assert!(!a.mesh.members.is_member(b.mesh.endpoint.id()));
 }
 
 #[derive(Clone, Default)]

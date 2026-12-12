@@ -10,6 +10,7 @@ mod tests;
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(any(test, feature = "test-support"))]
 use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::Mutex;
@@ -50,7 +51,10 @@ pub(crate) struct ActiveMesh {
 
 impl ActiveMesh {
     pub async fn start(state: &Arc<SupervisorState>, config: &Config) -> io::Result<Self> {
+        #[cfg(any(test, feature = "test-support"))]
         let loopback = so_core::env::get("MESH_LOOPBACK").as_deref() == Some("1");
+        #[cfg(not(any(test, feature = "test-support")))]
+        let loopback = false;
         Self::start_with(state, config, loopback, PROTO, SO_VERSION).await
     }
 
@@ -63,10 +67,13 @@ impl ActiveMesh {
     ) -> io::Result<Self> {
         let paths = state.paths.clone();
         let name = config.machine.name.clone();
+        #[cfg(any(test, feature = "test-support"))]
         let clock_file = loopback
             .then(|| so_core::env::get("MESH_TEST_CLOCK"))
             .flatten()
             .map(PathBuf::from);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let clock_file = None;
         let (key, name, members) = tokio::task::spawn_blocking(move || {
             let key = identity::load_key(&paths.config_dir)?;
             let name = identity::machine_name(name);
@@ -76,6 +83,7 @@ impl ActiveMesh {
         .await
         .map_err(io::Error::other)??;
         let direct_only = config.mesh.relay == "none";
+        #[cfg(any(test, feature = "test-support"))]
         if loopback && !direct_only {
             return Err(io::Error::other(
                 "SO_MESH_LOOPBACK requires mesh.relay = none",
@@ -127,6 +135,7 @@ impl ActiveMesh {
             direct_only,
             members,
             established,
+            #[cfg(any(test, feature = "test-support"))]
             peer_gate: loopback
                 .then(|| so_core::env::get("MESH_TEST_PEER_GATE"))
                 .flatten()
@@ -137,6 +146,8 @@ impl ActiveMesh {
             disconnect_gate: Mutex::default(),
             #[cfg(test)]
             handshake_timeout: RwLock::new(HANDSHAKE_TIMEOUT),
+            #[cfg(test)]
+            dial_timeout: RwLock::new(HANDSHAKE_TIMEOUT),
         });
         let task = spawn_mesh_task(&mesh, state, established_rx);
         Ok(Self { mesh, task })
@@ -202,7 +213,10 @@ impl TestGate {
 
     pub async fn wait_entered(&self) {
         let mut rx = self.entered.subscribe();
-        let _ = rx.wait_for(|entered| *entered).await;
+        timeout(so_testkit::WAIT_TIMEOUT, rx.wait_for(|entered| *entered))
+            .await
+            .expect("timed out waiting for TestGate entry")
+            .expect("TestGate channel closed");
     }
 
     pub fn release(&self) {
@@ -224,6 +238,7 @@ struct Mesh {
     direct_only: bool,
     members: Arc<Members>,
     established: mpsc::UnboundedSender<Connection>,
+    #[cfg(any(test, feature = "test-support"))]
     peer_gate: Option<PathBuf>,
     #[cfg(test)]
     peer_hello_gate: Mutex<Option<Arc<TestGate>>>,
@@ -231,6 +246,8 @@ struct Mesh {
     disconnect_gate: Mutex<Option<Arc<TestGate>>>,
     #[cfg(test)]
     handshake_timeout: RwLock<Duration>,
+    #[cfg(test)]
+    dial_timeout: RwLock<Duration>,
 }
 
 impl Mesh {
@@ -241,6 +258,17 @@ impl Mesh {
                 .handshake_timeout
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
+        }
+        #[cfg(not(test))]
+        {
+            HANDSHAKE_TIMEOUT
+        }
+    }
+
+    fn dial_timeout(&self) -> Duration {
+        #[cfg(test)]
+        {
+            *self.dial_timeout.read().unwrap_or_else(|e| e.into_inner())
         }
         #[cfg(not(test))]
         {
@@ -260,6 +288,7 @@ impl Mesh {
                 gate.pause().await;
             }
         }
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(path) = &self.peer_gate
             && tokio::fs::try_exists(path)
                 .await

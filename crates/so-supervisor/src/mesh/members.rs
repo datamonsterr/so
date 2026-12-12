@@ -90,7 +90,10 @@ impl BlockingGate {
 
     pub async fn wait_entered(&self) {
         let mut rx = self.entered.subscribe();
-        let _ = rx.wait_for(|entered| *entered).await;
+        tokio::time::timeout(so_testkit::WAIT_TIMEOUT, rx.wait_for(|entered| *entered))
+            .await
+            .expect("timed out waiting for BlockingGate entry")
+            .expect("BlockingGate channel closed");
     }
 
     pub fn release(&self) {
@@ -108,15 +111,18 @@ pub(super) struct Members {
     changes: Mutex<MembershipChanges>,
     pairing: AtomicBool,
     changed: Notify,
+    #[cfg(any(test, feature = "test-support"))]
     clock_file: Option<PathBuf>,
     #[cfg(test)]
     test_time: AtomicI64,
     #[cfg(test)]
-    pub persist_gate: Mutex<Option<Arc<BlockingGate>>>,
+    pub remove_gate: Mutex<Option<Arc<BlockingGate>>>,
 }
 
 impl Members {
     pub fn load(config_dir: &Path, clock_file: Option<PathBuf>) -> io::Result<Self> {
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = clock_file;
         let dir = config_dir.join("machines");
         private_dir(&dir)?;
         let invites = Invites::load(config_dir.join("mesh/invites.toml"))?;
@@ -175,11 +181,12 @@ impl Members {
             }),
             pairing: AtomicBool::new(true),
             changed: Notify::new(),
+            #[cfg(any(test, feature = "test-support"))]
             clock_file,
             #[cfg(test)]
             test_time: AtomicI64::new(0),
             #[cfg(test)]
-            persist_gate: Mutex::default(),
+            remove_gate: Mutex::default(),
         };
         members
             .expire_pending_blocking(&mut members.changes())
@@ -195,11 +202,16 @@ impl Members {
                 return now;
             }
         }
-        self.clock_file
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(now) = self
+            .clock_file
             .as_ref()
             .and_then(|file| fs::read_to_string(file).ok())
             .and_then(|time| time.trim().parse().ok())
-            .unwrap_or_else(|| chrono::Utc::now().timestamp())
+        {
+            return now;
+        }
+        chrono::Utc::now().timestamp()
     }
 
     #[cfg(test)]
@@ -220,22 +232,9 @@ impl Members {
         work: impl FnOnce(&Members, &mut MembershipChanges) -> Result<T, RpcError> + Send + 'static,
     ) -> Result<T, RpcError> {
         let members = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            {
-                let gate = members
-                    .persist_gate
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
-                if let Some(gate) = gate {
-                    gate.pause();
-                }
-            }
-            work(&members, &mut members.changes())
-        })
-        .await
-        .map_err(|_| unavailable("Mesh storage operation failed"))?
+        tokio::task::spawn_blocking(move || work(&members, &mut members.changes()))
+            .await
+            .map_err(|_| unavailable("Mesh storage operation failed"))?
     }
 
     pub async fn issue(self: &Arc<Self>, digest: String, ttl: i64) -> Result<i64, RpcError> {
@@ -340,6 +339,7 @@ impl Members {
         conn: Connection,
         name: String,
         version: String,
+        local_name: String,
     ) -> Result<(), RpcError> {
         self.update(move |members, changes| {
             let id = conn.remote_id();
@@ -351,6 +351,9 @@ impl Members {
             if let Some(member) = pending {
                 if !changes.pairing || member.name != name {
                     return Err(member_required());
+                }
+                if member.name == local_name {
+                    return Err(name_in_use());
                 }
                 let digest = member
                     .accepted_invite
@@ -412,13 +415,17 @@ impl Members {
 
     #[cfg(test)]
     pub async fn wait_pending(&self, id: EndpointId) {
-        loop {
-            let changed = self.changed.notified();
-            if self.is_pending(id) {
-                return;
+        tokio::time::timeout(so_testkit::WAIT_TIMEOUT, async {
+            loop {
+                let changed = self.changed.notified();
+                if self.is_pending(id) {
+                    return;
+                }
+                changed.await;
             }
-            changed.await;
-        }
+        })
+        .await
+        .expect("timed out waiting for pending invite claim");
     }
 
     pub async fn expire_pending(self: &Arc<Self>) -> Result<(), RpcError> {
@@ -558,6 +565,17 @@ impl Members {
 
     pub async fn remove(self: &Arc<Self>, id: EndpointId) -> Result<Option<Connection>, RpcError> {
         self.update(move |members, changes| {
+            #[cfg(test)]
+            {
+                let gate = members
+                    .remove_gate
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(gate) = gate {
+                    gate.pause();
+                }
+            }
             let stored = members
                 .entries()
                 .get(&id)
