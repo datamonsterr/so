@@ -290,7 +290,7 @@ pub fn harnesses_view(state: &SupervisorState) -> Result<HarnessesView, String> 
     });
     Ok(HarnessesView {
         accounts,
-        choices: state.config.choices(),
+        choices: state.runs.routing_config().config.choices(),
         stale: stale_reason.is_some(),
         stale_reason,
     })

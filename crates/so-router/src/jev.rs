@@ -23,11 +23,22 @@ use {
 
 /// The key from `key_env`, else from the dotenv `key_file`. `None` when neither has one.
 pub fn resolve_key(cfg: &Jev, env: EnvFn) -> Option<String> {
-    if let Some(k) = env(&cfg.key_env).filter(|k| !k.trim().is_empty()) {
+    use so_core::config::SystemOneProvider as Provider;
+    let url = reqwest::Url::parse(&cfg.endpoint).ok();
+    let host = url.as_ref().and_then(reqwest::Url::host_str);
+    let key_env = match host {
+        Some("api.typesafe.ai") if cfg.key_env == Provider::OpenRouter.key_env() => {
+            Provider::TypeSafe.key_env()
+        }
+        Some("openrouter.ai") if cfg.key_env == Provider::TypeSafe.key_env() => return None,
+        _ if cfg.key_env == Provider::Cloudflare.key_env() => return None,
+        _ => &cfg.key_env,
+    };
+    if let Some(k) = env(key_env).filter(|k| !k.trim().is_empty()) {
         return Some(k.trim().to_string());
     }
     read_dotenv(cfg.key_file.as_deref()?)?
-        .remove(&cfg.key_env)
+        .remove(key_env)
         .filter(|k| !k.is_empty())
 }
 
@@ -165,6 +176,25 @@ mod tests {
 
     fn ok_body() -> Value {
         body(json!(2.2), json!(0.9), probs())
+    }
+
+    #[test]
+    fn legacy_direct_typesafe_default_looks_up_its_own_provider_key() {
+        let cfg = Jev {
+            endpoint: so_core::config::SystemOneProvider::TYPESAFE_ENDPOINT.into(),
+            ..Jev::default()
+        };
+        let key = resolve_key(&cfg, |name| match name {
+            "OPENROUTER_API_KEY" => Some("fixture-openrouter".into()),
+            "TYPESAFE_API_KEY" => Some("fixture-typesafe".into()),
+            _ => None,
+        });
+        assert!(key.as_deref() == Some("fixture-typesafe"));
+        assert!(
+            resolve_key(&cfg, |name| (name == "OPENROUTER_API_KEY")
+                .then(|| "fixture-openrouter".into()))
+            .is_none()
+        );
     }
 
     #[test]

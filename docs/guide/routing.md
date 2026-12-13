@@ -232,6 +232,35 @@ so route "Port the parser to the new API" --agent worker --model codex/gpt-6.1-s
 
 The MCP tool `route` takes the same values as `prompt`, `agent`, `exclude`, `exclude_accounts`, `harness`, `account`, `model` and `effort`.
 
+## System One settings over the supervisor socket
+
+Open an Operator connection with `SupervisorClient::hello_operator_with_paths`. Use
+`levels_get` to read the levels and routing instruction. `levels_put` validates and replaces
+both in one write to `config.toml`. The supervisor uses the replacement for subsequent
+spawns and route previews.
+
+`system_one_get` returns the provider, model, Cloudflare account ID when applicable, and
+whether a credential is configured. Send the fields you want to change to `system_one_set`.
+New selections use the official endpoint for their provider.
+
+| Provider | Model | Credential |
+| --- | --- | --- |
+| `openrouter` | Decisions model ID such as `liquid/d1.2`. Use `system_one_openrouter_models` for the public Decisions catalogue. | OpenRouter API key |
+| `cloudflare` | `clef`, `clef-flash`, `clairic`, or `clairic-flash` | Workers AI API token and `account_id` |
+| `typesafe` | Direct Jev model ID such as `jev-latest` | TypeSafe API key |
+
+Supply the credential in the write-only `api_key` field. SO keeps it in a private file
+under the config directory and returns only `key_configured`. A rotated key remains
+available to routes that already started with it and is removed when those routes finish.
+The next route uses the new selection. Existing configurations without an explicit
+selection continue to use their legacy Clef and Jev settings and fallback behavior.
+
+Clairic uses the median of a bounded 0–100 estimate as the routing complexity. Its route
+result omits confidence, anchor probabilities, and task family.
+[OpenRouter Decisions](https://openrouter.ai/docs/guides/features/decisions) ·
+[Cloudflare Clairic](https://developers.cloudflare.com/workers-ai/models/clairic/) ·
+[TypeSafe System One](https://docs.typesafe.ai/introduction/quickstart)
+
 ## Clef decider (Workers AI)
 
 Routing can use Cloudflare's [Clef decision models](https://developers.cloudflare.com/workers-ai/concepts/decision-models/) on Workers AI as the decider to score task complexity ([ADR-0006](../adr/0006-decider-scores-complexity.md)). `router.decider` defaults to `clef` (chain D: `clef-flash` → `clef` → Jev → heuristic), which matches or beats Jev accuracy at lower median latency (see [eval results](#eval-results-2026-12-01)).

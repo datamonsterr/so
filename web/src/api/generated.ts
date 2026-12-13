@@ -723,7 +723,7 @@ export interface RouteResult {
   usage?: RouteUsage;
 }
 
-export type RouteSource = "clef" | "jev" | "heuristic" | "pinned";
+export type RouteSource = "clef" | "jev" | "openrouter" | "heuristic" | "pinned";
 
 export interface RouteUsage {
   cost?: number;
@@ -739,6 +739,7 @@ export interface Router {
   levels?: Level[];
   policy?: Policy;
   priority?: Harness[];
+  system_one?: SystemOne | null;
   weights?: Weights;
 }
 
@@ -936,6 +937,18 @@ export interface Suggestions {
 export interface Supervisor {
   idle_exit?: HumanDuration;
 }
+
+/** An explicit System One selection. An absent selection keeps legacy decider routing, including the legacy environment overrides and fallback chain. */
+export interface SystemOne {
+  account_id?: string | null;
+  /** Reference to a private, provider-scoped file containing the pasted credential. */
+  key_file?: string | null;
+  model: string;
+  provider: SystemOneProvider;
+}
+
+/** The API that receives the System One request and owns its bearer credential. */
+export type SystemOneProvider = "openrouter" | "cloudflare" | "typesafe";
 
 /** Typed task family classification (SPEC 8.3). */
 export type TaskFamily = "code_implementation" | "code_review" | "debugging" | "documentation" | "research" | "planning" | "ui_design" | "other";
