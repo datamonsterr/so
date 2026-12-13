@@ -389,8 +389,8 @@ pub struct WatchArgs {
 
 #[derive(Args)]
 pub struct JoinArgs {
-    /// Run id, unique run prefix or Mesh Invite link
-    #[arg(value_name = "RUN_OR_LINK")]
+    /// Run id, unique run prefix, Mesh Invite link or code
+    #[arg(value_name = "RUN_OR_INVITE")]
     pub run: String,
     /// Run the join command instead of printing it
     #[arg(long, conflicts_with = "name")]
@@ -402,7 +402,7 @@ pub struct JoinArgs {
 
 impl std::fmt::Debug for JoinArgs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let target = if self.run.starts_with("so://") {
+        let target = if so_core::proto::is_mesh_invite_target(&self.run) {
             "[REDACTED]"
         } else {
             &self.run

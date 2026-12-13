@@ -5,6 +5,7 @@ use std::path::Path;
 
 use iroh::SecretKey;
 use rustix::fs::{Mode, OFlags};
+use sha2::{Digest, Sha256};
 use so_core::fsutil;
 
 pub(super) fn machine_name(configured: Option<String>) -> String {
@@ -28,6 +29,13 @@ pub(super) fn private_dir(dir: &Path) -> io::Result<File> {
         ));
     }
     Ok(fd)
+}
+
+pub(super) fn invite_seal_key(key: &SecretKey) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"so-mesh-invite-seal-v1");
+    hasher.update(key.to_bytes());
+    hasher.finalize().into()
 }
 
 pub(super) fn read_regular_file(path: &Path) -> io::Result<String> {

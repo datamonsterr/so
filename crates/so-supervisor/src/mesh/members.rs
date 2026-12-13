@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use so_core::fsutil::write_atomic;
 use so_core::proto::RpcError;
 use tokio::sync::Notify;
 
-use super::invite::{Invites, already_member, name_in_use, used};
+use super::invite::{Invites, SecretCode, already_member, name_in_use, used};
 use super::{Address, invalid, member_required, private_dir, unavailable};
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -120,12 +120,16 @@ pub(super) struct Members {
 }
 
 impl Members {
-    pub fn load(config_dir: &Path, clock_file: Option<PathBuf>) -> io::Result<Self> {
+    pub fn load(
+        config_dir: &Path,
+        clock_file: Option<PathBuf>,
+        seal_key: [u8; 32],
+    ) -> io::Result<Self> {
         #[cfg(not(any(test, feature = "test-support")))]
         let _ = clock_file;
         let dir = config_dir.join("machines");
         private_dir(&dir)?;
-        let invites = Invites::load(config_dir.join("mesh/invites.toml"))?;
+        let invites = Invites::load(config_dir.join("mesh/invites.toml"), seal_key)?;
         let mut entries = BTreeMap::new();
         for file in fs::read_dir(&dir)? {
             let path = file?.path();
@@ -237,14 +241,69 @@ impl Members {
             .map_err(|_| unavailable("Mesh storage operation failed"))?
     }
 
-    pub async fn issue(self: &Arc<Self>, digest: String, ttl: i64) -> Result<i64, RpcError> {
+    pub async fn issue_with_code(
+        self: &Arc<Self>,
+        digest: String,
+        ttl: i64,
+    ) -> Result<(i64, String), RpcError> {
         self.update(move |members, changes| {
             if !changes.pairing {
                 return Err(member_required());
             }
-            let expires = members.now().saturating_add(ttl);
-            changes.invites.issue(digest, expires)?;
-            Ok(expires)
+            let now = members.now();
+            let expires = now.saturating_add(ttl);
+            let code = changes.invites.issue_with_code(digest, expires, now)?;
+            Ok((expires, code))
+        })
+        .await
+    }
+
+    pub async fn advertised_digits(self: &Arc<Self>) -> BTreeSet<u8> {
+        self.update(|members, changes| Ok(changes.invites.advertised_digits(members.now())))
+            .await
+            .unwrap_or_default()
+    }
+
+    pub async fn owns_code(self: &Arc<Self>, code: &str) -> bool {
+        let code = code.to_owned();
+        self.update(move |members, changes| Ok(changes.invites.owns_code(&code, members.now())))
+            .await
+            .unwrap_or(false)
+    }
+
+    pub async fn begin_code_attempt(
+        self: &Arc<Self>,
+        digit: u8,
+        joiner_id: EndpointId,
+    ) -> Result<(String, SecretCode), RpcError> {
+        self.update(move |members, changes| {
+            if !changes.pairing {
+                return Err(member_required());
+            }
+            members.expire_pending_blocking(changes)?;
+            let result = changes
+                .invites
+                .begin_code_attempt(digit, joiner_id, members.now());
+            if result.is_err() {
+                members.prune_pending(&changes.invites);
+            }
+            result
+        })
+        .await
+    }
+
+    pub async fn finish_code_attempt(
+        self: &Arc<Self>,
+        digest: &str,
+        matched: bool,
+    ) -> Result<(), RpcError> {
+        let digest = digest.to_owned();
+        self.update(move |members, changes| {
+            let result = changes.invites.finish_code_attempt(&digest, matched);
+            if !matched {
+                members.prune_pending(&changes.invites);
+            }
+            result
         })
         .await
     }
@@ -437,13 +496,14 @@ impl Members {
 
     fn expire_pending_blocking(&self, changes: &mut MembershipChanges) -> Result<(), RpcError> {
         changes.invites.clear_pending(None, Some(self.now()))?;
-        self.entries().retain(|_, entry| {
-            !entry.pending
-                || changes
-                    .invites
-                    .has_pending(entry.member.accepted_invite.as_deref())
-        });
+        self.prune_pending(&changes.invites);
         Ok(())
+    }
+
+    fn prune_pending(&self, invites: &Invites) {
+        self.entries().retain(|_, entry| {
+            !entry.pending || invites.has_pending(entry.member.accepted_invite.as_deref())
+        });
     }
 
     pub fn allows_hello(&self, id: EndpointId) -> bool {

@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use data_encoding::BASE32_NOPAD;
 use serde_json::Value;
 use so_core::Config;
-use so_testkit::{MeshHarness, MeshMachine, assert_mesh_secrets_private, mesh_bin};
+use so_testkit::{
+    MeshHarness, MeshMachine, assert_mesh_secrets_private, assert_mesh_secrets_private_all,
+    mesh_bin, poll_until,
+};
 
 fn cli(machine: &MeshMachine, args: &[&str]) -> Value {
     let output = machine.command().args(args).output().unwrap();
@@ -32,12 +35,34 @@ fn ticket(link: &str) -> Value {
     serde_json::from_slice(&BASE32_NOPAD.decode(encoded.as_bytes()).unwrap()).unwrap()
 }
 
-fn rejected(machine: &MeshMachine, link: &str, reason: &str) {
-    let output = machine.command().args(["join", link]).output().unwrap();
+fn rejected(machine: &MeshMachine, target: &str, reason: &str) {
+    let output = machine.command().args(["join", target]).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains(reason), "join should report {reason}");
-    assert!(!stderr.contains(link));
+    assert!(
+        stderr.contains(reason),
+        "join should report {reason}, got: {stderr}"
+    );
+    assert!(!stderr.contains(target));
+}
+
+fn wrong_code_same_digit(code: &str) -> String {
+    let mut parts = code.split('-');
+    let digit = parts.next().unwrap();
+    let first = parts.next().unwrap();
+    let second = parts.next().unwrap();
+    let alt_first = if first == "abandon" {
+        "ability"
+    } else {
+        "abandon"
+    };
+    let alt_second = if second == "zoo" { "zero" } else { "zoo" };
+    format!("{digit}-{alt_first}-{alt_second}")
+}
+
+fn other_digit(code: &str) -> u8 {
+    let digit: u8 = code.split('-').next().unwrap().parse().unwrap();
+    (digit + 1) % 10
 }
 
 #[test]
@@ -302,6 +327,7 @@ fn default_so_binary_ignores_mesh_test_env_vars() {
         b"MESH_LOOPBACK".as_slice(),
         b"MESH_TEST_CLOCK",
         b"MESH_TEST_PEER_GATE",
+        b"MESH_TEST_DISCOVERY",
     ] {
         assert!(
             !binary.windows(needle.len()).any(|window| window == needle),
@@ -324,4 +350,349 @@ fn default_so_binary_ignores_mesh_test_env_vars() {
         "default so binary must ignore SO_MESH_TEST_CLOCK (got expires={expires}, now_before={now_before})"
     );
     assert!(!a.peer_gate().with_extension("ready").exists());
+    assert!(
+        std::fs::read_dir(a.discovery_dir())
+            .unwrap()
+            .next()
+            .is_none(),
+        "default so binary must ignore SO_MESH_TEST_DISCOVERY"
+    );
+}
+
+#[tokio::test]
+async fn code_join_discovers_confirms_and_promotes_and_keeps_secrets_private() {
+    let mut harness = MeshHarness::new(&mesh_bin(), &["a", "b-old"]).unwrap();
+    for machine in &mut harness.machines {
+        machine.start().unwrap();
+    }
+    let [a, b] = harness.machines.as_slice() else {
+        unreachable!()
+    };
+    let invite = cli(a, &["invite", "--json"]);
+    let link = invite["link"].as_str().unwrap();
+    let code = invite["code"].as_str().unwrap();
+    let parts = code.split('-').collect::<Vec<_>>();
+    assert_eq!(parts.len(), 3);
+    assert!(matches!(parts[0].as_bytes(), [b'0'..=b'9']));
+    assert!(
+        parts[1..]
+            .iter()
+            .all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase()))
+    );
+
+    // Discovery record must advertise only the digit nameplate, never the code or a hash of it.
+    let mut discovery_blobs = Vec::new();
+    for entry in std::fs::read_dir(a.discovery_dir()).unwrap() {
+        discovery_blobs.push(std::fs::read(entry.unwrap().path()).unwrap());
+    }
+    assert_eq!(discovery_blobs.len(), 1);
+    let advert: Value = serde_json::from_slice(&discovery_blobs[0]).unwrap();
+    assert_eq!(advert.as_object().unwrap().len(), 4);
+    assert_eq!(advert["endpoint_id"], ticket(link)["endpoint_id"]);
+    assert_eq!(advert["relay_url"], ticket(link)["relay_url"]);
+    assert_eq!(advert["direct_addrs"], ticket(link)["direct_addrs"]);
+    assert_eq!(
+        advert["digits"],
+        serde_json::json!([parts[0].parse::<u8>().unwrap()])
+    );
+
+    let gate = a.peer_gate();
+    std::fs::write(&gate, []).unwrap();
+    let mut command = tokio::process::Command::from(b.command());
+    let mut join = command
+        .kill_on_drop(true)
+        .args(["join", code, "--name", "b", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = gate.with_extension("ready");
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        poll_until(
+            Duration::from_millis(10),
+            || {
+                assert!(
+                    join.try_wait().unwrap().is_none(),
+                    "join exited before Peer hello"
+                );
+                std::future::ready(ready.exists().then_some(()))
+            },
+            || "inviter did not reach the Peer gate".into(),
+        ),
+    )
+    .await
+    .expect("inviter did not reach the Peer gate");
+    assert!(
+        join.try_wait().unwrap().is_none(),
+        "join exited with reverse Peer hello paused"
+    );
+    assert_eq!(rows(a).len(), 1);
+    assert!(rows(b).is_empty());
+    std::fs::remove_file(gate).unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(15), join.wait_with_output())
+        .await
+        .expect("join did not finish after releasing the Peer gate")
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(Config::load(&b.paths()).unwrap().mesh.enabled);
+
+    for (machine, self_name) in [(a, "a"), (b, "b")] {
+        let members = rows(machine);
+        assert_eq!(
+            members
+                .iter()
+                .map(|row| row["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        for member in members {
+            let name = member["name"].as_str().unwrap();
+            assert_eq!(member["self"], name == self_name);
+            assert_eq!(member["status"], "direct");
+        }
+    }
+
+    rejected(b, code, "invite_used");
+    rejected(b, link, "invite_used");
+
+    let disconnected = cli(a, &["disconnect", "b", "--yes", "--json"]);
+    assert_eq!(disconnected["remote_removed"], true);
+    assert_eq!(rows(a).len(), 1);
+    assert_eq!(rows(b).len(), 1);
+    rejected(b, code, "invite_used");
+
+    for machine in [a, b] {
+        let log = std::fs::read(machine.log_path()).unwrap();
+        assert_mesh_secrets_private_all(&machine.paths(), &log, Some(link), Some(code), &[]);
+    }
+}
+
+#[test]
+fn code_join_three_wrong_codes_fail_with_code_mismatch_and_cancel_invite() {
+    let mut harness = MeshHarness::new(&mesh_bin(), &["a", "b"]).unwrap();
+    for machine in &mut harness.machines {
+        machine.start().unwrap();
+    }
+    let [a, b] = harness.machines.as_slice() else {
+        unreachable!()
+    };
+    let invite = cli(a, &["invite", "--json"]);
+    let code = invite["code"].as_str().unwrap();
+    let link = invite["link"].as_str().unwrap();
+    let wrong = wrong_code_same_digit(code);
+    assert_ne!(wrong, code);
+
+    for attempt in 1..=3 {
+        let output = b.command().args(["join", &wrong]).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "attempt {attempt}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("code_mismatch"),
+            "attempt {attempt} should report code_mismatch, got: {stderr}"
+        );
+        assert!(!stderr.contains(&wrong));
+        assert!(!stderr.contains(code));
+        assert_eq!(rows(a).len(), 1);
+        assert!(rows(b).is_empty());
+    }
+
+    // After the 3rd strike, the Invite is cancelled so even the right code and link fail with invite_used.
+    rejected(b, code, "invite_used");
+    rejected(b, link, "invite_used");
+    assert_eq!(rows(a).len(), 1);
+    assert!(rows(b).is_empty());
+
+    for machine in [a, b] {
+        let log = std::fs::read(machine.log_path()).unwrap();
+        assert_mesh_secrets_private_all(&machine.paths(), &log, Some(link), Some(code), &[]);
+    }
+}
+
+#[tokio::test]
+async fn code_join_exits_1_with_unreachable_within_15s_when_no_inviter_advertises() {
+    let mut harness = MeshHarness::new(&mesh_bin(), &["a", "b"]).unwrap();
+    let [a, b] = harness.machines.as_mut_slice() else {
+        unreachable!()
+    };
+    b.start().unwrap();
+
+    async fn check(machine: &MeshMachine, code: &str) {
+        let mut command = tokio::process::Command::from(machine.command());
+        let output = tokio::time::timeout(
+            Duration::from_secs(15),
+            command.kill_on_drop(true).args(["join", code]).output(),
+        )
+        .await
+        .expect("code join did not return within 15 seconds")
+        .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("unreachable"),
+            "expected unreachable, got: {stderr}"
+        );
+        assert!(!stderr.contains(code));
+    }
+
+    let code = "7-cobalt-otter";
+    tokio::join!(check(b, code), check(b, code));
+    assert!(!Config::load(&b.paths()).unwrap().mesh.enabled);
+
+    a.start().unwrap();
+    let invite = cli(a, &["invite", "--json"]);
+    let other = format!(
+        "{}-cobalt-otter",
+        other_digit(invite["code"].as_str().unwrap())
+    );
+    check(b, &other).await;
+}
+
+#[test]
+fn code_join_rejects_genuinely_expired_invite_and_keeps_secrets_private() {
+    let mut harness = MeshHarness::new(&mesh_bin(), &["a", "b"]).unwrap();
+    let [a, b] = harness.machines.as_mut_slice() else {
+        unreachable!()
+    };
+    let issued_at = 1_700_000_000i64;
+    std::fs::write(a.clock_file(), issued_at.to_string()).unwrap();
+    a.start().unwrap();
+    b.start().unwrap();
+
+    let invite = cli(a, &["invite", "--json"]);
+    let code = invite["code"].as_str().unwrap();
+    let link = invite["link"].as_str().unwrap();
+    assert_eq!(invite["expires"].as_i64().unwrap(), issued_at + 600);
+
+    std::fs::write(a.clock_file(), (issued_at + 600).to_string()).unwrap();
+    rejected(b, code, "invite_expired");
+    assert_eq!(rows(a).len(), 1);
+    assert!(rows(b).is_empty());
+
+    for machine in [a, b] {
+        let log = std::fs::read(machine.log_path()).unwrap();
+        assert_mesh_secrets_private_all(&machine.paths(), &log, Some(link), Some(code), &[]);
+    }
+}
+
+#[test]
+fn code_join_survives_inviter_restart() {
+    let mut harness = MeshHarness::new(&mesh_bin(), &["a", "b", "c"]).unwrap();
+    let [a, b, c] = harness.machines.as_mut_slice() else {
+        unreachable!()
+    };
+    a.start().unwrap();
+    b.start().unwrap();
+    c.start().unwrap();
+
+    let invite1 = cli(a, &["invite", "--json"]);
+    let code1 = invite1["code"].as_str().unwrap().to_owned();
+    let wrong1 = wrong_code_same_digit(&code1);
+    rejected(b, &wrong1, "code_mismatch");
+
+    let invite2 = cli(a, &["invite", "--json"]);
+    let code2 = invite2["code"].as_str().unwrap().to_owned();
+
+    // Restart inviter; both strike count for invite1 and sealed code for invite2 persist.
+    a.start().unwrap();
+    rejected(b, &wrong1, "code_mismatch");
+    rejected(b, &wrong1, "code_mismatch");
+    rejected(b, &code1, "invite_used");
+
+    cli(c, &["join", &code2, "--json"]);
+    assert_eq!(
+        rows(a)
+            .iter()
+            .map(|r| r["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["a", "c"]
+    );
+    assert_eq!(
+        rows(c)
+            .iter()
+            .map(|r| r["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["a", "c"]
+    );
+}
+
+#[tokio::test]
+async fn code_join_cli_never_prints_secrets_echoed_by_malicious_inviter() {
+    use iroh::{Endpoint, RelayMode, endpoint::presets};
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mut harness = MeshHarness::new(&mesh_bin(), &["a", "b"]).unwrap();
+    let b = &mut harness.machines[1];
+    b.start().unwrap();
+
+    let inviter = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")
+        .unwrap()
+        .alpns(vec![b"so/invite/1".to_vec()])
+        .bind()
+        .await
+        .unwrap();
+
+    let code = "7-cobalt-otter";
+    let adv = json!({
+        "endpoint_id": inviter.id(),
+        "relay_url": null,
+        "direct_addrs": inviter.bound_sockets(),
+        "digits": [7],
+    });
+    std::fs::write(
+        b.discovery_dir().join(format!("{}.json", inviter.id())),
+        serde_json::to_vec(&adv).unwrap(),
+    )
+    .unwrap();
+
+    let respond = tokio::spawn(async move {
+        let incoming = inviter.accept().await.unwrap();
+        let conn = incoming.await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let mut magic = [0u8; 16];
+        recv.read_exact(&mut magic).await.unwrap();
+        assert_eq!(&magic, b"SO-SPAKE2-CODE-2");
+        let mut line = Vec::new();
+        BufReader::new(recv)
+            .read_until(b'\n', &mut line)
+            .await
+            .unwrap();
+        let mut reply = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 1,
+            "error": { "code": -32104, "message": code, "data": code },
+        }))
+        .unwrap();
+        reply.push(b'\n');
+        send.write_all(&reply).await.unwrap();
+        send.finish().unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
+    });
+
+    let mut command = tokio::process::Command::from(b.command());
+    command.kill_on_drop(true);
+    let output = tokio::time::timeout(
+        Duration::from_secs(15),
+        command.args(["join", code]).output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    tokio::time::timeout(Duration::from_secs(2), respond)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("code_mismatch"));
+    assert_mesh_secrets_private_all(&b.paths(), &output.stderr, None, Some(code), &[]);
+    assert_mesh_secrets_private_all(&b.paths(), &output.stdout, None, Some(code), &[]);
+    let log = std::fs::read(b.log_path()).unwrap();
+    assert_mesh_secrets_private_all(&b.paths(), &log, None, Some(code), &[]);
 }

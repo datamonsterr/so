@@ -16,7 +16,7 @@ use crate::dispatch::{self, ConnCtx, ConnectionSubs, Notifier};
 use crate::lines::{Line, read_line};
 use crate::{MAX_LINE_BYTES, SupervisorState};
 
-use super::invite::contains_proof;
+use super::invite::contains_secret_bytes;
 use super::members::Member;
 use super::{Address, HANDSHAKE_TIMEOUT, Mesh, invalid, member_required, unreachable};
 
@@ -34,8 +34,8 @@ pub(super) struct Hello {
 }
 
 impl Hello {
-    pub fn contains_proof(&self, secret: &[u8; 16]) -> bool {
-        contains_proof([self.so_version.as_str(), self.name.as_str()], secret)
+    pub fn contains_secret(&self, secret: &[u8]) -> bool {
+        contains_secret_bytes([self.so_version.as_str(), self.name.as_str()], secret)
     }
 
     pub fn validate(&self, remote: &Self, authenticated: EndpointId) -> Result<(), RpcError> {
@@ -154,11 +154,10 @@ impl Mesh {
         })
         .await
         .map_err(|_| unreachable())??;
+        let was_pending = self.members.is_pending(conn.remote_id());
         let result = match self.validate_peer_hello(conn, &request) {
             Ok(remote) => {
-                if self.members.is_pending(conn.remote_id())
-                    && let Err(err) = self.wait_peer_gate().await
-                {
+                if was_pending && let Err(err) = self.wait_peer_gate().await {
                     Err(err)
                 } else {
                     self.members
@@ -173,6 +172,9 @@ impl Mesh {
             }
             Err(err) => Err(err),
         };
+        if was_pending && result.is_ok() {
+            self.refresh_discovery().await;
+        }
         let reply = result.clone().map(|()| json!(self.hello()));
         let written = timeout(network_timeout, async {
             let written = stream.reply(request.id, reply).await;
@@ -195,7 +197,7 @@ impl Mesh {
     }
 
     pub(super) async fn dial_peer(&self, address: &Address) -> Result<Connection, RpcError> {
-        self.dial_peer_with(address, &self.hello(), None, |error| error)
+        self.dial_peer_with(address, &self.hello(), &[], |error| error)
             .await
     }
 
@@ -203,9 +205,9 @@ impl Mesh {
         &self,
         address: &Address,
         local: &Hello,
-        secret: &[u8; 16],
+        secrets: &[&[u8]],
     ) -> Result<Connection, RpcError> {
-        self.dial_peer_with(address, local, Some(secret), super::invite::remote_error)
+        self.dial_peer_with(address, local, secrets, super::invite::remote_error)
             .await
     }
 
@@ -213,7 +215,7 @@ impl Mesh {
         &self,
         address: &Address,
         local: &Hello,
-        secret: Option<&[u8; 16]>,
+        secrets: &[&[u8]],
         map_error: fn(RpcError) -> RpcError,
     ) -> Result<Connection, RpcError> {
         let (conn, remote) = timeout(self.dial_timeout(), async {
@@ -234,7 +236,7 @@ impl Mesh {
         })
         .await
         .map_err(|_| unreachable())??;
-        if secret.is_some_and(|secret| remote.contains_proof(secret)) {
+        if secrets.iter().any(|secret| remote.contains_secret(secret)) {
             conn.close(1u32.into(), b"Peer hello invalid");
             return Err(unreachable());
         }

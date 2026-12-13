@@ -6,16 +6,19 @@ use serde_json::{Value, json};
 use so_core::config::valid_machine_name;
 use so_core::proto::{
     INVALID_REQUEST, METHOD_MESH_DISCONNECT, METHOD_MESH_INVITE, METHOD_MESH_JOIN,
-    METHOD_MESH_MACHINES, MachineRow, MeshJoinParams, RpcError,
+    METHOD_MESH_MACHINES, MachineRow, MeshJoinParams, RpcError, is_invite_code,
 };
 use so_core::{Config, Paths};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout_at};
 
 use crate::server::{log_join, wait_shutdown};
 use crate::{ConnCtx, SupervisorState};
 
 use super::{ActiveMesh, Mesh, Ticket, invalid, member_required, unavailable, unreachable};
+
+const CODE_JOIN_ADMISSION_TIMEOUT: Duration = Duration::from_secs(13);
 
 pub(crate) struct Lifecycle {
     active: Mutex<Option<ActiveMesh>>,
@@ -158,11 +161,18 @@ pub(crate) async fn handle_local(
     // Once admitted, a lifecycle change completes even if the local client leaves.
     let task_state = Arc::clone(state);
     let peer = ctx.peer_endpoint();
+    let code_deadline = (method == METHOD_MESH_JOIN
+        && params.get("link").is_none_or(Value::is_null)
+        && params
+            .get("code")
+            .and_then(Value::as_str)
+            .is_some_and(is_invite_code))
+    .then(|| Instant::now() + CODE_JOIN_ADMISSION_TIMEOUT);
     let method = method.to_owned();
     let params = params.clone();
     let (reply, result) = oneshot::channel();
     if !state.mesh.spawn_task(async move {
-        let _ = reply.send(local_call(&task_state, peer, &method, &params).await);
+        let _ = reply.send(local_call(&task_state, peer, &method, &params, code_deadline).await);
     }) {
         return Some(Err(shutting_down()));
     }
@@ -182,6 +192,7 @@ async fn local_call(
     peer: Option<EndpointId>,
     method: &str,
     params: &Value,
+    code_deadline: Option<Instant>,
 ) -> Result<Value, RpcError> {
     let mut shutdown = state.shutdown_signal();
     if *shutdown.borrow() {
@@ -196,9 +207,17 @@ async fn local_call(
         };
         waiters.send_modify(|count| *count += 1);
     }
-    let _operation = tokio::select! {
-        _ = wait_shutdown(&mut shutdown) => return Err(shutting_down()),
-        permit = state.mesh.operations.acquire() => permit.map_err(|_| unreachable())?,
+    let acquire = async {
+        tokio::select! {
+            _ = wait_shutdown(&mut shutdown) => Err(shutting_down()),
+            permit = state.mesh.operations.acquire() => permit.map_err(|_| unreachable()),
+        }
+    };
+    let _operation = match code_deadline {
+        Some(deadline) => timeout_at(deadline, acquire)
+            .await
+            .map_err(|_| unreachable())??,
+        None => acquire.await?,
     };
     if *shutdown.borrow() {
         return Err(shutting_down());
@@ -231,8 +250,17 @@ async fn local_call(
         }
         METHOD_MESH_JOIN => {
             let params: MeshJoinParams = serde_json::from_value(params.clone())
-                .map_err(|_| invalid("invalid Invite link"))?;
-            let ticket = Ticket::parse(&params.link)?;
+                .map_err(|_| invalid("invalid Invite parameters"))?;
+            enum JoinTarget {
+                Link(Ticket),
+                Code(String),
+            }
+            let target = match (params.link, params.code) {
+                (Some(link), None) => JoinTarget::Link(Ticket::parse(&link)?),
+                (None, Some(code)) if is_invite_code(&code) => JoinTarget::Code(code),
+                (None, Some(_)) => return Err(invalid("invalid Invite code")),
+                _ => return Err(invalid("Invite link or code required")),
+            };
             if params
                 .name
                 .as_deref()
@@ -249,7 +277,18 @@ async fn local_call(
                 .as_ref()
                 .or_else(|| new_mesh.as_ref().map(|mesh| &mesh.mesh))
                 .ok_or_else(unreachable)?;
-            let name = mesh.join(state, ticket, params.name).await?;
+            let name = match target {
+                JoinTarget::Link(ticket) => mesh.join(state, ticket, params.name).await?,
+                JoinTarget::Code(code) => {
+                    mesh.join_code_until(
+                        state,
+                        code,
+                        params.name,
+                        code_deadline.ok_or_else(unreachable)?,
+                    )
+                    .await?
+                }
+            };
             if let Some(mesh) = new_mesh {
                 state.mesh.set(mesh);
             }
@@ -329,6 +368,7 @@ const DISCONNECT_SELF_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
 impl Mesh {
     pub(super) async fn disconnect_self(&self, state: &SupervisorState) -> Result<bool, RpcError> {
         self.members.stop_pairing().await?;
+        self.refresh_discovery().await;
         let mut conns = Vec::new();
         let mut remote_removed = true;
         for (member, _) in self.members.list() {
