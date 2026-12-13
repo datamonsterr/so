@@ -102,6 +102,62 @@ pub fn assert_mesh_secrets_private_all(
     }
 }
 
+/// Inserts a run row the way so-store does, so the Machine's published load changes.
+#[allow(clippy::unwrap_used)]
+pub fn insert_mesh_run(paths: &Paths, id: &str, state: so_core::RunState) {
+    let store = so_store::Store::open(paths.state_db()).unwrap();
+    let now = chrono::Utc::now();
+    let session = format!("session-{id}");
+    store
+        .insert_session(&so_store::SessionRow {
+            id: session.clone(),
+            kind: so_core::SessionKind::Orchestrator,
+            client: "test".into(),
+            cwd: None,
+            account: None,
+            pid: None,
+            started_at: now,
+            ended_at: None,
+            status: "active".into(),
+        })
+        .unwrap();
+    store
+        .insert_run(&so_store::RunRow {
+            id: id.into(),
+            session_id: session,
+            parent_run_id: None,
+            depth: 0,
+            name: Some(id.into()),
+            agent: None,
+            choice_id: None,
+            harness: so_core::Harness::Codex,
+            account: None,
+            model: None,
+            effort: None,
+            cwd: None,
+            worktree_path: None,
+            branch: None,
+            native_session_id: None,
+            state,
+            review: false,
+            output_schema: None,
+            result_json: None,
+            checkpoints_json: None,
+            report_json: None,
+            error_kind: None,
+            prompt: None,
+            created_at: now,
+            started_at: None,
+            finished_at: None,
+            isolation: so_core::Isolation::None,
+            max_turns: None,
+            worktree_base: None,
+            worktree_repo: None,
+            timeout_ms: None,
+        })
+        .unwrap();
+}
+
 /// Starts isolated supervisors with real iroh endpoints restricted to loopback.
 pub struct MeshHarness {
     pub machines: Vec<MeshMachine>,
@@ -176,6 +232,7 @@ impl MeshMachine {
             .env("SO_MESH_LOOPBACK", "1")
             .env("SO_MESH_TEST_PEER_GATE", self.peer_gate())
             .env("SO_MESH_TEST_CLOCK", self.clock_file())
+            .env("SO_MESH_TEST_FAST_STATUS", "1")
             .env("SO_MESH_TEST_DISCOVERY", self.discovery_dir())
             .env("SO_LOG", "debug")
             .env("TOKIO_WORKER_THREADS", "2");

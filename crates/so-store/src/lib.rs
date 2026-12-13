@@ -5,6 +5,7 @@ mod codec;
 mod error;
 mod events;
 mod history;
+mod mesh;
 mod messages;
 mod migrations;
 mod rows;

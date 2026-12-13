@@ -1025,6 +1025,20 @@ impl Store {
         )?)
     }
 
+    /// Run counts published in this Machine's Status.
+    pub fn mesh_run_counts(&self) -> Result<(i64, i64)> {
+        let active = &*ACTIVE;
+        let holding = &*SLOT_HOLDING;
+        Ok(self.conn().query_row(
+            &format!(
+                "SELECT COUNT(*) FILTER (WHERE {holding}), COUNT(*) FILTER (WHERE state = ?1)
+                      FROM runs WHERE {active}"
+            ),
+            [enum_to_sql(&RunState::Queued)],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
     /// Queued runs, oldest first (FIFO queue drain).
     pub fn list_queued_runs(&self, limit: usize) -> Result<Vec<RunRow>> {
         self.query_runs(

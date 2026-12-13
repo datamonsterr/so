@@ -17,13 +17,33 @@ use crate::lines::{Line, read_line};
 use crate::{MAX_LINE_BYTES, SupervisorState};
 
 use super::invite::contains_secret_bytes;
-use super::members::Member;
+use super::members::{self, Member};
+use super::mesh_log::{History, MAX_LOG_BYTES, Signed};
+use super::replication::notify_leave;
+use super::status::{self, Status};
 use super::{Address, HANDSHAKE_TIMEOUT, Mesh, invalid, member_required, unreachable};
 
 pub(super) const PEER_ALPN: &[u8] = b"so/peer/1";
 const HELLO: &str = "peer_hello";
-const DISCONNECT: &str = "peer_disconnect";
 pub(super) const HANDSHAKE_BYTES: usize = 16 * 1024;
+pub(super) const HISTORY_FRAME_BYTES: usize = MAX_LOG_BYTES + 4 * 1024;
+pub(super) const DIGEST: &str = "mesh_log_digest";
+const PING: &str = "peer_ping";
+/// How long an existing channel has to answer a ping before a new one replaces it.
+const CHANNEL_PROBE: Duration = Duration::from_secs(3);
+
+pub(super) const SYNC: &str = "mesh_log_sync";
+pub(super) const MIGRATE: &str = "mesh_log_migrate";
+
+#[derive(Deserialize, Serialize)]
+struct PeerHello {
+    #[serde(flatten)]
+    hello: Hello,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    joining: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<History>,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Hello {
@@ -149,7 +169,7 @@ impl Mesh {
         let network_timeout = self.handshake_timeout();
         let (mut stream, request) = timeout(network_timeout, async {
             let mut stream = Wire::accept(conn).await?;
-            let request: Request = stream.read(HANDSHAKE_BYTES).await?;
+            let request: Request = stream.read(HISTORY_FRAME_BYTES).await?;
             Ok::<_, RpcError>((stream, request))
         })
         .await
@@ -160,14 +180,28 @@ impl Mesh {
                 if was_pending && let Err(err) = self.wait_peer_gate().await {
                     Err(err)
                 } else {
-                    self.members
-                        .accept_hello(
-                            conn.clone(),
-                            remote.name,
-                            remote.so_version,
-                            self.hello().name,
-                        )
-                        .await
+                    let mut replaced = false;
+                    loop {
+                        let result = self
+                            .members
+                            .accept_hello(
+                                conn.clone(),
+                                remote.hello.name.clone(),
+                                remote.hello.so_version.clone(),
+                                self.local_member(),
+                                remote.history.clone(),
+                                remote.joining,
+                            )
+                            .await;
+                        if !replaced
+                            && matches!(&result, Err(err) if members::is_channel_open(err))
+                            && self.close_dead_channel(conn).await
+                        {
+                            replaced = true;
+                            continue;
+                        }
+                        break result;
+                    }
                 }
             }
             Err(err) => Err(err),
@@ -175,7 +209,13 @@ impl Mesh {
         if was_pending && result.is_ok() {
             self.refresh_discovery().await;
         }
-        let reply = result.clone().map(|()| json!(self.hello()));
+        let reply = result.clone().map(|history| {
+            json!(PeerHello {
+                hello: self.hello(),
+                joining: false,
+                history
+            })
+        });
         let written = timeout(network_timeout, async {
             let written = stream.reply(request.id, reply).await;
             stream.finish().await;
@@ -183,21 +223,25 @@ impl Mesh {
         })
         .await
         .map_err(|_| unreachable())?;
-        result.and(written)
+        result.map(|_| ()).and(written)
     }
 
-    fn validate_peer_hello(&self, conn: &Connection, request: &Request) -> Result<Hello, RpcError> {
+    fn validate_peer_hello(
+        &self,
+        conn: &Connection,
+        request: &Request,
+    ) -> Result<PeerHello, RpcError> {
         if request.jsonrpc != JSONRPC || request.method != HELLO {
             return Err(invalid("peer_hello required"));
         }
-        let remote: Hello = serde_json::from_value(request.params.clone())
+        let remote: PeerHello = serde_json::from_value(request.params.clone())
             .map_err(|_| invalid("invalid Peer hello"))?;
-        self.hello().validate(&remote, conn.remote_id())?;
+        self.hello().validate(&remote.hello, conn.remote_id())?;
         Ok(remote)
     }
 
     pub(super) async fn dial_peer(&self, address: &Address) -> Result<Connection, RpcError> {
-        self.dial_peer_with(address, &self.hello(), &[], |error| error)
+        self.dial_peer_with(address, &self.hello(), &[], false)
             .await
     }
 
@@ -207,8 +251,7 @@ impl Mesh {
         local: &Hello,
         secrets: &[&[u8]],
     ) -> Result<Connection, RpcError> {
-        self.dial_peer_with(address, local, secrets, super::invite::remote_error)
-            .await
+        self.dial_peer_with(address, local, secrets, true).await
     }
 
     async fn dial_peer_with(
@@ -216,16 +259,36 @@ impl Mesh {
         address: &Address,
         local: &Hello,
         secrets: &[&[u8]],
-        map_error: fn(RpcError) -> RpcError,
+        joining: bool,
     ) -> Result<Connection, RpcError> {
+        let local_request = PeerHello {
+            hello: local.clone(),
+            joining,
+            history: if joining {
+                self.members.history().await?
+            } else {
+                None
+            },
+        };
+        let map_error = if joining {
+            super::invite::remote_error
+        } else {
+            |error| error
+        };
         let (conn, remote) = timeout(self.dial_timeout(), async {
             let conn = self
                 .endpoint
                 .connect(self.dial_address(address), PEER_ALPN)
                 .await
                 .map_err(|_| unreachable())?;
-            let reply: Result<Hello, RpcError> =
-                call_with(&conn, HELLO, json!(local), HANDSHAKE_BYTES, map_error).await;
+            let reply: Result<PeerHello, RpcError> = call_with(
+                &conn,
+                HELLO,
+                json!(local_request),
+                HISTORY_FRAME_BYTES,
+                map_error,
+            )
+            .await;
             match reply {
                 Ok(remote) => Ok((conn, remote)),
                 Err(err) => {
@@ -236,17 +299,40 @@ impl Mesh {
         })
         .await
         .map_err(|_| unreachable())??;
-        if secrets.iter().any(|secret| remote.contains_secret(secret)) {
+        let history_text = if secrets.is_empty() {
+            None
+        } else {
+            remote
+                .history
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|_| unreachable())?
+        };
+        if secrets.iter().any(|secret| {
+            remote.hello.contains_secret(secret)
+                || contains_secret_bytes(history_text.as_deref(), secret)
+        }) {
             conn.close(1u32.into(), b"Peer hello invalid");
             return Err(unreachable());
         }
-        if let Err(err) = local.validate(&remote, conn.remote_id()) {
+        if let Err(err) = local.validate(&remote.hello, conn.remote_id()) {
             conn.close(1u32.into(), b"Peer hello invalid");
             return Err(err);
         }
+        if joining {
+            let result = match remote.history {
+                Some(history) => self.members.complete_join(conn.remote_id(), history).await,
+                None => Err(unreachable()),
+            };
+            if let Err(err) = result {
+                conn.close(1u32.into(), b"Mesh history rejected");
+                return Err(err);
+            }
+        }
         if let Err(err) = self
             .members
-            .set_connection(&conn, &remote.so_version, false)
+            .set_connection(&conn, &remote.hello.so_version, false)
         {
             conn.close(1u32.into(), b"Peer hello rejected");
             return Err(err);
@@ -254,11 +340,45 @@ impl Mesh {
         Ok(conn)
     }
 
+    /// A restarted Machine can dial back while this side still holds its old channel, which
+    /// QUIC only notices after the idle timeout. Probe that channel and close it if it does
+    /// not answer, so the new one can replace it. Returns whether it was closed.
+    async fn close_dead_channel(&self, new: &Connection) -> bool {
+        let id = new.remote_id();
+        let Some(current) = self.members.list().into_iter().find_map(|(member, conn)| {
+            (member.address.endpoint_id == id).then_some(conn).flatten()
+        }) else {
+            return false;
+        };
+        if current.stable_id() == new.stable_id() {
+            return false;
+        }
+        let dead = !matches!(
+            timeout(
+                CHANNEL_PROBE,
+                call::<Value>(&current, PING, json!({}), HANDSHAKE_BYTES)
+            )
+            .await,
+            Ok(Ok(_))
+        );
+        if dead {
+            current.close(1u32.into(), b"Peer channel replaced");
+        }
+        dead
+    }
+
     pub(super) async fn serve_peer(
         self: &Arc<Self>,
         conn: Connection,
         state: Weak<SupervisorState>,
     ) {
+        let mut replication = JoinSet::new();
+        let mesh = Arc::clone(self);
+        let channel = conn.clone();
+        replication.spawn(async move { mesh.replicate_history(channel).await });
+        let mesh = Arc::clone(self);
+        let channel = conn.clone();
+        replication.spawn(async move { mesh.push_status(channel).await });
         let mut streams = JoinSet::new();
         let subs = Arc::new(ConnectionSubs::default());
         loop {
@@ -282,32 +402,74 @@ impl Mesh {
         self.members.lost_connection(&conn);
     }
 
-    pub(super) async fn disconnect(&self, member: &Member) -> Result<bool, RpcError> {
-        let id = member.address.endpoint_id;
-        let mut remote_removed = if self.members.is_member(id) {
-            matches!(
-                timeout(Duration::from_secs(3), self.call(id, DISCONNECT, Value::Null)).await,
-                Ok(Ok(reply)) if reply["ok"] == true
-            )
-        } else {
-            false
-        };
-        if let Some(conn) = self.members.remove(id).await? {
-            if !remote_removed {
-                remote_removed = matches!(
-                    timeout(
-                        Duration::from_secs(3),
-                        call::<Value>(&conn, DISCONNECT, Value::Null, MAX_LINE_BYTES),
-                    )
-                    .await,
-                    Ok(Ok(reply)) if reply["ok"] == true
-                );
+    /// Pushes Status when the load changes and as a heartbeat. A change goes out at once
+    /// when nothing was sent for a whole window; changes inside a window coalesce into one
+    /// send when the window ends, so a change always reaches the member within the window.
+    async fn push_status(&self, conn: Connection) {
+        let mut samples = self.status.subscribe();
+        let mut sent: Option<(tokio::time::Instant, Status)> = None;
+        // A refused or lost update is retried soon, not at the next heartbeat.
+        let mut retry_at: Option<tokio::time::Instant> = None;
+        loop {
+            let delay = self.status_interval();
+            let next = samples.borrow_and_update().clone();
+            let due = next.as_ref().map(|next| {
+                let due = match &sent {
+                    None => tokio::time::Instant::now(),
+                    Some((at, previous)) if next.same_load(previous) => *at + status::HEARTBEAT,
+                    Some((at, _)) => *at + delay,
+                };
+                retry_at.map_or(due, |retry| due.max(retry))
+            });
+            if let (Some(next), Some(due)) = (next, due)
+                && due <= tokio::time::Instant::now()
+            {
+                let sent_at = tokio::time::Instant::now();
+                let reply = timeout(
+                    delay,
+                    call::<Value>(&conn, status::METHOD, json!(next), HANDSHAKE_BYTES),
+                )
+                .await;
+                if matches!(reply, Ok(Ok(_))) {
+                    sent = Some((sent_at, next));
+                    retry_at = None;
+                } else if conn.close_reason().is_some() {
+                    break;
+                } else {
+                    retry_at = Some(tokio::time::Instant::now() + status::MIN_RECEIVE_INTERVAL * 2);
+                }
+                continue;
             }
-            conn.close(1u32.into(), b"Machine disconnected");
+            tokio::select! {
+                _ = conn.closed() => break,
+                result = samples.changed() => if result.is_err() { break },
+                _ = async {
+                    match due {
+                        Some(due) => tokio::time::sleep_until(due).await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
+            }
         }
-        Ok(remote_removed)
     }
 
+    pub(super) async fn disconnect(&self, member: &Member) -> Result<bool, RpcError> {
+        let id = member.address.endpoint_id;
+        let conn = self.members.list().into_iter().find_map(|(member, conn)| {
+            (member.address.endpoint_id == id).then_some(conn).flatten()
+        });
+        if let Some(history) = self.members.leave(id).await? {
+            let Some(conn) = conn else { return Ok(false) };
+            return Ok(notify_leave(&conn, &history).await);
+        }
+        // A pending Invite has no shared membership yet.
+        if let Some(conn) = self.members.remove(id).await? {
+            conn.close(1u32.into(), b"Machine disconnected");
+        }
+        Ok(false)
+    }
+
+    #[cfg(test)]
     pub(super) async fn call(
         &self,
         id: EndpointId,
@@ -321,15 +483,6 @@ impl Mesh {
         .await
         .map_err(|_| unreachable())?
     }
-}
-
-pub(super) async fn notify_disconnect(conn: &Connection) -> bool {
-    let removed = matches!(
-        call::<Value>(conn, DISCONNECT, Value::Null, MAX_LINE_BYTES).await,
-        Ok(reply) if reply["ok"] == true
-    );
-    conn.close(1u32.into(), b"Machine disconnected");
-    removed
 }
 
 pub(super) async fn call<T: DeserializeOwned>(
@@ -375,25 +528,105 @@ async fn serve_call(
         let _ = wire.reply(id, Err(invalid("invalid Peer request"))).await;
         return;
     }
-    if request.method == DISCONNECT {
-        #[cfg(test)]
-        {
-            let gate = mesh
-                .disconnect_gate
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            if let Some(gate) = gate {
-                gate.pause().await;
+    if matches!(request.method.as_str(), DIGEST | SYNC | MIGRATE) {
+        let prior = mesh.members.list();
+        let result = if request.method == DIGEST {
+            async {
+                let digest: (usize, String) = serde_json::from_value(request.params)
+                    .map_err(|_| invalid("mesh_log_invalid"))?;
+                let history = mesh
+                    .members
+                    .full_history()
+                    .await?
+                    .ok_or_else(member_required)?;
+                if history.digest()? == digest {
+                    return Ok(Value::Null);
+                }
+                Ok(json!(history.entry_ids()?))
+            }
+            .await
+        } else {
+            async {
+                if serde_json::to_vec(&request.params)
+                    .map_or(true, |bytes| bytes.len() > MAX_LOG_BYTES)
+                {
+                    return Err(invalid("mesh_log_invalid"));
+                }
+                if request.method == MIGRATE {
+                    let remote: History = serde_json::from_value(request.params)
+                        .map_err(|_| invalid("mesh_log_invalid"))?;
+                    mesh.members.sync_legacy(conn.remote_id(), remote).await?;
+                    return Ok(json!({"ok": true}));
+                }
+                let entries: Vec<Signed> = serde_json::from_value(request.params)
+                    .map_err(|_| invalid("mesh_log_invalid"))?;
+                #[cfg(test)]
+                if entries.iter().any(|entry| {
+                    entry.removes(mesh.endpoint.id()) || entry.removes(conn.remote_id())
+                }) {
+                    let gate = mesh
+                        .disconnect_gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some(gate) = gate {
+                        gate.pause().await;
+                    }
+                }
+                mesh.members.sync(conn.remote_id(), entries).await?;
+                Ok(json!({"ok": true}))
+            }
+            .await
+        };
+        let committed = result.is_ok() && request.method == SYNC;
+        let _ = timeout(HANDSHAKE_TIMEOUT, async {
+            let _ = wire.reply(id, result).await;
+            wire.finish().await;
+        })
+        .await;
+        if committed {
+            for (member, previous) in prior {
+                if member.address.endpoint_id != conn.remote_id()
+                    && !mesh.members.is_member(member.address.endpoint_id)
+                    && let Some(previous) = previous
+                {
+                    previous.close(1u32.into(), b"Machine disconnected");
+                }
             }
         }
-        let removed = mesh.members.remove(conn.remote_id()).await;
-        let close = removed.is_ok();
-        let _ = wire.reply(id, removed.map(|_| json!({"ok": true}))).await;
-        wire.finish().await;
-        if close {
-            conn.close(1u32.into(), b"Machine disconnected");
+        return;
+    }
+    if request.method == PING {
+        #[cfg(test)]
+        if mesh.silent_pings.load(std::sync::atomic::Ordering::SeqCst) {
+            // Hold the stream open without answering, as a frozen process would.
+            std::future::pending::<()>().await;
         }
+        let _ = timeout(HANDSHAKE_TIMEOUT, async {
+            let _ = wire.reply(id, Ok(json!({"ok": true}))).await;
+            wire.finish().await;
+        })
+        .await;
+        return;
+    }
+    if request.method == status::METHOD {
+        let result = async {
+            if serde_json::to_vec(&request.params).map_or(true, |bytes| bytes.len() > 512) {
+                return Err(invalid("mesh_status_invalid"));
+            }
+            let status: Status = serde_json::from_value(request.params)
+                .map_err(|_| invalid("mesh_status_invalid"))?;
+            mesh.members
+                .receive_status(conn.remote_id(), status)
+                .await?;
+            Ok(json!({"ok": true}))
+        }
+        .await;
+        let _ = timeout(HANDSHAKE_TIMEOUT, async {
+            let _ = wire.reply(id, result).await;
+            wire.finish().await;
+        })
+        .await;
         return;
     }
 

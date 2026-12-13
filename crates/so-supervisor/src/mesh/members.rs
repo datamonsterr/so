@@ -8,19 +8,34 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use iroh::EndpointId;
 use iroh::endpoint::{Connection, WeakConnectionHandle};
+use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 use so_core::config::valid_machine_name;
-use so_core::fsutil::write_atomic;
 use so_core::proto::RpcError;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
-use super::invite::{Invites, SecretCode, already_member, name_in_use, used};
-use super::{Address, invalid, member_required, private_dir, unavailable};
+use super::invite::{Invites, SecretCode, already_member, used};
+use super::mesh_log::{Body, History, Signed, View};
+use super::status::{RateLimit, Status};
+use super::{Address, member_required, private_dir, unavailable};
+
+mod projection;
+mod status_store;
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(30);
+
+/// Code of the error for a Peer hello that meets a live channel.
+const CHANNEL_OPEN: i64 = -32040;
+
+fn channel_open() -> RpcError {
+    RpcError::new(CHANNEL_OPEN, "Peer channel is already open")
+}
+
+pub(super) fn is_channel_open(err: &RpcError) -> bool {
+    err.code == CHANNEL_OPEN
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Member {
@@ -35,6 +50,7 @@ pub(super) struct Member {
 
 #[derive(Debug)]
 struct Entry {
+    incoming: bool,
     member: Member,
     pending: bool,
     connection: Option<WeakConnectionHandle>,
@@ -46,6 +62,7 @@ struct Entry {
 impl Entry {
     fn new(member: Member, pending: bool) -> Self {
         Self {
+            incoming: false,
             member,
             pending,
             connection: None,
@@ -60,6 +77,7 @@ impl Entry {
 struct MembershipChanges {
     invites: Invites,
     pairing: bool,
+    history: Option<History>,
 }
 
 #[cfg(test)]
@@ -103,14 +121,19 @@ impl BlockingGate {
     }
 }
 
-#[derive(Debug)]
 pub(super) struct Members {
     dir: PathBuf,
+    key: SecretKey,
+    store: so_store::Store,
     entries: Mutex<BTreeMap<EndpointId, Entry>>,
     /// Serializes durable admission, promotion and revocation on blocking workers.
     changes: Mutex<MembershipChanges>,
     pairing: AtomicBool,
     changed: Notify,
+    name: Mutex<Option<String>>,
+    pub revision: watch::Sender<u64>,
+    statuses: Mutex<BTreeMap<EndpointId, (Status, i64)>>,
+    status_limit: RateLimit,
     #[cfg(any(test, feature = "test-support"))]
     clock_file: Option<PathBuf>,
     #[cfg(test)]
@@ -124,16 +147,37 @@ impl Members {
         config_dir: &Path,
         clock_file: Option<PathBuf>,
         seal_key: [u8; 32],
+        key: SecretKey,
+        store: so_store::Store,
     ) -> io::Result<Self> {
         #[cfg(not(any(test, feature = "test-support")))]
         let _ = clock_file;
         let dir = config_dir.join("machines");
         private_dir(&dir)?;
         let invites = Invites::load(config_dir.join("mesh/invites.toml"), seal_key)?;
+        if let Some((digest, endpoint)) = store.staged_mesh_history().map_err(io::Error::other)? {
+            let committed = endpoint
+                .parse()
+                .ok()
+                .is_some_and(|endpoint| invites.used_by(&digest, endpoint));
+            store
+                .finish_mesh_promotion(committed)
+                .map_err(io::Error::other)?;
+        }
+        let history = store
+            .mesh_history()
+            .map_err(io::Error::other)?
+            .map(|data| serde_json::from_str::<History>(&data))
+            .transpose()
+            .map_err(io::Error::other)?;
         let mut entries = BTreeMap::new();
         for file in fs::read_dir(&dir)? {
             let path = file?.path();
             if path.extension().and_then(|s| s.to_str()) != Some("toml") {
+                continue;
+            }
+            if history.is_some() {
+                // Projections are never a source of membership after migration.
                 continue;
             }
             let parse_error =
@@ -178,13 +222,20 @@ impl Members {
         }
         let members = Self {
             dir,
+            key,
+            store,
             entries: Mutex::new(entries),
             changes: Mutex::new(MembershipChanges {
                 invites,
                 pairing: true,
+                history,
             }),
             pairing: AtomicBool::new(true),
             changed: Notify::new(),
+            name: Mutex::new(None),
+            revision: watch::channel(0).0,
+            statuses: Mutex::new(BTreeMap::new()),
+            status_limit: RateLimit::default(),
             #[cfg(any(test, feature = "test-support"))]
             clock_file,
             #[cfg(test)]
@@ -192,13 +243,27 @@ impl Members {
             #[cfg(test)]
             remove_gate: Mutex::default(),
         };
+        if let Some(history) = members.changes().history.as_ref() {
+            let view = history
+                .replay()
+                .map_err(|err| io::Error::other(err.message))?;
+            members.refresh_projection(&view);
+            members.apply_view(view);
+        }
+        for (id, status, received_at) in members.store.mesh_statuses().map_err(io::Error::other)? {
+            if let (Ok(id), Ok(status)) = (id.parse(), serde_json::from_str(&status))
+                && members.is_member(id)
+            {
+                members.statuses().insert(id, (status, received_at));
+            }
+        }
         members
             .expire_pending_blocking(&mut members.changes())
             .map_err(|err| io::Error::other(err.message))?;
         Ok(members)
     }
 
-    fn now(&self) -> i64 {
+    pub fn now(&self) -> i64 {
         #[cfg(test)]
         {
             let now = self.test_time.load(Ordering::Relaxed);
@@ -236,9 +301,16 @@ impl Members {
         work: impl FnOnce(&Members, &mut MembershipChanges) -> Result<T, RpcError> + Send + 'static,
     ) -> Result<T, RpcError> {
         let members = Arc::clone(self);
-        tokio::task::spawn_blocking(move || work(&members, &mut members.changes()))
-            .await
-            .map_err(|_| unavailable("Mesh storage operation failed"))?
+        // Tests capture logs per thread, so the blocking worker inherits the caller's.
+        #[cfg(test)]
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            let _log = tracing::dispatcher::set_default(&dispatch);
+            work(&members, &mut members.changes())
+        })
+        .await
+        .map_err(|_| unavailable("Mesh storage operation failed"))?
     }
 
     pub async fn issue_with_code(
@@ -313,7 +385,7 @@ impl Members {
         digest: String,
         id: EndpointId,
         member: Option<Member>,
-        local_name: String,
+        _local_name: String,
     ) -> Result<(), RpcError> {
         self.update(move |members, changes| {
             if !changes.pairing {
@@ -325,7 +397,7 @@ impl Members {
                 return Ok(());
             };
             members.expire_pending_blocking(changes)?;
-            members.check_slot(&member, &local_name, Some(&digest))?;
+            members.check_slot(&member, Some(&digest))?;
             member.accepted_invite = Some(digest.clone());
             changes.invites.claim(&digest, member.clone())?;
             members.entries().insert(id, Entry::new(member, true));
@@ -338,15 +410,17 @@ impl Members {
     pub async fn add_member(
         self: &Arc<Self>,
         member: Member,
-        local_name: String,
+        _local_name: String,
     ) -> Result<(), RpcError> {
         self.update(move |members, changes| {
             if !changes.pairing {
                 return Err(member_required());
             }
             members.expire_pending_blocking(changes)?;
-            members.check_slot(&member, &local_name, None)?;
-            members.write_member(&member)?;
+            members.check_slot(&member, None)?;
+            // Reserve admission locally before asking the inviter to promote us.
+            // Check the projection destination without replacing a coincident name.
+            members.check_projection_slot(&member.name)?;
             members
                 .entries()
                 .insert(member.address.endpoint_id, Entry::new(member, false));
@@ -355,12 +429,7 @@ impl Members {
         .await
     }
 
-    fn check_slot(
-        &self,
-        member: &Member,
-        local_name: &str,
-        invite: Option<&str>,
-    ) -> Result<(), RpcError> {
+    fn check_slot(&self, member: &Member, invite: Option<&str>) -> Result<(), RpcError> {
         let id = member.address.endpoint_id;
         let entries = self.entries();
         if let Some(entry) = entries.get(&id) {
@@ -383,13 +452,6 @@ impl Members {
                 return Err(used());
             }
         }
-        if member.name == local_name
-            || entries
-                .iter()
-                .any(|(key, entry)| *key != id && entry.member.name == member.name)
-        {
-            return Err(name_in_use());
-        }
         Ok(())
     }
 
@@ -398,54 +460,306 @@ impl Members {
         conn: Connection,
         name: String,
         version: String,
-        local_name: String,
-    ) -> Result<(), RpcError> {
+        local: Member,
+        remote: Option<History>,
+        joining: bool,
+    ) -> Result<Option<History>, RpcError> {
         self.update(move |members, changes| {
             let id = conn.remote_id();
             let pending = members
                 .entries()
                 .get(&id)
-                .ok_or_else(member_required)
-                .map(|entry| entry.pending.then(|| entry.member.clone()))?;
-            if let Some(member) = pending {
-                if !changes.pairing || member.name != name {
-                    return Err(member_required());
-                }
-                if member.name == local_name {
-                    return Err(name_in_use());
-                }
-                let digest = member
-                    .accepted_invite
-                    .as_deref()
-                    .ok_or_else(member_required)?;
-                changes.invites.check_claim(digest, id, members.now())?;
-                // The Invite's used marker commits the member file. Startup ignores
-                // a member file whose promotion stopped before that marker was durable.
-                members.write_member(&member)?;
-                if let Err(err) = changes.invites.confirm(digest) {
-                    let _ = fs::remove_file(members.dir.join(&member.name).with_extension("toml"));
-                    return Err(err);
-                }
-                let mut entries = members.entries();
-                let entry = entries.get_mut(&id).ok_or_else(member_required)?;
-                entry.pending = false;
-                entry.connection = Some(conn.weak_handle());
-                entry.member.version = version;
-                entry.retry = FIRST_RETRY;
-                members.changed.notify_waiters();
-                return Ok(());
+                .ok_or_else(member_required)?
+                .pending;
+            if !pending {
+                members.set_connection(&conn, &version, true)?;
+                return if joining {
+                    members.shareable(changes)
+                } else {
+                    Ok(None)
+                };
             }
-            members.set_connection(&conn, &version, true)
+            let mut member = members
+                .entries()
+                .get(&id)
+                .ok_or_else(member_required)?
+                .member
+                .clone();
+            if !changes.pairing || member.name != name {
+                return Err(member_required());
+            }
+            let digest = member.accepted_invite.take().ok_or_else(member_required)?;
+            changes.invites.check_claim(&digest, id, members.now())?;
+            member.version = version;
+            let mut history = members.local_history(changes, local)?;
+            if let Some(remote) = remote {
+                let remote = remote.checked(id)?;
+                history.vouch(&members.key, remote)?;
+            }
+            if !history.replay()?.members.contains_key(&id) {
+                history.append(&members.key, member.into_joined(false))?;
+            }
+            history.record_name_clashes(&members.key)?;
+            let view = history.replay()?;
+            members
+                .check_projection_slot(&view.members.get(&id).ok_or_else(member_required)?.name)?;
+            let encoded = members.encode_history(&history)?;
+            members
+                .store
+                .write_mesh_history(&encoded, Some((&digest, &id.to_string())))
+                .map_err(|_| unavailable("mesh_log_storage_failure"))?;
+            if let Err(err) = changes.invites.confirm(&digest) {
+                let _ = members.store.finish_mesh_promotion(false);
+                return Err(err);
+            }
+            // The staged row is recoverable once the Invite is marked used.
+            if members.store.finish_mesh_promotion(true).is_err() {
+                tracing::warn!("could not finalize Mesh promotion journal");
+            }
+            members.refresh_projection(&view);
+            members.apply_view(view);
+            changes.history = Some(history);
+            members.set_connection(&conn, "", true)?;
+            members.shareable(changes)
         })
         .await
     }
 
-    fn write_member(&self, member: &Member) -> Result<(), RpcError> {
-        let file = self.dir.join(&member.name).with_extension("toml");
-        let data = toml::to_string(member)
-            .map_err(|_| unavailable("could not encode Machine membership"))?;
-        write_atomic(&file, data.as_bytes())
-            .map_err(|_| unavailable("could not persist Machine membership"))
+    fn local_history(
+        &self,
+        changes: &MembershipChanges,
+        local: Member,
+    ) -> Result<History, RpcError> {
+        if let Some(history) = &changes.history
+            && history.replay()?.members.contains_key(&self.key.public())
+        {
+            return Ok(history.clone());
+        }
+        let mut history = History::new(self.key.public());
+        history.append(&self.key, local.into_joined(false))?;
+        for (member, _) in self.list() {
+            history.append(&self.key, member.into_joined(true))?;
+        }
+        Ok(history)
+    }
+
+    pub async fn bootstrap(self: &Arc<Self>, local: Member) -> Result<(), RpcError> {
+        self.update(move |members, changes| {
+            if changes.history.is_none() && !members.list().is_empty() {
+                let history = members.local_history(changes, local)?;
+                members.install(changes, history)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    fn shareable(&self, changes: &MembershipChanges) -> Result<Option<History>, RpcError> {
+        let Some(history) = &changes.history else {
+            return Ok(None);
+        };
+        let view = history.replay()?;
+        view.members
+            .contains_key(&self.key.public())
+            .then(|| history.shareable(&view))
+            .transpose()
+    }
+
+    /// The whole stored log, rejected entries included, for syncing with a member: replicas
+    /// converge by union, and each derives the accepted state from the same set.
+    pub async fn full_history(self: &Arc<Self>) -> Result<Option<History>, RpcError> {
+        self.update(|members, changes| {
+            Ok(changes.history.clone().filter(|history| {
+                history
+                    .replay()
+                    .is_ok_and(|view| view.members.contains_key(&members.key.public()))
+            }))
+        })
+        .await
+    }
+
+    pub async fn history(self: &Arc<Self>) -> Result<Option<History>, RpcError> {
+        self.update(|members, changes| members.shareable(changes))
+            .await
+    }
+
+    pub async fn complete_join(
+        self: &Arc<Self>,
+        id: EndpointId,
+        history: History,
+    ) -> Result<(), RpcError> {
+        self.update(move |members, changes| {
+            let mut history = history.checked(id)?;
+            if !history
+                .replay()?
+                .members
+                .contains_key(&members.key.public())
+            {
+                return Err(member_required());
+            }
+            if let Some(original) = &changes.history
+                && original
+                    .replay()?
+                    .members
+                    .contains_key(&members.key.public())
+            {
+                // Keep the original root for other Machines of this Mesh. Vouch for
+                // the inviter's history so those Machines can verify it independently.
+                let mut merged = original.clone();
+                if original.root == history.root {
+                    merged.merge(history.entries)?;
+                } else {
+                    merged.vouch(&members.key, history)?;
+                }
+                merged.record_name_clashes(&members.key)?;
+                history = merged;
+            }
+            members.install(changes, history)
+        })
+        .await
+    }
+
+    pub async fn sync_legacy(
+        self: &Arc<Self>,
+        id: EndpointId,
+        remote: History,
+    ) -> Result<(), RpcError> {
+        self.update(move |members, changes| {
+            let local = members.key.public();
+            let Some(mut history) = changes.history.clone() else {
+                return Err(member_required());
+            };
+            if !members.is_member(id)
+                || remote.root != id
+                || !history.migrated(local, id)
+                || !remote.migrated(id, local)
+            {
+                return Err(member_required());
+            }
+            let remote = remote.checked(id)?;
+            if remote.missing_from(&history.entry_ids()?)?.is_empty() {
+                return Ok(());
+            }
+            history.vouch(&members.key, remote)?;
+            members.install(changes, history)
+        })
+        .await
+    }
+
+    pub async fn sync(
+        self: &Arc<Self>,
+        id: EndpointId,
+        entries: Vec<Signed>,
+    ) -> Result<(), RpcError> {
+        self.update(move |members, changes| {
+            if !members.is_member(id) {
+                return Err(member_required());
+            }
+            let Some(mut history) = changes.history.clone() else {
+                return Err(member_required());
+            };
+            if history.merge(entries)? {
+                members.install(changes, history)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn leave(self: &Arc<Self>, id: EndpointId) -> Result<Option<History>, RpcError> {
+        self.update(move |members, changes| {
+            let Some(mut history) = changes.history.clone() else {
+                return Ok(None);
+            };
+            if !history.replay()?.members.contains_key(&id) {
+                return Ok(None);
+            }
+            history.append(
+                &members.key,
+                Body::Left {
+                    endpoint_id: id,
+                    known: Vec::new(),
+                },
+            )?;
+            let snapshot = history.shareable(&history.replay()?)?;
+            members.install(changes, history)?;
+            Ok(Some(snapshot))
+        })
+        .await
+    }
+
+    fn encode_history(&self, history: &History) -> Result<String, RpcError> {
+        serde_json::to_string(history).map_err(|_| unavailable("mesh_log_storage_failure"))
+    }
+
+    fn install(&self, changes: &mut MembershipChanges, history: History) -> Result<(), RpcError> {
+        let view = history.replay()?;
+        let encoded = self.encode_history(&history)?;
+        self.store
+            .write_mesh_history(&encoded, None)
+            .map_err(|_| unavailable("mesh_log_storage_failure"))?;
+        self.refresh_projection(&view);
+        self.apply_view(view);
+        changes.history = Some(history);
+        Ok(())
+    }
+
+    fn apply_view(&self, mut view: View) {
+        let local = self.key.public();
+        let local_machine = view.members.remove(&local);
+        let active = local_machine.is_some();
+        if let Some(machine) = local_machine {
+            *self.name.lock().unwrap_or_else(|err| err.into_inner()) = Some(machine.name);
+        }
+        let mut entries = self.entries();
+        entries.retain(|id, entry| entry.pending || (active && view.members.contains_key(id)));
+        if active {
+            for (id, machine) in view.members {
+                let entry = entries.entry(id).or_insert_with(|| {
+                    Entry::new(
+                        Member {
+                            name: machine.name.clone(),
+                            address: machine.address.clone(),
+                            version: machine.version.clone(),
+                            dial: true,
+                            accepted_invite: None,
+                        },
+                        false,
+                    )
+                });
+                entry.pending = false;
+                entry.member.name = machine.name;
+                // Preserve authenticated addresses and versions learned over a live channel.
+                if live_connection(entry).is_none() {
+                    entry.member.address = machine.address;
+                    entry.member.version = machine.version;
+                }
+                entry.member.dial = true;
+            }
+        }
+        let mut removed_statuses = Vec::new();
+        self.statuses().retain(|id, _| {
+            let retain = entries.get(id).is_some_and(|entry| !entry.pending);
+            if !retain {
+                removed_statuses.push(*id);
+            }
+            retain
+        });
+        self.status_limit.retain(|id| entries.contains_key(id));
+        drop(entries);
+        for id in removed_statuses {
+            let _ = self.store.remove_mesh_status(&id.to_string());
+        }
+        self.changed.notify_waiters();
+        self.revision
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    pub fn local_name(&self) -> Option<String> {
+        self.name
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
     }
 
     pub async fn stop_pairing(self: &Arc<Self>) -> Result<(), RpcError> {
@@ -525,7 +839,8 @@ impl Members {
     pub fn member_named(&self, name: &str) -> Option<Member> {
         self.entries()
             .values()
-            .find(|entry| entry.member.name == name)
+            .filter(|entry| entry.member.name == name)
+            .min_by_key(|entry| entry.pending)
             .map(|entry| entry.member.clone())
     }
 
@@ -534,6 +849,7 @@ impl Members {
         live_connection(self.entries().get(&id)?)
     }
 
+    #[cfg(test)]
     pub async fn wait_connection(&self, id: EndpointId) -> Result<Connection, RpcError> {
         loop {
             let changed = self.changed.notified();
@@ -563,14 +879,20 @@ impl Members {
             .filter(|entry| !entry.pending)
             .ok_or_else(member_required)?;
         if let Some(current) = live_connection(entry) {
-            if !incoming || entry.member.dial {
-                return Err(invalid("Peer channel is already open"));
+            let prefer_incoming = conn.remote_id() < self.key.public();
+            if (incoming == entry.incoming && !incoming)
+                || (incoming != entry.incoming && incoming != prefer_incoming)
+            {
+                return Err(channel_open());
             }
             // An inviter that restarted can reconnect before QUIC notices its old socket died.
             current.close(1u32.into(), b"Peer channel replaced by inviter");
         }
         entry.connection = Some(conn.weak_handle());
-        entry.member.version = version.into();
+        entry.incoming = incoming;
+        if !version.is_empty() {
+            entry.member.version = version.into();
+        }
         entry.retry = FIRST_RETRY;
         self.changed.notify_waiters();
         Ok(())
@@ -636,25 +958,19 @@ impl Members {
                     gate.pause();
                 }
             }
-            let stored = members
-                .entries()
-                .get(&id)
-                .map(|entry| (entry.member.name.clone(), entry.pending));
-            let Some((name, pending)) = stored else {
+            // This path only rolls back pending or outgoing admission. Committed
+            // membership is revoked by signing a tombstone through leave().
+            if changes
+                .history
+                .as_ref()
+                .map(History::replay)
+                .transpose()?
+                .is_some_and(|view| view.members.contains_key(&id))
+            {
                 return Ok(None);
-            };
-            if pending {
-                changes.invites.clear_pending(Some(id), None)?;
             }
-            let file = members.dir.join(&name).with_extension("toml");
-            match fs::remove_file(file) {
-                Ok(()) => {
-                    if let Ok(dir) = fs::File::open(&members.dir) {
-                        let _ = dir.sync_all();
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => return Err(unavailable("could not remove Machine membership")),
+            if members.is_pending(id) {
+                changes.invites.clear_pending(Some(id), None)?;
             }
             let removed = members
                 .entries()
@@ -664,6 +980,18 @@ impl Members {
             Ok(removed)
         })
         .await
+    }
+}
+
+impl Member {
+    fn into_joined(mut self, legacy: bool) -> Body {
+        self.address.direct_addrs.truncate(8);
+        Body::Joined {
+            address: self.address,
+            name: self.name,
+            version: self.version,
+            legacy,
+        }
     }
 }
 

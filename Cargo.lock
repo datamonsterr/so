@@ -4676,6 +4676,7 @@ dependencies = [
 name = "so-testkit"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "data-encoding",
  "serde_json",
  "so-core",

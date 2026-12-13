@@ -17,6 +17,7 @@ mod mesh;
 #[cfg(target_os = "linux")]
 pub use mesh::{
     MeshHarness, MeshMachine, assert_mesh_secrets_private, assert_mesh_secrets_private_all,
+    insert_mesh_run,
 };
 
 pub const CLAUDE_TRANSCRIPT: &str =
