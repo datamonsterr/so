@@ -95,8 +95,13 @@ async fn live_assistant_deltas_are_persisted_and_subscribed_before_reconcile() {
     let frames = [
         json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"msg-stream-4"}}}),
         json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"live "}}}),
-        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"text"}}}),
-        json!({"type":"assistant","message":{"id":"msg-stream-4","content":[{"type":"text","text":format!("live text{}", "x".repeat(400))}]}}),
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Bearer token-secret-1234567890 tail "}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"sk-or-v1-abcdefgh123456"}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tool-native-1","name":"Bash","input":{"command":"Bearer token-secret-1234567890"}}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":r#"{"arg":"sk-or-v1-abcdefgh123456"}"#}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_stop","index":1}}),
+        json!({"type":"assistant","message":{"id":"msg-stream-4","content":[{"type":"text","text":format!("live Bearer [REDACTED] tail [REDACTED]partial{}", "x".repeat(400))}]}}),
     ];
     let steps: Vec<_> = frames
         .into_iter()
@@ -130,7 +135,8 @@ async fn live_assistant_deltas_are_persisted_and_subscribed_before_reconcile() {
         .copied()
         .filter(|e| e.data["item_id"] == "msg-stream-4")
         .collect();
-    assert_eq!(delta.len(), 2);
+    assert!(delta.len() >= 2);
+    assert!(delta.iter().any(|e| e.data["text"] == "live "));
     let reconcile = received
         .iter()
         .position(|e| {
@@ -148,14 +154,43 @@ async fn live_assistant_deltas_are_persisted_and_subscribed_before_reconcile() {
         .iter()
         .map(|e| e.data["text"].as_str().unwrap())
         .collect::<String>();
-    assert_eq!(streamed, "live text");
-    let final_text = received[reconcile].data["text"].as_str().unwrap();
-    assert_eq!(final_text, format!("live text{}", "x".repeat(400)));
-    let replay = format!("{streamed}{}", &final_text[streamed.len()..]);
-    assert_eq!(
-        replay, final_text,
-        "replace reconciliation must not duplicate the streamed prefix"
+    assert!(
+        streamed.starts_with("live "),
+        "safe prefix is visible before completion"
     );
+    assert!(!streamed.contains("token-secret-1234567890"));
+    assert!(!streamed.contains("sk-or-v1-abcdefgh123456"));
+    let final_text = received[reconcile].data["text"].as_str().unwrap();
+    assert_eq!(
+        final_text,
+        format!(
+            "live Bearer [REDACTED] tail [REDACTED]partial{}",
+            "x".repeat(400)
+        )
+    );
+    let mut replayed = String::new();
+    for event in &received {
+        match event.event_type {
+            EventType::AssistantDelta if event.data["item_id"] == "msg-stream-4" => {
+                replayed.push_str(event.data["text"].as_str().unwrap())
+            }
+            EventType::AssistantMessage if event.data["item_id"] == "msg-stream-4" => {
+                replayed = event.data["text"].as_str().unwrap().to_owned()
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(replayed, final_text);
+    assert!(!final_text.contains("token-secret-1234567890"));
+    assert!(
+        received
+            .iter()
+            .any(|e| e.event_type == EventType::ToolCallDelta
+                && e.data["item_id"] == "tool-native-1")
+    );
+    assert!(received.iter().any(
+        |e| e.event_type == EventType::ToolCallFinished && e.data["item_id"] == "tool-native-1"
+    ));
     let session = received[0].session_id.clone();
     h.state().runs.emit(&session, Some(&run.run_id), EventType::ToolCallDelta, json!({"turn_id":"t","item_id":"tool-secret-check","name":"shell","content":{"command":"Bearer token-secret-1234567890"}})).await;
     let tool = loop {
@@ -168,6 +203,27 @@ async fn live_assistant_deltas_are_persisted_and_subscribed_before_reconcile() {
         }
     };
     assert_eq!(tool.event.data["content"]["command"], "Bearer [REDACTED]");
+    let rows = h
+        .state()
+        .store
+        .list_events_by_run(&run.run_id, 1000)
+        .unwrap();
+    for event in rows.iter().filter(|e| {
+        matches!(
+            e.event_type,
+            EventType::AssistantDelta | EventType::AssistantMessage | EventType::ToolCallDelta
+        )
+    }) {
+        let serialized = event.data.to_string();
+        assert!(
+            !serialized.contains("token-secret-1234567890"),
+            "stored event leaked bearer: {serialized}"
+        );
+        assert!(
+            !serialized.contains("sk-or-v1-abcdefgh123456"),
+            "stored event leaked provider key: {serialized}"
+        );
+    }
     h.shutdown().await;
 }
 
