@@ -294,3 +294,26 @@ fn holder_unverifiable_mesh_definition_fails_closed_but_standalone_launches() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn removing_and_readding_does_not_take_over_an_offline_holder() {
+    let mut mesh = start();
+    let [a, b] = mesh.machines.as_mut_slice() else {
+        unreachable!()
+    };
+    join(a, b);
+    add(a, ACCOUNT);
+    within_two_seconds(|| row(b, ACCOUNT).is_some());
+    a.stop();
+    cli(b, &["account", "remove", ACCOUNT, "--yes"]);
+
+    let output = b
+        .command()
+        .env("PATH", path(b))
+        .args(["account", "add", "codex", "--name", ACCOUNT])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("holder"));
+    assert!(row(b, ACCOUNT).is_none());
+}
