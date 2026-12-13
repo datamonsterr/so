@@ -139,9 +139,22 @@ pub(crate) struct RunRt {
     pub asks: u32,
 }
 
+use crate::services::system_one_keys::ManagedKey;
+
+struct LiveRouter {
+    router: so_core::config::Router,
+    key: Option<Arc<ManagedKey>>,
+}
+
+pub(crate) struct RoutingConfig {
+    pub(crate) config: Config,
+    _key: Option<Arc<ManagedKey>>,
+}
+
 struct Inner {
     store: Store,
     config: Config,
+    live_router: Mutex<LiveRouter>,
     paths: Paths,
     host: Option<HostEnv>,
     socket_path: PathBuf,
@@ -254,6 +267,10 @@ impl RunManager {
         let notifications = Notifications::new(&config.notifications.on);
         let inner = Arc::new(Inner {
             store,
+            live_router: Mutex::new(LiveRouter {
+                key: ManagedKey::capture(&paths, config.router.system_one.as_ref()),
+                router: config.router.clone(),
+            }),
             config,
             decisions,
             paths,
@@ -297,6 +314,33 @@ impl RunManager {
         reconcile::spawn_resumer(&inner, resume_rx);
         failover::spawn_failover(&inner, failover_rx);
         Self { inner }
+    }
+
+    pub(crate) fn routing_config(&self) -> RoutingConfig {
+        let live = lock(&self.inner.live_router);
+        let mut config = self.inner.config.clone();
+        config.router = live.router.clone();
+        RoutingConfig {
+            config,
+            _key: live.key.clone(),
+        }
+    }
+
+    pub(crate) fn update_router(&self, update: impl FnOnce(&mut so_core::config::Router)) {
+        let mut live = lock(&self.inner.live_router);
+        let old_file = live
+            .router
+            .system_one
+            .as_ref()
+            .and_then(|settings| settings.key_file.clone());
+        update(&mut live.router);
+        let new_settings = live.router.system_one.as_ref();
+        if old_file.as_deref() != new_settings.and_then(|settings| settings.key_file.as_deref()) {
+            let replacement = ManagedKey::capture(&self.inner.paths, new_settings);
+            if let Some(old) = std::mem::replace(&mut live.key, replacement) {
+                old.retire();
+            }
+        }
     }
 
     /// Starts sending notifications to the sinks the config asks for (Discord, desktop).

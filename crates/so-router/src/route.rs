@@ -82,12 +82,19 @@ pub struct RouteOutcome {
 /// SHA-256 over levels (which hold the models), policy and instruction: changes when routing
 /// behaviour would.
 pub fn config_fingerprint(config: &Config) -> String {
-    let v = json!({
+    let mut v = json!({
         "policy": config.router.policy,
         "instruction": config.router.instruction,
         "levels": config.router.levels,
         "reserved_accounts": config.orchestrator.reserved_accounts,
     });
+    if let Some(config) = &config.router.system_one {
+        v["system_one"] = json!({
+            "provider": config.provider,
+            "model": config.model,
+            "account_id": config.account_id,
+        });
+    }
     let digest = Sha256::digest(serde_json::to_vec(&v).unwrap_or_default());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -391,6 +398,89 @@ pub async fn route_with_decider(
         return Ok(done(rated, None));
     }
     let router = &ctx.config.router;
+    let request = DeciderRequest {
+        task: &params.prompt,
+        routing_instruction: &router.instruction,
+        agent: &agent,
+        ask_task_family: router.asks_task_family(),
+    };
+    if let (DeciderMode::Configured, Some(config)) = (mode, &router.system_one) {
+        let env = ctx.env;
+        let credential_config = config.clone();
+        let key = tokio::task::spawn_blocking(move || {
+            crate::system_one::resolve_key(&credential_config, env)
+        })
+        .await
+        .ok()
+        .flatten();
+        let models = JevModels {
+            backend: config.provider.backend(),
+            primary: config.model.clone(),
+            primary_source: so_core::config::ModelSource::Config,
+            fallback: None,
+            fallback_source: so_core::config::ModelSource::Default,
+        };
+        let (timeout, on_unreachable) = match config.provider.backend() {
+            Decider::Clef => (router.clef.timeout, router.clef.on_unreachable),
+            Decider::Jev => (router.jev.timeout, router.jev.on_unreachable),
+        };
+        let mut policy = router.policy.clone();
+        if config.provider == so_core::config::SystemOneProvider::Cloudflare
+            && let Some(confidence) = router.clef.min_confidence
+        {
+            policy.min_confidence = confidence;
+        }
+        let failure = if let Some(key) = key {
+            // The cache identity includes the provider and the versioned credential reference.
+            let identity = format!(
+                "system-one:{}:{}",
+                config.endpoint(),
+                config.key_file.as_deref().unwrap_or_default(),
+            );
+            match rate_decider(
+                ctx.cache,
+                models.backend,
+                &identity,
+                &models,
+                &policy,
+                &request,
+                crate::system_one::decide(
+                    ctx.http,
+                    config,
+                    &policy,
+                    timeout.as_duration(),
+                    &key,
+                    &request,
+                ),
+            )
+            .await
+            {
+                Ok(mut rated) => {
+                    rated.source = match config.provider {
+                        so_core::config::SystemOneProvider::OpenRouter => RouteSource::OpenRouter,
+                        so_core::config::SystemOneProvider::Cloudflare => RouteSource::Clef,
+                        so_core::config::SystemOneProvider::TypeSafe => RouteSource::Jev,
+                    };
+                    return Ok(done(rated, None));
+                }
+                Err(failure) => failure,
+            }
+        } else {
+            DeciderFailure::new(format!(
+                "{} credentials unavailable.",
+                config.provider.as_str()
+            ))
+        };
+        if failure.unreachable && on_unreachable == OnUnreachable::Error {
+            return Err(RouterError::DeciderUnreachable(failure.reason));
+        }
+        let reason = failure.reason.clone();
+        let rated = Rated {
+            decider_models: Some(models),
+            ..heuristic_rated(Some(reason.clone()), Some(&failure))
+        };
+        return Ok(done(rated, Some(reason)));
+    }
     let backend = match mode {
         DeciderMode::Configured => router
             .resolve_decider(ctx.env)
@@ -403,12 +493,6 @@ pub async fn route_with_decider(
                 Some(reason),
             ));
         }
-    };
-    let request = DeciderRequest {
-        task: &params.prompt,
-        routing_instruction: &router.instruction,
-        agent: &agent,
-        ask_task_family: router.asks_task_family(),
     };
 
     let env = ctx.env;
@@ -560,7 +644,7 @@ fn decider_rated(d: DeciderDecision, models: JevModels, backend: Decider, cached
             Decider::Jev => RouteSource::Jev,
         },
         note: d.fallback_reason,
-        confidence: Some(d.validated.confidence),
+        confidence: d.validated.confidence,
         probabilities: d.validated.probabilities,
         task_family: d.validated.task_family,
         task_family_probabilities: d.validated.task_family_probabilities,
@@ -667,22 +751,34 @@ fn finish(
     let c = rated.complexity;
     let id = cand.choice.id();
     let rationale = match (rated.source, &rated.note, rated.confidence) {
-        (source @ (RouteSource::Jev | RouteSource::Clef), note, conf) => {
-            let name = if source == RouteSource::Clef {
-                "Clef"
-            } else {
-                "Jev"
+        (RouteSource::Jev | RouteSource::Clef | RouteSource::OpenRouter, note, conf) => {
+            let name = match rated.source {
+                RouteSource::Clef
+                    if rated
+                        .decider_model
+                        .as_deref()
+                        .is_some_and(|m| m.starts_with("clairic")) =>
+                {
+                    "Clairic"
+                }
+                RouteSource::Clef => "Clef",
+                RouteSource::OpenRouter => "OpenRouter",
+                _ => "Jev",
             };
             let family_info = rated
                 .task_family
                 .map_or(String::new(), |f| format!(", task family `{}`", f.as_str()));
-            let cached = if rated.cached { "cached, " } else { "" };
+            let details = match (conf, rated.cached) {
+                (Some(conf), true) => format!(" (cached, confidence {conf:.2}{family_info})"),
+                (Some(conf), false) => format!(" (confidence {conf:.2}{family_info})"),
+                (None, true) => " (cached)".to_owned(),
+                (None, false) => String::new(),
+            };
             let fallback = note.as_deref().map_or_else(String::new, |reason| {
                 format!(" {}.", reason.trim_end_matches('.'))
             });
             format!(
-                "{name} rated complexity {c:.1} ({cached}confidence {:.2}{family_info}); {level}; `{id}` chosen: {}; {account_note}.{fallback}",
-                conf.unwrap_or(0.0),
+                "{name} rated complexity {c:.1}{details}; {level}; `{id}` chosen: {}; {account_note}.{fallback}",
                 sel.why
             )
         }

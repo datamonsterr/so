@@ -19,6 +19,14 @@ pub struct Credentials {
 }
 
 impl Credentials {
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
     pub(crate) fn endpoint(&self, config: &Clef, model: &str) -> String {
         config
             .endpoint

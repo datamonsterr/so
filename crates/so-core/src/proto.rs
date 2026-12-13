@@ -108,6 +108,43 @@ pub const METHOD_DECIDER_GET: &str = "decider_get";
 pub const METHOD_DECIDER_SET: &str = "decider_set";
 /// Sends one live request to the decider (inspect connections only).
 pub const METHOD_DECIDER_TEST: &str = "decider_test";
+pub const METHOD_LEVELS_GET: &str = "levels_get";
+pub const METHOD_LEVELS_PUT: &str = "levels_put";
+pub const METHOD_SYSTEM_ONE_GET: &str = "system_one_get";
+pub const METHOD_SYSTEM_ONE_SET: &str = "system_one_set";
+pub const METHOD_SYSTEM_ONE_OPENROUTER_MODELS: &str = "system_one_openrouter_models";
+
+/// Updates one provider selection. A present API key is written to SO's private storage.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SystemOnePatch {
+    pub provider: Option<crate::config::SystemOneProvider>,
+    pub model: Option<String>,
+    pub account_id: Option<String>,
+    pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for SystemOnePatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SystemOnePatch([REDACTED])")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemOneView {
+    pub provider: crate::config::SystemOneProvider,
+    pub model: String,
+    pub account_id: Option<String>,
+    pub key_configured: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutLevelsParams {
+    pub levels: Vec<crate::config::Level>,
+    pub routing_instruction: String,
+}
+
 /// Lists accounts with the same details as the full harnesses view.
 pub const METHOD_ACCOUNT_LIST: &str = "account_list";
 pub const METHOD_ACCOUNT_ADD: &str = "account_add";
@@ -147,7 +184,12 @@ impl std::fmt::Debug for Request {
             .field("method", &self.method);
         if matches!(
             self.method.as_str(),
-            METHOD_HELLO | METHOD_MESH_JOIN | METHOD_MESH_ACCOUNT | METHOD_PEER_ACCOUNT_ACCEPT
+            METHOD_HELLO
+                | METHOD_MESH_JOIN
+                | METHOD_MESH_ACCOUNT
+                | METHOD_PEER_ACCOUNT_ACCEPT
+                | METHOD_SYSTEM_ONE_SET
+                | METHOD_DECIDER_SET
         ) {
             debug.field("params", &"[REDACTED]");
         } else {
@@ -515,6 +557,8 @@ pub struct RouteParams {
 pub enum RouteSource {
     Clef,
     Jev,
+    #[serde(rename = "openrouter")]
+    OpenRouter,
     Heuristic,
     Pinned,
 }
@@ -524,6 +568,7 @@ impl RouteSource {
         match self {
             Self::Clef => "clef",
             Self::Jev => "jev",
+            Self::OpenRouter => "openrouter",
             Self::Heuristic => "heuristic",
             Self::Pinned => "pinned",
         }

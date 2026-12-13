@@ -310,13 +310,15 @@ impl Supervisor {
         let lock = acquire_lock(&paths.config_dir, lock_wait).await?;
         let (store, operator_token_hash, http, notification_http) = {
             let paths = paths.clone();
+            let system_one = config.router.system_one.clone();
             tokio::task::spawn_blocking(move || -> Result<_> {
+                crate::services::system_one_keys::prune_after_restart(&paths, system_one.as_ref());
                 let hash = crate::operator_token::load_or_create_hash(&paths)?;
                 let store = Store::open(paths.state_db())?;
                 let http = reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
-                    .unwrap_or_default();
+                    .map_err(std::io::Error::other)?;
                 let notification_http = reqwest::Client::new();
                 Ok((store, hash, http, notification_http))
             })

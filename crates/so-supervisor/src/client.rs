@@ -17,8 +17,10 @@ use so_core::proto::{
     ListRunsResult, METHOD_ACCOUNT_ADD, METHOD_ACCOUNT_DISABLE, METHOD_ACCOUNT_ENABLE,
     METHOD_ACCOUNT_FLAG, METHOD_ACCOUNT_LIST, METHOD_ACCOUNT_LOGIN_CANCEL,
     METHOD_ACCOUNT_LOGIN_POLL, METHOD_ACCOUNT_LOGIN_START, METHOD_ACCOUNT_REMOVE, METHOD_HELLO,
-    METHOD_LIST_RUNS, METHOD_SUBSCRIBE, METHOD_UNSUBSCRIBE, Notification, Request, Response,
-    RpcError, SubscribeParams, SubscribeResult, UnsubscribeParams,
+    METHOD_LEVELS_GET, METHOD_LEVELS_PUT, METHOD_LIST_RUNS, METHOD_SUBSCRIBE,
+    METHOD_SYSTEM_ONE_GET, METHOD_SYSTEM_ONE_SET, METHOD_UNSUBSCRIBE, Notification,
+    PutLevelsParams, Request, Response, RpcError, SubscribeParams, SubscribeResult, SystemOnePatch,
+    SystemOneView, UnsubscribeParams,
 };
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
@@ -587,6 +589,36 @@ impl SupervisorClient {
             },
         )
         .await
+    }
+
+    pub async fn system_one_get(&self) -> Result<SystemOneView, ClientError> {
+        self.call(METHOD_SYSTEM_ONE_GET, EmptyParams {}).await
+    }
+
+    pub async fn system_one_set(
+        &self,
+        patch: SystemOnePatch,
+    ) -> Result<SystemOneView, ClientError> {
+        self.call(METHOD_SYSTEM_ONE_SET, patch).await
+    }
+
+    pub async fn system_one_openrouter_models(&self) -> Result<Vec<String>, ClientError> {
+        self.call(
+            so_core::proto::METHOD_SYSTEM_ONE_OPENROUTER_MODELS,
+            EmptyParams {},
+        )
+        .await
+    }
+
+    pub async fn levels_get(&self) -> Result<crate::services::config::LevelsSnapshot, ClientError> {
+        self.call(METHOD_LEVELS_GET, EmptyParams {}).await
+    }
+
+    pub async fn levels_put(
+        &self,
+        params: PutLevelsParams,
+    ) -> Result<crate::services::config::LevelsSnapshot, ClientError> {
+        self.call(METHOD_LEVELS_PUT, params).await
     }
 
     pub async fn account_list(&self) -> Result<AccountsListResult, ClientError> {

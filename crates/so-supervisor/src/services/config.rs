@@ -21,7 +21,7 @@ pub struct ConfigSnapshot {
 }
 
 /// Snapshot of router levels and instruction from `config.toml`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LevelsSnapshot {
     pub levels: Vec<Level>,
     pub routing_instruction: String,
@@ -54,7 +54,7 @@ fn toml_text(key: &str, v: &Value) -> Result<String, RpcError> {
 /// Loads `config.toml` from disk and compares it to the live supervisor config.
 pub fn get_config(state: &SupervisorState) -> Result<ConfigSnapshot, RpcError> {
     let disk = Config::load(&state.paths).map_err(core_err)?;
-    let restart_required = disk != state.config;
+    let restart_required = disk != state.runs.routing_config().config;
     let ui_token_set = disk.ui.token.is_some();
     let decider_key = process_key_view(&disk.router.jev);
     let mut config = disk;
@@ -104,7 +104,7 @@ pub fn patch_config(state: &SupervisorState, body: Value) -> Result<ConfigSnapsh
 pub fn get_levels(state: &SupervisorState) -> Result<LevelsSnapshot, RpcError> {
     let disk = Config::load(&state.paths).map_err(core_err)?;
     Ok(LevelsSnapshot {
-        restart_required: disk != state.config,
+        restart_required: disk != state.runs.routing_config().config,
         levels: disk.router.levels,
         routing_instruction: disk.router.instruction,
     })
@@ -131,7 +131,7 @@ pub fn put_levels(
         })?
         .to_string();
     let instruction = toml::Value::String(routing_instruction).to_string();
-    Config::set_many_in_file(
+    let disk = Config::set_many_in_file(
         &state.paths,
         &[
             ("router.levels", levels_toml.as_str()),
@@ -139,6 +139,10 @@ pub fn put_levels(
         ],
     )
     .map_err(core_err)?;
+    state.runs.update_router(|router| {
+        router.levels = disk.router.levels;
+        router.instruction = disk.router.instruction;
+    });
     crate::services::agents::refresh_skill(state);
     get_levels(state)
 }
