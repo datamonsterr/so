@@ -133,7 +133,8 @@ pub(super) struct AccountState {
     pub fields: BTreeMap<(&'static str, String), (Order, AccountField)>,
     removed: Option<Order>,
     definitions: BTreeMap<EndpointId, (Order, Definition)>,
-    holders: Vec<(Order, EndpointId)>,
+    /// Every claim as `(order, endpoint, epoch)`.
+    holders: Vec<(Order, EndpointId, u64)>,
 }
 
 impl AccountState {
@@ -164,8 +165,8 @@ impl AccountState {
         self.removed = self.removed.max(Some(order));
     }
 
-    pub fn claim(&mut self, order: Order, endpoint: EndpointId) {
-        self.holders.push((order, endpoint));
+    pub fn claim(&mut self, order: Order, endpoint: EndpointId, epoch: u64) {
+        self.holders.push((order, endpoint, epoch));
     }
 
     /// Resolves the winning creation as a unit, then applies later live edits per field.
@@ -173,7 +174,7 @@ impl AccountState {
         self.fields
             .retain(|_, (order, _)| Some(*order) > self.removed);
         let Some((created, definition)) = self
-            .holder()
+            .creator()
             .and_then(|holder| self.definitions.get(&holder))
             .filter(|(created, _)| Some(*created) > self.removed)
         else {
@@ -194,15 +195,43 @@ impl AccountState {
     pub fn claimed_by(&self, author: EndpointId) -> bool {
         self.holders
             .iter()
-            .any(|(order, endpoint)| *endpoint == author && Some(*order) > self.removed)
+            .any(|(order, endpoint, _)| *endpoint == author && Some(*order) > self.removed)
+    }
+
+    /// The first epoch-1 claimant in replay order. Its complete definition creates the
+    /// account, however often the Holder moves later.
+    fn creator(&self) -> Option<EndpointId> {
+        self.holders
+            .iter()
+            .filter(|(order, _, epoch)| *epoch == 1 && Some(*order) > self.removed)
+            .map(|(order, id, _)| (*order, *id))
+            .min()
+            .map(|(_, id)| id)
+    }
+
+    /// The Holder and its epoch: the highest epoch wins, and equal epochs go to the claim
+    /// first in replay order. A claim with a lower epoch can never win, whenever it arrives.
+    pub fn holder_claim(&self) -> Option<(EndpointId, u64)> {
+        self.holders
+            .iter()
+            .filter(|(order, _, _)| Some(*order) > self.removed)
+            .map(|(order, id, epoch)| (std::cmp::Reverse(*epoch), *order, *id))
+            .min()
+            .map(|(epoch, _, id)| (id, epoch.0))
+    }
+
+    /// The Machine that wrote the winning claim.
+    pub fn holder_author(&self) -> Option<EndpointId> {
+        self.holders
+            .iter()
+            .filter(|(order, _, _)| Some(*order) > self.removed)
+            .map(|(order, _, epoch)| (std::cmp::Reverse(*epoch), *order))
+            .min()
+            .map(|(_, order)| order.1)
     }
 
     pub fn holder(&self) -> Option<EndpointId> {
-        self.holders
-            .iter()
-            .filter(|(order, _)| Some(*order) > self.removed)
-            .min()
-            .map(|(_, id)| *id)
+        self.holder_claim().map(|(id, _)| id)
     }
 
     pub fn harness(&self) -> Option<Harness> {

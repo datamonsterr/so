@@ -128,6 +128,11 @@ fn harness_vars(account: &AccountFile, host: &HostEnv, home: &Path) -> Vec<(Stri
 
 /// A standalone account can launch locally. A Mesh account needs its local Holder marker.
 pub fn require_holder(account: &AccountFile) -> Result<()> {
+    if account.mesh_moving == Some(true) {
+        return Err(AccountsError::MoveInProgress {
+            name: account.name.clone(),
+        });
+    }
     if let Some(holder) = &account.holder
         && !account.held_locally()
     {
@@ -346,5 +351,22 @@ mod holder_tests {
             require_holder(&account).unwrap_err().to_string(),
             "account codex-acc3 is held by a; run: so account move codex-acc3 b",
         );
+    }
+
+    #[test]
+    fn a_move_in_progress_blocks_launches_even_for_the_holder() {
+        let mut account =
+            AccountFile::new("codex-acc3", Harness::Codex, "~/.codex-acc3", "codex").unwrap();
+        account.holder = Some("a".into());
+        account.held_here = Some(true);
+        account.mesh_moving = Some(true);
+        assert!(
+            require_holder(&account)
+                .unwrap_err()
+                .to_string()
+                .contains("being moved")
+        );
+        account.mesh_moving = None;
+        assert!(require_holder(&account).is_ok());
     }
 }

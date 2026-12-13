@@ -37,6 +37,14 @@ pub const METHOD_MESH_INVITE: &str = "mesh_invite";
 pub const METHOD_MESH_JOIN: &str = "mesh_join";
 pub const METHOD_MESH_MACHINES: &str = "mesh_machines";
 pub const METHOD_MESH_ACCOUNT: &str = "mesh_account";
+/// Moves an account's login to another Machine (Operator connections only, SPEC 22.5).
+pub const METHOD_MESH_ACCOUNT_MOVE: &str = "mesh_account_move";
+/// Peer call: asks an account's Holder to hand it to a target Machine.
+pub const METHOD_PEER_ACCOUNT_RELEASE: &str = "account_release";
+/// Peer call: the Holder sends the auth files. The only place their bytes travel.
+pub const METHOD_PEER_ACCOUNT_ACCEPT: &str = "account_accept";
+/// Peer call: the Holder tells the target to drop a copy after a move failed.
+pub const METHOD_PEER_ACCOUNT_ABORT: &str = "account_abort";
 pub const METHOD_MESH_DISCONNECT: &str = "mesh_disconnect";
 pub const METHOD_STATUS: &str = "status";
 pub const METHOD_ROUTE: &str = "route";
@@ -117,7 +125,7 @@ impl std::fmt::Debug for Request {
             .field("method", &self.method);
         if matches!(
             self.method.as_str(),
-            METHOD_HELLO | METHOD_MESH_JOIN | METHOD_MESH_ACCOUNT
+            METHOD_HELLO | METHOD_MESH_JOIN | METHOD_MESH_ACCOUNT | METHOD_PEER_ACCOUNT_ACCEPT
         ) {
             debug.field("params", &"[REDACTED]");
         } else {
@@ -182,6 +190,26 @@ pub struct MeshAccountResult {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// `so account move <name> <machine> [--force]`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshAccountMove {
+    pub name: String,
+    pub machine: String,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MeshAccountMoveResult {
+    pub name: String,
+    pub machine: String,
+    pub holder_epoch: u64,
+    /// The Holder could not be asked: the target has no login and needs `so account login`.
+    pub forced: bool,
+    pub login_required: bool,
 }
 
 /// Returns whether `target` has the syntax of a Mesh Invite code (`<digit>-<word>-<word>`).

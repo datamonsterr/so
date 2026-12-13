@@ -33,6 +33,11 @@ pub enum AccountsError {
         holder: String,
         local: String,
     },
+    #[error("account {name} is being moved to another Machine; try again when the move ends")]
+    MoveInProgress { name: String },
+    /// A fixed reason: the message never carries file names or contents.
+    #[error("auth files: {0}")]
+    AuthFiles(&'static str),
     #[error("account `{0}` not found")]
     NotFound(String),
     #[error("credential home {0} does not exist")]

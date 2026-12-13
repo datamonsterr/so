@@ -219,6 +219,18 @@ pub enum AccountCmd {
     Flag(AccountFlag),
     /// Check or apply context tools (tokimi and OtherSkill) for an account
     Tools(AccountTools),
+    /// Move an account's login to another Machine
+    Move(AccountMove),
+}
+
+#[derive(Args, Debug)]
+pub struct AccountMove {
+    pub name: String,
+    /// The Machine that becomes the Holder
+    pub machine: String,
+    /// The Holder is unreachable: take the account without its login, which is discarded
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Args, Debug)]

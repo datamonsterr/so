@@ -45,12 +45,15 @@ pub struct LoginCommand {
 pub(crate) fn account_err(e: AccountsError) -> RpcError {
     match e {
         AccountsError::NotFound(_) => RpcError::new(NOT_FOUND, e.to_string()),
-        AccountsError::AlreadyExists(_) => RpcError::new(CAP_EXCEEDED, e.to_string()),
+        AccountsError::AlreadyExists(_) | AccountsError::MoveInProgress { .. } => {
+            RpcError::new(CAP_EXCEEDED, e.to_string())
+        }
         AccountsError::Core(c) => core_err(c),
         AccountsError::Io { path, source } => io_err(&path, &source),
         AccountsError::AgyMultiAccountUnsupported(_)
         | AccountsError::AgySecondAccount { .. }
         | AccountsError::HeldElsewhere { .. }
+        | AccountsError::AuthFiles(_)
         | AccountsError::BinaryNotFound(_)
         | AccountsError::HomeMissing(_)
         | AccountsError::InvalidName(_)

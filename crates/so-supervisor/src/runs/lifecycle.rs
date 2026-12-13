@@ -310,6 +310,18 @@ impl RunManager {
         row: &RunRow,
         spec: LaunchSpec,
     ) -> Result<RunHandle, LaunchFail> {
+        // The account was read before this run claimed its slot. A Mesh move or fence may
+        // have changed it since: read it again right before the spawn (SPEC 22.5).
+        let file = self.inner.paths.account_file(&spec.account.name);
+        let fresh = self
+            .blocking(move || so_core::AccountFile::load(&file).ok())
+            .await
+            .map_err(|e| LaunchFail::other(e.message))?;
+        if let Some(fresh) = fresh {
+            so_accounts::env::require_holder(&fresh).map_err(|e| {
+                LaunchFail::other(format!("cannot launch account {}: {e}", fresh.name))
+            })?;
+        }
         let driver = AnyDriver::for_harness(row.harness, self.inner.driver_cfg)
             .map_err(|e| LaunchFail::other(e.to_string()))?;
         let limit = self.launch_timeout();

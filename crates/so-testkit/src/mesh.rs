@@ -158,6 +158,22 @@ pub fn insert_mesh_run(paths: &Paths, id: &str, state: so_core::RunState) {
         .unwrap();
 }
 
+/// Inserts a run of `account` in `state`, so the account counts as in use.
+#[allow(clippy::unwrap_used)]
+pub fn insert_mesh_account_run(paths: &Paths, id: &str, account: &str, state: so_core::RunState) {
+    insert_mesh_run(paths, id, state);
+    so_store::Store::open(paths.state_db())
+        .unwrap()
+        .patch_run(
+            id,
+            &so_store::RunPatch {
+                account: Some(Some(account.to_owned())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
 /// Starts isolated supervisors with real iroh endpoints restricted to loopback.
 pub struct MeshHarness {
     pub machines: Vec<MeshMachine>,
@@ -232,6 +248,7 @@ impl MeshMachine {
             .env("SO_MESH_LOOPBACK", "1")
             .env("SO_MESH_TEST_PEER_GATE", self.peer_gate())
             .env("SO_MESH_TEST_CLOCK", self.clock_file())
+            .env("SO_MESH_TEST_MOVE_FAULT", self.move_fault())
             .env("SO_MESH_TEST_FAST_STATUS", "1")
             .env("SO_MESH_TEST_DISCOVERY", self.discovery_dir())
             .env("SO_LOG", "debug")
@@ -249,6 +266,11 @@ impl MeshMachine {
 
     pub fn peer_gate(&self) -> PathBuf {
         self.dir.join("peer-gate")
+    }
+
+    /// A file naming a fault (`mid_transfer` or `after_install`) for the next account move.
+    pub fn move_fault(&self) -> PathBuf {
+        self.dir.join("move-fault")
     }
 
     pub fn clock_file(&self) -> PathBuf {

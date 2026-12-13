@@ -6,7 +6,10 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use so_core::config::valid_machine_name;
-use so_core::proto::{JSONRPC, Request, Response, RpcError};
+use so_core::proto::{
+    JSONRPC, METHOD_PEER_ACCOUNT_ABORT, METHOD_PEER_ACCOUNT_ACCEPT, METHOD_PEER_ACCOUNT_RELEASE,
+    Request, Response, RpcError,
+};
 use tokio::io::BufReader;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -526,6 +529,13 @@ async fn serve_call(
     }
     if request.jsonrpc != JSONRPC {
         let _ = wire.reply(id, Err(invalid("invalid Peer request"))).await;
+        return;
+    }
+    if matches!(
+        request.method.as_str(),
+        METHOD_PEER_ACCOUNT_RELEASE | METHOD_PEER_ACCOUNT_ACCEPT | METHOD_PEER_ACCOUNT_ABORT
+    ) {
+        mesh.serve_account_move(state, conn, wire, request).await;
         return;
     }
     if matches!(request.method.as_str(), DIGEST | SYNC | MIGRATE) {
