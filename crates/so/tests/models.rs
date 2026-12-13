@@ -62,7 +62,7 @@ fn models_list_shows_levels_in_table_and_json() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|r| r["harness"] == "codex" && r["model"] == "gpt-6.1-sol")
+        .find(|r| r["harness"] == "codex" && r["model"] == "gpt-6.3-astra")
         .unwrap();
     assert_eq!(
         model["levels"],

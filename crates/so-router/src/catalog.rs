@@ -879,21 +879,30 @@ mod tests {
     fn default_catalog_parses_and_covers_fixtures() {
         let c = Catalog::default_catalog();
         assert!(c.model_count() > 50);
-        assert_eq!(c.pool_for(Harness::Agy, "gemini-3.8-flash-low"), "gemini");
-        assert_eq!(c.pool_for(Harness::Agy, "claude-sonnet-4-6"), "claude");
+        assert_eq!(c.pool_for(Harness::Agy, "gemini-4-hydrogen-low"), "gemini");
+        assert_eq!(c.pool_for(Harness::Agy, "claude-sonnet-5-5-high"), "claude");
         assert_eq!(c.pool_for(Harness::Codex, "gpt-6.1-sol"), "default");
         assert_eq!(
             c.cost(Harness::Opencode, "opencode/deepseek-v4.1-flash-free"),
             Cost::Free
         );
         assert_eq!(c.tier(Harness::Codex, "gpt-6.1-sol"), Tier::High);
-        for line in std::fs::read_to_string(format!("{FX}/agy/models.txt"))
-            .unwrap()
-            .lines()
-        {
-            if let Some((id, _)) = line.split_once('\t') {
-                assert!(c.contains(Harness::Agy, id), "{id}");
-            }
+        let ids =
+            parse_agy_models(&std::fs::read_to_string(format!("{FX}/agy/models.txt")).unwrap());
+        assert_eq!(
+            c.entries()
+                .iter()
+                .filter(|(h, _)| *h == Harness::Agy)
+                .count(),
+            ids.len()
+        );
+        for id in ids {
+            assert!(c.contains(Harness::Agy, &id), "{id}");
+        }
+        let astra = c.get(Harness::Codex, "gpt-6.3-astra").unwrap();
+        assert_eq!(astra.tier, Tier::High);
+        for effort in &astra.efforts {
+            assert!(Harness::Codex.effort_problem(effort).is_none(), "{effort}");
         }
     }
 
@@ -919,7 +928,7 @@ mod tests {
         // A saved catalog with only a custom entry still gains the shipped defaults.
         let loaded = Catalog::load(&paths).unwrap();
         assert!(loaded.contains(Harness::Codex, "m"));
-        assert!(loaded.contains(Harness::Agy, "gemini-3.8-flash-low"));
+        assert!(loaded.contains(Harness::Agy, "gemini-4-hydrogen-low"));
     }
 
     #[test]
@@ -929,7 +938,7 @@ mod tests {
         std::fs::write(
             paths.models_toml(),
             r#"[[agy.models]]
-id = "gemini-3.8-flash-low"
+id = "gemini-4-hydrogen-low"
 tier = "high"
 cost = "paid"
 pool = "gemini"
@@ -937,13 +946,13 @@ pool = "gemini"
         )
         .unwrap();
         let c = Catalog::load(&paths).unwrap();
-        let mine = c.get(Harness::Agy, "gemini-3.8-flash-low").unwrap();
+        let mine = c.get(Harness::Agy, "gemini-4-hydrogen-low").unwrap();
         assert_eq!((mine.tier, mine.cost), (Tier::High, Cost::Paid));
         // Present exactly once, and the rest of the defaults arrived.
         assert_eq!(
             c.entries()
                 .iter()
-                .filter(|(_, m)| m.id == "gemini-3.8-flash-low")
+                .filter(|(_, m)| m.id == "gemini-4-hydrogen-low")
                 .count(),
             1
         );
@@ -955,8 +964,8 @@ pool = "gemini"
     fn parses_collector_outputs() {
         let agy = std::fs::read_to_string(format!("{FX}/agy/models.txt")).unwrap();
         let ids = parse_agy_models(&agy);
-        assert_eq!(ids.len(), 6);
-        assert!(ids.contains(&"gpt-oss-120b-medium".to_string()));
+        assert_eq!(ids.len(), 20);
+        assert!(ids.contains(&"gemini-pro-orchestrator-neon".to_string()));
         let oc = std::fs::read_to_string(format!("{FX}/opencode/models.txt")).unwrap();
         let ids = parse_opencode_models(&oc);
         assert!(ids.contains(&"opencode/deepseek-v4.1-flash-free".to_string()));
@@ -984,7 +993,7 @@ pool = "gemini"
     #[test]
     fn reports_unknown_and_unused() {
         let cat = Catalog::default_catalog();
-        let choices: Vec<Choice> = ["agy/gemini-3.8-flash-low/low", "agy/no-such-model/low"]
+        let choices: Vec<Choice> = ["agy/gemini-4-hydrogen-low/low", "agy/no-such-model/low"]
             .iter()
             .map(|r| r.parse().unwrap())
             .collect();
@@ -993,7 +1002,7 @@ pool = "gemini"
         assert_eq!(unknown[0].choice, "agy/no-such-model/low");
         let unused = unassigned_models(&cat, &choices);
         assert_eq!(unused.len(), cat.model_count() - 1);
-        assert!(!unused.iter().any(|m| m.model == "gemini-3.8-flash-low"));
+        assert!(!unused.iter().any(|m| m.model == "gemini-4-hydrogen-low"));
     }
 
     #[test]

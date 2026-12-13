@@ -1,46 +1,147 @@
 # Default model catalog (SPEC 8.1). Discovery and validation only; it never edits the models listed on levels.
 
 [[agy.models]]
-id = "gemini-3.8-flash-high"
+id = "gemini-4-neon-high"
+tier = "high"
+cost = "included"
+efforts = ["high"]
+pool = "gemini"
+
+[[agy.models]]
+id = "gemini-4-neon-xhigh"
+tier = "high"
+cost = "included"
+efforts = ["xhigh"]
+pool = "gemini"
+
+[[agy.models]]
+id = "gemini-4-neon-medium"
+tier = "high"
+cost = "included"
+efforts = ["medium"]
+pool = "gemini"
+
+[[agy.models]]
+id = "gemini-4-neon-low"
+tier = "high"
+cost = "included"
+efforts = ["low"]
+pool = "gemini"
+
+[[agy.models]]
+id = "gemini-4-carbon-medium"
+tier = "mid"
+cost = "included"
+efforts = ["medium"]
+pool = "gemini"
+
+[[agy.models]]
+id = "gemini-4-carbon-high"
+tier = "high"
+cost = "included"
+efforts = ["high"]
+pool = "gemini"
+
+[[agy.models]]
+id = "gemini-4-carbon-low"
+tier = "mid"
+cost = "included"
+efforts = ["low"]
+pool = "gemini"
+
+[[agy.models]]
+id = "gemini-4-hydrogen-high"
 tier = "mid"
 cost = "included"
 efforts = ["high"]
 pool = "gemini"
 
 [[agy.models]]
-id = "gemini-3.8-flash-medium"
+id = "gemini-4-hydrogen-xhigh"
+tier = "mid"
+cost = "included"
+efforts = ["xhigh"]
+pool = "gemini"
+
+[[agy.models]]
+id = "gemini-4-hydrogen-medium"
 tier = "fast"
 cost = "included"
 efforts = ["medium"]
 pool = "gemini"
 
 [[agy.models]]
-id = "gemini-3.8-flash-low"
+id = "gemini-4-hydrogen-low"
 tier = "fast"
 cost = "included"
 efforts = ["low"]
 pool = "gemini"
 
 [[agy.models]]
-id = "claude-sonnet-4-6"
+id = "gemini-pro-orchestrator-neon"
 tier = "high"
 cost = "included"
-efforts = ["thinking"]
+pool = "gemini"
+
+[[agy.models]]
+id = "gemini-pro-orchestrator"
+tier = "high"
+cost = "included"
+pool = "gemini"
+
+[[agy.models]]
+id = "gemini-pro-orchestrator-argon"
+tier = "high"
+cost = "included"
+pool = "gemini"
+
+[[agy.models]]
+id = "claude-opus-5-5-low"
+tier = "high"
+cost = "included"
+efforts = ["low"]
 pool = "claude"
 
 [[agy.models]]
-id = "claude-opus-4-6-thinking"
+id = "claude-opus-5-5-medium"
 tier = "high"
-cost = "included"
-efforts = ["thinking"]
-pool = "claude"
-
-[[agy.models]]
-id = "gpt-oss-120b-medium"
-tier = "mid"
 cost = "included"
 efforts = ["medium"]
 pool = "claude"
+
+[[agy.models]]
+id = "claude-opus-5-5-high"
+tier = "high"
+cost = "included"
+efforts = ["high"]
+pool = "claude"
+
+[[agy.models]]
+id = "claude-sonnet-5-5-low"
+tier = "high"
+cost = "included"
+efforts = ["low"]
+pool = "claude"
+
+[[agy.models]]
+id = "claude-sonnet-5-5-medium"
+tier = "high"
+cost = "included"
+efforts = ["medium"]
+pool = "claude"
+
+[[agy.models]]
+id = "claude-sonnet-5-5-high"
+tier = "high"
+cost = "included"
+efforts = ["high"]
+pool = "claude"
+
+[[codex.models]]
+id = "gpt-6.3-astra"
+tier = "high"
+cost = "included"
+efforts = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
 
 [[codex.models]]
 id = "gpt-6.1-sol"

@@ -143,9 +143,9 @@ fn route_eval_runs_locally_with_the_heuristic() {
     std::fs::write(
         &cases,
         concat!(
-            r#"{"id":"a","task":"SECRET-TEXT rename a variable","expected_choices":["agy/gemini-3.8-flash-low/low","agy/gemini-3.8-flash-medium/medium"]}"#,
+            r#"{"id":"a","task":"SECRET-TEXT rename a variable","expected_choices":["agy/gemini-4-hydrogen-low/low","agy/gemini-4-hydrogen-medium/medium"]}"#,
             "\n",
-            r#"{"id":"b","task":"Tìm file khai báo timeout","expected_choices":["agy/gemini-3.8-flash-medium/medium","agy/gemini-3.8-flash-low/low"]}"#,
+            r#"{"id":"b","task":"Tìm file khai báo timeout","expected_choices":["agy/gemini-4-hydrogen-medium/medium","agy/gemini-4-hydrogen-low/low"]}"#,
             "\n"
         ),
     )
@@ -204,11 +204,11 @@ fn route_eval_scores_complexity_against_expected_ranges() {
     std::fs::write(
         &cases,
         concat!(
-            r#"{"id":"a","task":"rename a variable","expected_choices":["agy/gemini-3.8-flash-low/low","agy/gemini-3.8-flash-medium/medium"],"expected_complexity":[0,37]}"#,
+            r#"{"id":"a","task":"rename a variable","expected_choices":["agy/gemini-4-hydrogen-low/low","agy/gemini-4-hydrogen-medium/medium"],"expected_complexity":[0,37]}"#,
             "\n",
-            r#"{"id":"b","task":"rename a variable","expected_choices":["agy/gemini-3.8-flash-low/low","agy/gemini-3.8-flash-medium/medium"],"expected_complexity":[88,100]}"#,
+            r#"{"id":"b","task":"rename a variable","expected_choices":["agy/gemini-4-hydrogen-low/low","agy/gemini-4-hydrogen-medium/medium"],"expected_complexity":[88,100]}"#,
             "\n",
-            r#"{"id":"c","task":"rename a variable","expected_choices":["agy/gemini-3.8-flash-low/low","agy/gemini-3.8-flash-medium/medium"]}"#,
+            r#"{"id":"c","task":"rename a variable","expected_choices":["agy/gemini-4-hydrogen-low/low","agy/gemini-4-hydrogen-medium/medium"]}"#,
             "\n"
         ),
     )
@@ -294,7 +294,7 @@ async fn route_eval_override_counts_only_clef_scores_as_live() {
     let cases = e.tmp.path().join("clef.jsonl");
     std::fs::write(
         &cases,
-        r#"{"id":"one","task":"fix a typo","expected_choices":["agy/gemini-3.8-flash-low/low"]}"#,
+        r#"{"id":"one","task":"fix a typo","expected_choices":["agy/gemini-4-hydrogen-low/low"]}"#,
     )
     .unwrap();
     let answer = serde_json::json!({
@@ -376,7 +376,7 @@ fn route_eval_require_live_fails_when_only_one_model_skips_the_decider() {
     let cases = e.tmp.path().join("single.jsonl");
     std::fs::write(
         &cases,
-        r#"{"id":"single","task":"fix a typo","expected_choices":["agy/gemini-3.8-flash-low/low"],"available_choice_ids":["agy/gemini-3.8-flash-low/low"]}"#,
+        r#"{"id":"single","task":"fix a typo","expected_choices":["agy/gemini-4-hydrogen-low/low"],"available_choice_ids":["agy/gemini-4-hydrogen-low/low"]}"#,
     )
     .unwrap();
     let out = e
@@ -428,7 +428,7 @@ fn models_list_json_uses_the_default_catalog() {
     assert!(arr.len() > 50);
     let m = arr
         .iter()
-        .find(|m| m["model"] == "claude-sonnet-4-6")
+        .find(|m| m["model"] == "claude-sonnet-5-5-high")
         .unwrap();
     assert_eq!(m["harness"], "agy");
     assert_eq!(m["pool"], "claude");
@@ -522,7 +522,7 @@ async fn route_model_pins_a_ref_and_explain_lists_the_accounts() {
         false,
         &[
             "--model",
-            "codex/gpt-6.1-sol/high",
+            "codex/gpt-6.3-astra/medium",
             "--explain",
             "rename a variable in one file",
         ],
@@ -534,7 +534,7 @@ async fn route_model_pins_a_ref_and_explain_lists_the_accounts() {
         "{}{text}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(text.starts_with("codex/gpt-6.1-sol/high"), "{text}");
+    assert!(text.starts_with("codex/gpt-6.3-astra/medium"), "{text}");
     assert!(text.contains("account:    codex-acc1"), "{text}");
     assert!(text.contains("accounts:   codex-acc1"), "{text}");
 }

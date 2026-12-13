@@ -63,7 +63,7 @@ name: pr-reviewer
 description: Reviews a PR diff for correctness bugs.
 harness: auto            # or codex | agy | opencode | claude
 accounts: [codex-acc2]   # optional allow-list
-model: gpt-6.1-sol
+model: gpt-6.3-astra
 effort: high
 tools: [Read, Grep, Bash]
 disallowedTools: [Write]
@@ -85,12 +85,12 @@ System prompt body…
 An agent file is an **agent profile**: the instructions, tools, skills and defaults for a kind of run. It is named by `spawn_agent(agent: "<name>")`. A profile is independent of the model. Any profile can run on any model, so you choose the model when you spawn:
 
 ```
-spawn_agent(agent: "worker", prompt: "Port the parser to the new API", model: "codex/gpt-6.1-sol/high")
+spawn_agent(agent: "worker", prompt: "Port the parser to the new API", model: "codex/gpt-6.3-astra/medium")
 ```
 
 The call's `model` overrides the profile's `model:` for that run. The router is not involved when the call names a harness and model; without them, it picks the model from the levels (see [routing](routing.md)).
 
-`model:` in an agent file takes a plain model name, or a model ref (`harness/model[/effort]`). A ref sets `harness`, `model` and `effort` together. A `harness:` in the same file that names another harness is an error, and so is an `effort:` that disagrees with the ref. For example, `model: agy/claude-sonnet-4-6/thinking` sets the agy harness, that model and the `thinking` effort.
+`model:` in an agent file takes a plain model name, or a model ref (`harness/model[/effort]`). A ref sets `harness`, `model` and `effort` together. A `harness:` in the same file that names another harness is an error, and so is an `effort:` that disagrees with the ref. For example, `model: agy/claude-sonnet-5-5-high/high` sets the agy harness, that model and the `high` effort.
 
 Profiles replace the old per-role setup. There is no role in config, in `route`, or in `spawn_agent`: the router sends the profile name to the decider as `agent`, and that name does not select a model.
 

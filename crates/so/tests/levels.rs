@@ -20,7 +20,7 @@ tier = "fast"
 name = "high"
 min = 50
 max = 100
-models = ["codex/gpt-6.1-sol/high", "agy/gemini-3.8-flash-medium", "codex/not-a-model/high"]
+models = ["codex/gpt-6.1-sol/high", "agy/gemini-4-hydrogen-medium", "codex/not-a-model/high"]
 "#;
 
 /// A config dir with an enabled codex account and a disabled agy account.
@@ -105,7 +105,7 @@ fn list_shows_models_in_order_with_state() {
         "{out}"
     );
     assert!(
-        high[1].contains("agy/gemini-3.8-flash-medium") && high[1].ends_with("off"),
+        high[1].contains("agy/gemini-4-hydrogen-medium") && high[1].ends_with("off"),
         "{out}"
     );
     assert!(high[2].ends_with("unknown"), "{out}");
@@ -204,13 +204,13 @@ fn add_with_models_and_validation() {
             "--model",
             "codex/gpt-6.1-sol/high",
             "--model",
-            "agy/gemini-3.8-flash-medium",
+            "agy/gemini-4-hydrogen-medium",
         ])
         .assert()
         .success();
     assert_eq!(
         refs(&e, "x"),
-        ["codex/gpt-6.1-sol/high", "agy/gemini-3.8-flash-medium"]
+        ["codex/gpt-6.1-sol/high", "agy/gemini-4-hydrogen-medium"]
     );
 }
 
@@ -304,7 +304,7 @@ fn remove_and_reset() {
 fn model_add_move_remove() {
     let e = env_with(TWO_LEVELS);
     let sol = "codex/gpt-6.1-sol/high";
-    let flash = "agy/gemini-3.8-flash-medium";
+    let flash = "agy/gemini-4-hydrogen-medium";
     let ghost = "codex/not-a-model/high";
 
     // A tier level gains a model; the tier note is printed.

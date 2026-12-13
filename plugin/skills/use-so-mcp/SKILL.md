@@ -30,7 +30,7 @@ Inspect setup with CLI: `so status`, `levels list`, `agent list`. Use `agent: "<
 | `wait_agent` | Batch active IDs (`runs: [ids]`), quiet mode `include_progress: false`, 30-min max (`timeout_ms: 1800000`). Returns on finish, question, escalation, review gate; call `get_run` only for missing detail or review. |
 | `send_message(run, text)` | Steer an active run or resume a finished run. `read_messages` reads unread messages. |
 | `fork_agent(run, prompt)` | Start a new run from a finished run's context. |
-| Escalation | Use a new `spawn_agent` with a `model` ref from a higher level, e.g. `codex/gpt-6.1-sol/high`; pick refs from `so levels list` (CLI) and include prior findings. |
+| Escalation | Use a new `spawn_agent` with a `model` ref from a higher level, e.g. `codex/gpt-6.3-astra/medium`; pick refs from `so levels list` (CLI) and include prior findings. |
 | `cancel_agent(run)` | Cancel the run and its subtree. |
 | `get_run(run, verbose: true)` | Full record; `diff: true` adds the patch (cut at 64 KiB). |
 | `accept_run` | Merge requires the original checkout on its original branch and both trees clean; conflicts leave the run at the gate. Without `merge`, returns branch and merge command. |

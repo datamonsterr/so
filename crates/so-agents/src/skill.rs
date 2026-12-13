@@ -346,7 +346,7 @@ const BODY: &str = r#"## Controls
 | `wait_agent` | Batch active IDs (`runs: [ids]`), quiet mode `include_progress: false`, 30-min max (`timeout_ms: 1800000`). Returns on finish, question, escalation, review gate; call `get_run` only for missing detail or review. |
 | `send_message(run, text)` | Steer an active run or resume a finished run. `read_messages` reads unread messages. |
 | `fork_agent(run, prompt)` | Start a new run from a finished run's context. |
-| Escalation | Use a new `spawn_agent` with a `model` ref from a higher level, e.g. `codex/gpt-6.1-sol/high`; pick refs from `so levels list` (CLI) and include prior findings. |
+| Escalation | Use a new `spawn_agent` with a `model` ref from a higher level, e.g. `codex/gpt-6.3-astra/medium`; pick refs from `so levels list` (CLI) and include prior findings. |
 | `cancel_agent(run)` | Cancel the run and its subtree. |
 | `get_run(run, verbose: true)` | Full record; `diff: true` adds the patch (cut at 64 KiB). |
 | `accept_run` | Merge requires the original checkout on its original branch and both trees clean; conflicts leave the run at the gate. Without `merge`, returns branch and merge command. |
@@ -472,15 +472,15 @@ Inspect `so levels list` and `so config get router.levels`. List model refs in p
 
 Task families (`code_implementation`, `code_review`, `debugging`, `documentation`, `research`, `planning`, `ui_design`, `other`): configure ordered preferred model refs per family under `[router.levels.families]` to specialize choices before falling back to level models.
 
-Capability suggestions: `codex/gpt-6.1-sol/high` (code implementation, debugging), `agy/claude-sonnet-4-6/thinking` (code review, research, planning), `agy/gemini-3.8-flash-high/high` (documentation, ui_design, other).
+Capability suggestions: `codex/gpt-6.3-astra/medium` (code implementation, debugging), `agy/claude-sonnet-5-5-high/high` (code review, research, planning), `agy/gemini-4-hydrogen-high/high` (documentation, ui_design, other).
 
 | Change | Command |
 |---|---|
-| Prefer a model | `so levels model add complex codex/gpt-6.1-sol/high --position 1` (use `levels model move` if already listed) |
-| Remove a model | `so levels model remove complex codex/gpt-6.1-sol/high` |
+| Prefer a model | `so levels model add complex codex/gpt-6.3-astra/medium --position 1` (use `levels model move` if already listed) |
+| Remove a model | `so levels model remove complex codex/gpt-6.3-astra/medium` |
 | Adjust a range | `so levels edit complex --min 63 --max 87` |
-| Set family preference | `so config set router.levels '[{name="high", min=63, max=100, models=["codex/gpt-6.1-sol/high", "agy/claude-sonnet-4-6/thinking"], families={code_review=["agy/claude-sonnet-4-6/thinking"]}}]'` |
-| Replace levels | `so config set router.levels '[{name="all", min=0, max=100, models=["codex/gpt-6.1-sol/high"]}]'` |
+| Set family preference | `so config set router.levels '[{name="high", min=63, max=100, models=["codex/gpt-6.3-astra/medium", "agy/claude-sonnet-5-5-high/high"], families={code_review=["agy/claude-sonnet-5-5-high/high"]}}]'` |
+| Replace levels | `so config set router.levels '[{name="all", min=0, max=100, models=["codex/gpt-6.3-astra/medium"]}]'` |
 | Edit routing | `so config edit` (the `[router]` settings in `config.toml`) |
 | Verify selection | `so route "Review parser correctness" --agent reviewer --explain` |
 
@@ -547,7 +547,7 @@ mod tests {
         let s = render_skill(
             &accounts,
             &[
-                level("low", 0, 37, &["agy/gemini-3.8-flash-low/low"]),
+                level("low", 0, 37, &["agy/gemini-4-hydrogen-low/low"]),
                 level("high", 63, 100, &["codex/gpt/high", "claude/opus"]),
                 level("empty", 38, 62, &[]),
             ],
@@ -558,7 +558,7 @@ mod tests {
         assert!(s.contains("- `codex-a`: codex, cap"));
         assert!(s.contains("(disabled)"));
         assert!(s.contains("## Levels\n\n"));
-        assert!(s.contains("- low (0-37): `agy/gemini-3.8-flash-low/low`\n"));
+        assert!(s.contains("- low (0-37): `agy/gemini-4-hydrogen-low/low`\n"));
         assert!(s.contains("- high (63-100): `codex/gpt/high`, `claude/opus`\n"));
         assert!(!s.contains("- empty"));
     }

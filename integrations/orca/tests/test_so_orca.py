@@ -79,8 +79,9 @@ else:
             {"name": "codex-worker", "harness": "codex", "signed_in": "yes", "enabled": True},
             {"name": "agy-2", "harness": "agy", "signed_in": "yes", "enabled": True}]}))
     elif args == ["levels", "list"]:
+        model = settings.get("codex_model", "gpt-6.3-astra")
         print(json.dumps({"levels": [{"models": [
-            {"harness": "codex", "model": "gpt-6.2-sol", "state": "on", "ref": "codex/gpt-6.2-sol/medium"},
+            {"harness": "codex", "model": model, "state": "on", "ref": f"codex/{model}/medium"},
             {"harness": settings.get("old_harness", "codex"),
              "model": settings.get("old_model", "gpt-6.1-sol"), "state": settings.get("old_route", "off"),
              "ref": settings.get("old_ref", "codex/gpt-6.1-sol/medium")}]}]}))
@@ -139,7 +140,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual((job / "launch.json").stat().st_mode & 0o777, 0o600)
         argv = self.launches()[0]["args"]
         self.assertEqual(argv[:12], ["agent", "launch", "--agent", "codex", "--worktree", "id:" + WORKTREE,
-                                     "--surface", "chat", "--model", "gpt-6.2-sol", "--effort", "medium"])
+                                     "--surface", "chat", "--model", "gpt-6.3-astra", "--effort", "medium"])
         self.assertTrue(argv[argv.index("--prompt") + 1].endswith(self.prompt))
         self.assertFalse((self.root / "ESCAPED").exists())
         self.assertFalse((self.root / "SUBSTITUTED").exists())
@@ -311,6 +312,11 @@ class BridgeTests(unittest.TestCase):
         command = ["doctor", "--profile-config", str(config)]
         healthy = self.call(*command)
         self.assertEqual(healthy.returncode, 0, healthy.stdout + healthy.stderr)
+        self.settings(codex_model="gpt-6-luna")
+        missing = self.call(*command)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual([r["check"] for r in json.loads(missing.stdout)["checks"] if not r["ok"]],
+                         ["configured_routes"])
         self.settings(offline=True, old_route="on")
         for flag, value in (("disabled", True), ("enabled", False)):
             config.write_text(json.dumps({"mcpServers": {"so": {**profile, flag: value}}}))

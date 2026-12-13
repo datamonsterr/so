@@ -34,7 +34,7 @@ The **coordinator's** Codex, Claude, or Antigravity configuration must register 
 so-orca doctor --worktree path:/path/to/repo --profile-config /path/to/coordinator/config.toml
 ```
 
-`doctor` checks the local Orca runtime, SO supervisor, enabled signed-in Codex and Antigravity accounts, active configured route choices, and the profile's MCP entry. It checks for an active Codex GPT-6.2 route and reports active GPT-6.1 routes under any harness. It expects the profile to invoke the same `so` executable as the helper, with `mcp` as the first argument. A completed inference via the coordinator's MCP tools verifies the end-to-end path.
+`doctor` checks the local Orca runtime, SO supervisor, enabled signed-in Codex and Antigravity accounts, active configured route choices, and the profile's MCP entry. It checks for an active Codex GPT-6.3 Astra route and reports active GPT-6.1 routes under any harness. It expects the profile to invoke the same `so` executable as the helper, with `mcp` as the first argument. A completed inference via the coordinator's MCP tools verifies the end-to-end path.
 
 The helper uses the native `so` CLI for diagnostics and Run inspection. Those commands can refresh usage and SQLite caches, update stale session status, or start the existing per-user supervisor on demand. They do not change provider settings, credentials, or service configuration.
 
@@ -67,9 +67,9 @@ so-orca read --run "$RUN_ID"
 so-orca stop --run "$RUN_ID"
 ```
 
-The launch defaults to Codex GPT-6.2 Sol at medium effort in a chat. Set `--agent`, `--model`, `--effort`, or `--surface` to request a different coordinator. The receipt reports the actual Orca surface and prompt delivery, plus the requested model in the saved request. The task file is read as UTF-8, snapshotted privately, and sent as a single prompt argument through Orca's `agent launch`. Keep task specs within 80 KiB and keep secrets out of prompts, since a local process listing can expose command arguments.
+The launch defaults to Codex GPT-6.3 Astra at medium effort in a chat. Set `--agent`, `--model`, `--effort`, or `--surface` to request a different coordinator. The receipt reports the actual Orca surface and prompt delivery, plus the requested model in the saved request. The task file is read as UTF-8, snapshotted privately, and sent as a single prompt argument through Orca's `agent launch`. Keep task specs within 80 KiB and keep secrets out of prompts, since a local process listing can expose command arguments.
 
-The coordinator should use automatic routing by default and report the native Run IDs. For explicit delegate model choices, use GPT-6.2 for Codex and Gemini 4 Hydrogen Low or Medium for Antigravity, unless the task asks for a different choice. SO selects an eligible account from its own profiles. `so-orca read` returns the stored result and recent events. `stop` requests cancellation of exactly the supplied full Run ID and its subtree. It exits successfully on a native `cancelled` receipt. If the Run has already completed in another state, the command prints that state and exits nonzero.
+The coordinator should use automatic routing by default and report the native Run IDs. For explicit delegate model choices, use GPT-6.3 Astra for Codex and Gemini 4 Hydrogen Low or Medium for Antigravity, unless the task asks for a different choice. SO selects an eligible account from its own profiles. `so-orca read` returns the stored result and recent events. `stop` requests cancellation of exactly the supplied full Run ID and its subtree. It exits successfully on a native `cancelled` receipt. If the Run has already completed in another state, the command prints that state and exits nonzero.
 
 ## Recover a launch
 
