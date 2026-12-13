@@ -23,6 +23,8 @@ const MAX_LEFT_BYTES: usize = 8192;
 const MAX_KNOWN: usize = 120;
 /// Lamport timestamps above this are rejected; appends saturate here instead of failing.
 pub(super) const MAX_LAMPORT: u64 = 1 << 48;
+/// Holder epochs above this are rejected, so `epoch + 1` never overflows.
+pub(super) const MAX_EPOCH: u64 = 1 << 32;
 /// One author's `Left` entries may take this many bytes of the log.
 const MAX_LEFT_TOTAL_BYTES: usize = 32 * 1024;
 
@@ -111,7 +113,13 @@ impl Body {
                 Some(Setting::Account(account, kind, subkey))
             }
             Self::AccountRemoved { account } => Some(Setting::Account(account, "removed", "")),
-            Self::Holder { account, .. } => Some(Setting::Account(account, "holder", "")),
+            // The epoch-1 claim creates the account and stays: later claims, which can only
+            // come from a move, replace each other per author under their own setting.
+            Self::Holder { account, epoch, .. } => Some(Setting::Account(
+                account,
+                if *epoch == 1 { "holder" } else { "holder_move" },
+                "",
+            )),
             _ => None,
         }
     }
@@ -365,9 +373,14 @@ impl Signed {
                 endpoint_id,
                 epoch,
             } => {
+                // Epoch 1 creates the account for its author. A later epoch comes from a move
+                // (written by the old Holder) or a forced move (by the new one).
                 so_core::account::validate_account_name(account).is_ok()
-                    && *epoch == 1
-                    && *endpoint_id == self.data.author
+                    && match *epoch {
+                        1 => *endpoint_id == self.data.author,
+                        2..=MAX_EPOCH => true,
+                        _ => false,
+                    }
             }
             Body::Left { known, .. } => {
                 known.len() <= MAX_KNOWN && known.iter().all(|id| decode_id(id).is_some())
@@ -1147,11 +1160,13 @@ impl History {
                 Body::Holder {
                     account,
                     endpoint_id,
-                    ..
-                } => accounts
-                    .entry(account.clone())
-                    .or_default()
-                    .claim(order, *endpoint_id),
+                    epoch,
+                } => {
+                    accounts
+                        .entry(account.clone())
+                        .or_default()
+                        .claim(order, *endpoint_id, *epoch)
+                }
                 _ => {}
             }
         }

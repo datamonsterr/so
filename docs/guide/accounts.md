@@ -110,6 +110,7 @@ The wrapper sets the account's environment, records an interactive session, and 
 | `account remove <name> [--purge]` | Removes the file and wrapper. `--purge` also deletes the home. |
 | `account enable <name>`, `account disable <name>` | Switch routing on or off |
 | `account flag <name> [--pool P] --hours N` | Manual cooldown. Also `--until <RFC 3339>` and `--clear`. |
+| `account move <name> <machine> [--force]` | In a Mesh, moves the login to another Machine so it can run there. The account must be idle. `--force` takes the account from a Holder that is unreachable, without its login: sign in again with `account login`. |
 
 `account add codex --count 3` creates `codex-1`, `codex-2` and `codex-3`; a later run fills the first free number. A number is skipped when the account exists or the name would shadow a command on `PATH`. `--name` names one account, so it cannot be combined with `--count` above 1. `--login` signs in to each new account in turn when stdin is a terminal, and prints the commands otherwise.
 

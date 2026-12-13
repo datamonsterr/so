@@ -421,7 +421,9 @@ impl Members {
             let Some(history) = changes.history.as_ref() else {
                 return Ok(());
             };
-            if members.account_projection_dirty.load(Ordering::Relaxed) {
+            if members.account_projection_dirty.load(Ordering::Relaxed)
+                && members.projection_retry_due()
+            {
                 members.refresh_accounts(&history.replay()?);
             }
             if !members.has_held_accounts.load(Ordering::Relaxed) {

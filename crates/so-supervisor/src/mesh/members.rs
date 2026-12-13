@@ -22,6 +22,8 @@ use super::{Address, member_required, private_dir, unavailable};
 
 mod account_mutation;
 mod account_projection;
+mod move_log;
+pub(in crate::mesh) use account_projection::read_local_account;
 mod projection;
 mod status_store;
 
@@ -133,6 +135,7 @@ pub(super) struct Members {
     changes: Mutex<MembershipChanges>,
     pairing: AtomicBool,
     account_projection_dirty: AtomicBool,
+    projection_retry: Mutex<account_projection::ProjectionRetry>,
     has_held_accounts: AtomicBool,
     account_skips: Mutex<BTreeMap<String, String>>,
     changed: Notify,
@@ -239,6 +242,7 @@ impl Members {
             }),
             pairing: AtomicBool::new(true),
             account_projection_dirty: AtomicBool::new(false),
+            projection_retry: Mutex::default(),
             has_held_accounts: AtomicBool::new(false),
             account_skips: Mutex::new(so_core::account::mesh_account_skips(
                 &so_core::Paths::from_dir(config_dir.to_owned()),
@@ -255,6 +259,8 @@ impl Members {
             #[cfg(test)]
             remove_gate: Mutex::default(),
         };
+        // A restart ends any move that was in progress, before accounts are projected.
+        super::account_move::recover(&so_core::Paths::from_dir(config_dir.to_owned()));
         {
             let mut changes = members.changes();
             if let Some(mut history) = changes.history.clone() {

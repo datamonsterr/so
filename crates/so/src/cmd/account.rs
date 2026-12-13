@@ -11,12 +11,17 @@ use dialoguer::{Confirm, Input};
 use serde_json::{Value, json};
 use so_accounts::tooling::{SystemExec, ToolState, check_account, prepare_account};
 use so_accounts::{HostEnv, ImportCandidate, ScanReport, manage, scan_new_report};
-use so_core::proto::{METHOD_MESH_ACCOUNT, MeshAccountMutation, MeshAccountResult};
+use so_core::proto::{
+    METHOD_MESH_ACCOUNT, METHOD_MESH_ACCOUNT_MOVE, MeshAccountMove, MeshAccountMoveResult,
+    MeshAccountMutation, MeshAccountResult,
+};
 use so_core::{AccountFile, Config, Harness, Paths};
 use so_store::Store;
 use so_supervisor::services::accounts::{FlagAction, apply_flag, flag_pools};
 
-use crate::cli::{AccountAdd, AccountCmd, AccountFlag, AccountImport, AccountRemove, AccountTools};
+use crate::cli::{
+    AccountAdd, AccountCmd, AccountFlag, AccountImport, AccountMove, AccountRemove, AccountTools,
+};
 use crate::ctx::{Ctx, interactive, stdin_is_tty};
 use crate::exit::CliError;
 use crate::views::{collect_views, views_json, write_views_table};
@@ -35,6 +40,7 @@ pub fn run(ctx: &Ctx, cmd: AccountCmd) -> Result<ExitCode> {
         AccountCmd::Disable { name } => set_enabled(ctx, &name, false),
         AccountCmd::Flag(a) => flag(ctx, a),
         AccountCmd::Tools(a) => tools(ctx, a),
+        AccountCmd::Move(a) => move_account(ctx, a),
     }
 }
 
@@ -557,6 +563,79 @@ fn flag(ctx: &Ctx, a: AccountFlag) -> Result<ExitCode> {
         json!({ "name": a.name, "pools": pools, "until": until.to_rfc3339() }),
         &format!("{} in cooldown until {}", a.name, until.to_rfc3339()),
     )?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// What a person can do about a refused move, appended to its fixed error code.
+fn move_hint(message: &str) -> &'static str {
+    match message {
+        "holder_unreachable" => {
+            "; the Machine that holds the account is not reachable. If it is gone for good, \
+             run again with --force (its login is discarded and you sign in again)"
+        }
+        "account_busy" => {
+            "; a run, session or sign-in is using the account. Try again when it ends"
+        }
+        "outcome_unknown" => {
+            "; the Holder did not answer in time and the move may still finish. Check `so account list` before trying again"
+        }
+        "not_signed_in" => {
+            "; the account has no login to move. Sign in with `so account login` first"
+        }
+        "epoch_limit" => "; the account has been moved too often to move again",
+        "move_in_progress" => "; another move of this account is under way. Try again shortly",
+        _ => "",
+    }
+}
+
+fn move_account(ctx: &Ctx, a: AccountMove) -> Result<ExitCode> {
+    if !ctx.config()?.mesh.enabled {
+        bail!("Mesh is not enabled; join or start a Mesh first");
+    }
+    let result: MeshAccountMoveResult = super::runs::runtime()?
+        .block_on(async {
+            super::mesh::operator(ctx)
+                .await?
+                .call(
+                    METHOD_MESH_ACCOUNT_MOVE,
+                    MeshAccountMove {
+                        name: a.name.clone(),
+                        machine: a.machine.clone(),
+                        force: a.force,
+                    },
+                )
+                .await
+                .map_err(super::runs::rpc)
+        })
+        .map_err(|error| {
+            let message = error.to_string();
+            anyhow::anyhow!(
+                "could not move {}: {message}{}",
+                a.name,
+                move_hint(&message)
+            )
+        })?;
+    ctx.refresh_skill();
+    ctx.emit(&result, |w| {
+        if result.forced {
+            writeln!(
+                w,
+                "{} now belongs to {} (epoch {}); its old login is discarded.",
+                result.name, result.machine, result.holder_epoch
+            )?;
+            writeln!(
+                w,
+                "to sign in, run on {}: so account login {}",
+                result.machine, result.name
+            )
+        } else {
+            writeln!(
+                w,
+                "moved {} to {} (epoch {})",
+                result.name, result.machine, result.holder_epoch
+            )
+        }
+    })?;
     Ok(ExitCode::SUCCESS)
 }
 

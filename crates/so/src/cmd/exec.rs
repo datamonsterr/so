@@ -26,7 +26,21 @@ pub fn run(ctx: &Ctx, account: &str, args: &[String]) -> Result<std::convert::In
     let launch =
         build_launch(&acc, &host).with_context(|| format!("cannot launch account `{account}`"))?;
 
-    record_session(&ctx.paths.state_db(), account);
+    // In a Mesh the session is what a move looks for before it takes the login away: a
+    // launch that cannot record it must not go ahead.
+    let recorded = record_session(&ctx.paths.state_db(), account);
+    if recorded.is_err() && ctx.config()?.mesh.enabled {
+        return Err(CliError::new(
+            crate::exit::FAILURE,
+            format!("could not record the session of account `{account}`; not launching it"),
+        )
+        .into());
+    }
+    // A move locks the account and then looks for sessions; this launch recorded its session
+    // and now looks for the lock, so one of the two sees the other (SPEC 22.5).
+    let acc = AccountFile::load(&file).with_context(|| format!("account `{account}`"))?;
+    so_accounts::env::require_holder(&acc)
+        .map_err(|err| CliError::new(crate::exit::FAILURE, err.to_string()))?;
 
     let err = Command::new(&launch.program)
         .args(&launch.argv_prefix)
@@ -38,7 +52,7 @@ pub fn run(ctx: &Ctx, account: &str, args: &[String]) -> Result<std::convert::In
 }
 
 /// Best effort: any store problem is ignored (logged only at debug level).
-fn record_session(db: &Path, account: &str) {
+fn record_session(db: &Path, account: &str) -> Result<()> {
     let result = (|| -> Result<()> {
         let store = Store::open(db)?;
         let id = new_id();
@@ -62,9 +76,10 @@ fn record_session(db: &Path, account: &str) {
         }
         Ok(())
     })();
-    if let Err(e) = result
+    if let Err(e) = &result
         && debug_enabled()
     {
         eprintln!("so: could not record session: {e}");
     }
+    result
 }

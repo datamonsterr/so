@@ -73,6 +73,8 @@ struct RawAccount {
     held_here: Option<bool>,
     mesh_signed_in: Option<crate::proto::SignInState>,
     mesh_conflict: Option<String>,
+    mesh_moving: Option<bool>,
+    mesh_stale_home: Option<String>,
 }
 
 impl From<RawAccount> for AccountFile {
@@ -94,6 +96,8 @@ impl From<RawAccount> for AccountFile {
             held_here: r.held_here,
             mesh_signed_in: r.mesh_signed_in,
             mesh_conflict: r.mesh_conflict,
+            mesh_moving: r.mesh_moving,
+            mesh_stale_home: r.mesh_stale_home,
         }
     }
 }
@@ -134,6 +138,14 @@ pub struct AccountFile {
     pub mesh_signed_in: Option<crate::proto::SignInState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mesh_conflict: Option<String>,
+    /// Set while the Holder hands the account to another Machine (SPEC 22.5): no launch or
+    /// login may start. Cleared when the move ends, or at the next supervisor start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_moving: Option<bool>,
+    /// The home whose auth files this Machine still has to delete because another Machine
+    /// now holds the account (fencing, SPEC 22.5). Kept until the deletion succeeds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_stale_home: Option<String>,
 }
 
 impl AccountFile {
@@ -156,6 +168,8 @@ impl AccountFile {
             held_here: None,
             mesh_signed_in: None,
             mesh_conflict: None,
+            mesh_moving: None,
+            mesh_stale_home: None,
         })
     }
 

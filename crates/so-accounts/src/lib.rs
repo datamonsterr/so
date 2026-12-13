@@ -1,6 +1,7 @@
 //! Account files, credential homes, wrappers and login flows.
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
+pub mod auth_files;
 pub mod env;
 pub mod error;
 pub mod host;

@@ -1,6 +1,7 @@
 //! Machine identity, signed membership and the Mesh transport (SPEC 22).
 
 mod account_log;
+mod account_move;
 mod discovery;
 mod identity;
 mod invite;
@@ -205,6 +206,7 @@ impl ActiveMesh {
             loopback,
             direct_only,
             members,
+            moves: account_move::Moves::default(),
             discovery,
             discovery_refresh: tokio::sync::Mutex::new(()),
             code_attempts: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
@@ -222,6 +224,11 @@ impl ActiveMesh {
             #[cfg(any(test, feature = "test-support"))]
             peer_gate: loopback
                 .then(|| so_core::env::get("MESH_TEST_PEER_GATE"))
+                .flatten()
+                .map(PathBuf::from),
+            #[cfg(any(test, feature = "test-support"))]
+            move_fault: loopback
+                .then(|| so_core::env::get("MESH_TEST_MOVE_FAULT"))
                 .flatten()
                 .map(PathBuf::from),
             #[cfg(test)]
@@ -350,6 +357,8 @@ struct Mesh {
     loopback: bool,
     direct_only: bool,
     members: Arc<Members>,
+    /// Accounts being moved from or to this Machine.
+    moves: account_move::Moves,
     discovery: LanDiscovery,
     discovery_refresh: tokio::sync::Mutex<()>,
     code_attempts: [tokio::sync::Mutex<()>; 10],
@@ -366,6 +375,9 @@ struct Mesh {
     dials_peak: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
     peer_gate: Option<PathBuf>,
+    /// Test hook: a file that names a fault to inject into the next account move.
+    #[cfg(any(test, feature = "test-support"))]
+    move_fault: Option<PathBuf>,
     #[cfg(test)]
     peer_hello_gate: Mutex<Option<Arc<TestGate>>>,
     #[cfg(test)]

@@ -5,9 +5,9 @@ use iroh::EndpointId;
 use serde_json::{Value, json};
 use so_core::config::valid_machine_name;
 use so_core::proto::{
-    INVALID_REQUEST, METHOD_MESH_ACCOUNT, METHOD_MESH_DISCONNECT, METHOD_MESH_INVITE,
-    METHOD_MESH_JOIN, METHOD_MESH_MACHINES, MachineRow, MeshAccountMutation, MeshAccountResult,
-    MeshJoinParams, RpcError, is_invite_code,
+    INVALID_REQUEST, METHOD_MESH_ACCOUNT, METHOD_MESH_ACCOUNT_MOVE, METHOD_MESH_DISCONNECT,
+    METHOD_MESH_INVITE, METHOD_MESH_JOIN, METHOD_MESH_MACHINES, MachineRow, MeshAccountMove,
+    MeshAccountMutation, MeshAccountResult, MeshJoinParams, RpcError, is_invite_code,
 };
 use so_core::{Config, Paths};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
@@ -172,6 +172,7 @@ pub(crate) async fn handle_local(
             | METHOD_MESH_MACHINES
             | METHOD_MESH_DISCONNECT
             | METHOD_MESH_ACCOUNT
+            | METHOD_MESH_ACCOUNT_MOVE
     ) {
         return None;
     }
@@ -181,7 +182,9 @@ pub(crate) async fn handle_local(
             "an Operator connection is required",
         )));
     }
-    if method == METHOD_MESH_ACCOUNT && ctx.peer_endpoint().is_some() {
+    if matches!(method, METHOD_MESH_ACCOUNT | METHOD_MESH_ACCOUNT_MOVE)
+        && ctx.peer_endpoint().is_some()
+    {
         return Some(Err(RpcError::new(
             INVALID_REQUEST,
             "a local Operator connection is required",
@@ -291,6 +294,13 @@ async fn local_call(
                 }
                 None => None,
             };
+            serde_json::to_value(result).map_err(|_| unavailable("mesh_account_storage_failure"))
+        }
+        METHOD_MESH_ACCOUNT_MOVE => {
+            let request: MeshAccountMove = serde_json::from_value(params.clone())
+                .map_err(|_| invalid("mesh_account_invalid"))?;
+            let mesh = active.ok_or_else(|| invalid("Mesh is disabled"))?;
+            let result = mesh.move_account(state, request).await?;
             serde_json::to_value(result).map_err(|_| unavailable("mesh_account_storage_failure"))
         }
         METHOD_MESH_INVITE => {

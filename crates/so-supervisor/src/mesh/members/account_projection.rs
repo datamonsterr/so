@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-use so_accounts::{HostEnv, manage};
+use so_accounts::{HostEnv, auth_files, manage};
 use so_core::proto::RpcError;
 use so_core::{AccountFile, Config, Paths};
 use so_store::FlagRow;
@@ -18,7 +18,7 @@ pub(super) fn storage() -> RpcError {
 }
 
 /// Ignore non-files before attempting IO on an account path during Mesh startup.
-pub(super) fn read_local_account(path: &Path) -> Option<AccountFile> {
+pub(in crate::mesh) fn read_local_account(path: &Path) -> Option<AccountFile> {
     if !fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
         return None;
     }
@@ -42,15 +42,33 @@ impl Members {
                     .any(|state| state.active() && state.holder() == Some(own)),
             Ordering::Relaxed,
         );
-        let failed = self.project_accounts(view).is_err();
+        let mut failures = BTreeSet::new();
+        let result = self.project_accounts(view, &mut failures);
+        if result.is_err() && failures.is_empty() {
+            failures.insert("could not regenerate account files from Mesh history".to_owned());
+        }
+        let failed = !failures.is_empty();
         self.account_projection_dirty
             .store(failed, Ordering::Relaxed);
-        if failed {
-            tracing::warn!("could not regenerate account files from Mesh history");
-        }
+        self.projection_retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(failures);
     }
 
-    fn project_accounts(&self, view: &View) -> Result<(), RpcError> {
+    /// Whether a failed projection is due for another try (a ticker asks once a second).
+    pub(in crate::mesh) fn projection_retry_due(&self) -> bool {
+        self.projection_retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .due()
+    }
+
+    fn project_accounts(
+        &self,
+        view: &View,
+        failures: &mut BTreeSet<String>,
+    ) -> Result<(), RpcError> {
         let paths = self.account_paths()?;
         let accounts: Vec<_> = AccountFile::files(&paths)
             .map_err(|_| storage())?
@@ -67,6 +85,7 @@ impl Members {
         let local = view.members.get(&self_id);
         let mut projected = BTreeSet::new();
         let mut flags = Vec::new();
+        let mut settling = BTreeSet::new();
         if let Some(local) = local {
             for (name, state) in view.accounts.iter().filter(|(_, state)| state.active()) {
                 if skipped.contains_key(name)
@@ -75,10 +94,63 @@ impl Members {
                 {
                     continue;
                 }
-                let (Some(harness), Some(holder)) = (state.harness(), state.holder()) else {
+                let (Some(harness), Some((holder, epoch))) =
+                    (state.harness(), state.holder_claim())
+                else {
                     continue;
                 };
                 let old = accounts.iter().find(|account| account.name == *name);
+                // Fencing (SPEC 22.5): a Machine that held the account and now sees another
+                // Holder stops launching it and deletes its login. Fail closed: the account
+                // file says `held_here = false` and names the home to clean before any
+                // deletion starts, so a failed deletion (or a restart) cannot unlock it.
+                // A failure here must not stop the other accounts: it is retried.
+                let mut stale_home = old.and_then(|old| old.mesh_stale_home.clone());
+                let author = state.holder_author();
+                if holder != self_id {
+                    if let Some(old) = old.filter(|old| old.held_here == Some(true)) {
+                        let mut fenced = old.clone();
+                        fenced.held_here = Some(false);
+                        fenced.mesh_moving = None;
+                        fenced.mesh_stale_home = Some(old.home.clone());
+                        if fenced.save(&paths).is_err() {
+                            failures.insert(format!("{name}: could not record the fence"));
+                        }
+                        stale_home = Some(old.home.clone());
+                    }
+                    if let Some(path) = stale_home.clone() {
+                        let removed = host
+                            .expand(&path)
+                            .and_then(|home| auth_files::remove(&home, harness));
+                        if removed.is_ok() {
+                            stale_home = None;
+                        } else {
+                            failures.insert(format!("{name}: could not delete a stale login"));
+                        }
+                    }
+                    if super::super::account_move::drop_unclaimed_copy(
+                        &paths, &host, name, harness, epoch,
+                    )
+                    .is_err()
+                    {
+                        failures
+                            .insert(format!("{name}: could not delete an unclaimed login copy"));
+                    }
+                } else {
+                    // A copy a move delivered is the login only if the Holder that sent it
+                    // wrote the claim; any other claim (a forced one) discards it.
+                    stale_home = None;
+                    if super::super::account_move::finish_incoming(
+                        &paths, &host, name, harness, epoch, author,
+                    )
+                    .is_err()
+                    {
+                        // Not the Holder's login yet: the account stays locked until the
+                        // copy is settled, so a copy that should go is never launched.
+                        failures.insert(format!("{name}: could not settle a delivered login"));
+                        settling.insert(name.clone());
+                    }
+                }
                 let default_home = if holder == self_id {
                     format!("~/.{name}")
                 } else {
@@ -97,14 +169,18 @@ impl Members {
                 let binary = local_settings.map_or(harness.as_str(), |account| &account.binary);
                 let mut account =
                     AccountFile::new(name, harness, home, binary).map_err(|_| storage())?;
-                account.held_here = Some(holder == self_id);
+                account.held_here = Some(holder == self_id && !settling.contains(name));
                 account.holder = Some(
                     view.members
                         .get(&holder)
                         .map_or_else(|| holder.to_string(), |machine| machine.name.clone()),
                 );
-                // Replay accepts only epoch-1 self-claims until Holder moves ship.
-                account.holder_epoch = Some(1);
+                account.holder_epoch = Some(epoch);
+                account.mesh_stale_home = stale_home;
+                // A move in progress keeps its marker while this Machine stays the Holder.
+                account.mesh_moving = old
+                    .filter(|old| holder == self_id && old.held_here == Some(true))
+                    .and_then(|old| old.mesh_moving);
                 account.mesh_conflict = match old {
                     Some(old) if holder != self_id && old.held_here != Some(false) => {
                         let conflict = stash_conflict(&paths, old)?;
@@ -160,7 +236,43 @@ impl Members {
         }
         self.store
             .project_mesh_account_flags(&flags)
-            .map_err(|_| storage())
+            .map_err(|_| storage())?;
+        if !failures.is_empty() {
+            return Err(storage());
+        }
+        Ok(())
+    }
+}
+
+/// Backs a failing projection off to 30 s and logs a failure only when it is new, so a
+/// permanent one does not fill the log.
+#[derive(Default)]
+pub(in crate::mesh) struct ProjectionRetry {
+    failures: BTreeSet<String>,
+    attempts: u32,
+    not_before: Option<std::time::Instant>,
+}
+
+impl ProjectionRetry {
+    const MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+
+    fn record(&mut self, failures: BTreeSet<String>) {
+        for failure in failures.difference(&self.failures) {
+            tracing::warn!("{failure}; will retry");
+        }
+        if failures.is_empty() {
+            *self = Self::default();
+            return;
+        }
+        self.attempts = self.attempts.saturating_add(1);
+        let delay = std::time::Duration::from_secs(1 << self.attempts.min(5)).min(Self::MAX_DELAY);
+        self.not_before = Some(std::time::Instant::now() + delay);
+        self.failures = failures;
+    }
+
+    fn due(&self) -> bool {
+        self.not_before
+            .is_none_or(|at| std::time::Instant::now() >= at)
     }
 }
 
