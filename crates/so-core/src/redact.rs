@@ -183,9 +183,154 @@ pub fn redact_json(v: &mut serde_json::Value) {
     }
 }
 
+/// A bounded incremental redactor. It releases only text before the trailing token run and
+/// retains a short suffix that can still become a supported credential prefix or Bearer value.
+/// Oversized suspicious runs are redacted rather than retained.
+#[derive(Debug, Default)]
+pub struct StreamingRedactor {
+    pending: String,
+    max_pending: usize,
+    discarding_overlong_token: bool,
+}
+
+impl StreamingRedactor {
+    pub fn new(max_pending: usize) -> Self {
+        Self {
+            pending: String::new(),
+            max_pending: max_pending.max(128),
+            discarding_overlong_token: false,
+        }
+    }
+
+    /// Feed one provider text delta and return the safe segment that can be published now.
+    pub fn push(&mut self, text: &str) -> String {
+        let mut released = String::new();
+        let mut text = text;
+        if self.discarding_overlong_token {
+            let boundary = text.char_indices().find(|(_, c)| !is_token_char(*c));
+            match boundary {
+                None => return String::new(),
+                Some((i, _)) => {
+                    text = &text[i..];
+                    self.discarding_overlong_token = false;
+                }
+            }
+        }
+        self.pending.push_str(text);
+        let token_start = self
+            .pending
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !is_token_char(*c))
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(0);
+        if self.pending.len() - token_start > self.max_pending {
+            let head = self.pending[..token_start].to_owned();
+            self.pending.clear();
+            self.discarding_overlong_token = true;
+            released.push_str(&redact(&head));
+            released.push_str("[REDACTED]");
+            return released;
+        }
+        if self.pending.len() > self.max_pending {
+            let overflow = self.pending.len() - self.max_pending;
+            let cut = self.pending.floor_char_boundary(overflow);
+            let head = self.pending[..cut].to_owned();
+            self.pending.replace_range(..cut, "");
+            released.push_str(&redact(&head));
+            return released;
+        }
+        let retain_from = safe_suffix_start(&self.pending);
+        let safe = self.pending[..retain_from].to_owned();
+        self.pending.replace_range(..retain_from, "");
+        released.push_str(&redact(&safe));
+        released
+    }
+
+    /// Flush at item completion, when no later chunk can extend the final token.
+    pub fn finish(&mut self) -> String {
+        redact(&std::mem::take(&mut self.pending))
+    }
+}
+
+fn safe_suffix_start(s: &str) -> usize {
+    // Hold a final token-like run, plus whitespace and a possible preceding Bearer word.
+    let mut start = s.len();
+    let mut found_token = false;
+    for (i, c) in s.char_indices().rev() {
+        if is_token_char(c) {
+            start = i;
+            found_token = true;
+        } else {
+            break;
+        }
+    }
+    if !found_token {
+        let trimmed = s.trim_end_matches(char::is_whitespace).len();
+        let word_start = s[..trimmed].rfind(char::is_whitespace).map_or(0, |i| i + 1);
+        if s[word_start..trimmed].eq_ignore_ascii_case("bearer") {
+            return word_start;
+        }
+        // A partial credential prefix may be split before its token characters appear.
+        for prefix in PREFIXES.iter().copied().chain([
+            GOOGLE_PREFIX,
+            HF_PREFIX,
+            "xoxb-",
+            "AKIA",
+            "eyJ",
+            "ghp_",
+        ]) {
+            for n in 1..prefix.len().min(s.len()) {
+                if s[s.len() - n..].eq_ignore_ascii_case(&prefix[..n]) {
+                    start = s.len() - n;
+                }
+            }
+        }
+        return start;
+    }
+    let before = s[..start].trim_end_matches(char::is_whitespace);
+    let word_end = before.len();
+    let word_start = before.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    if before[word_start..word_end].eq_ignore_ascii_case("bearer") {
+        start = word_start;
+    } else if start > 0 && s[..start].ends_with(char::is_whitespace) {
+        // Keep trailing separator whitespace because it may follow a split Bearer word.
+        let trimmed = s[..start].trim_end_matches(char::is_whitespace).len();
+        let prior_start = s[..trimmed].rfind(char::is_whitespace).map_or(0, |i| i + 1);
+        if s[prior_start..trimmed].eq_ignore_ascii_case("bearer") {
+            start = prior_start;
+        }
+    }
+    start
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_redactor_releases_safe_text_and_holds_split_credentials() {
+        let mut r = StreamingRedactor::new(256);
+        assert_eq!(r.push("visible words "), "visible words ");
+        assert_eq!(r.push("Bearer "), "");
+        assert_eq!(
+            r.push("token-secret-1234567890 tail "),
+            "Bearer [REDACTED] tail "
+        );
+        assert_eq!(r.push("sk-or-"), "");
+        assert_eq!(r.push("v1-abcdefgh123456 end "), "[REDACTED] end ");
+        assert_eq!(r.push("ready "), "ready ");
+        assert_eq!(r.finish(), "");
+    }
+
+    #[test]
+    fn streaming_redactor_discards_overlong_token_tail() {
+        let mut r = StreamingRedactor::new(128);
+        let visible = format!("safe {}", "a".repeat(300));
+        assert_eq!(r.push(&visible), "safe [REDACTED]");
+        assert_eq!(r.push("stillsecret "), " ");
+        assert_eq!(r.push("suffix "), "suffix ");
+    }
 
     #[test]
     fn excerpt_normalizes_redacts_and_truncates() {

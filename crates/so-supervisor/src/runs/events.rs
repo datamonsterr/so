@@ -186,6 +186,8 @@ impl RunManager {
         event_type: EventType,
         data: Value,
     ) -> Option<Delivered> {
+        let mut data = data;
+        so_core::redact::redact_json(&mut data);
         let ev = Event {
             id: new_id(),
             session_id: session_id.to_string(),
