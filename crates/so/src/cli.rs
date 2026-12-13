@@ -375,6 +375,9 @@ pub enum RunsCmd {
         /// Include finished runs
         #[arg(long)]
         all: bool,
+        /// Only runs on this Machine
+        #[arg(long)]
+        machine: Option<String>,
     },
     /// Show one run: state, recent events, result, usage and join command
     Show {

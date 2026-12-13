@@ -538,6 +538,10 @@ async fn serve_call(
         mesh.serve_account_move(state, conn, wire, request).await;
         return;
     }
+    if super::remote::is_remote_method(&request.method) {
+        mesh.serve_remote(state, conn, wire, request).await;
+        return;
+    }
     if matches!(request.method.as_str(), DIGEST | SYNC | MIGRATE) {
         let prior = mesh.members.list();
         let result = if request.method == DIGEST {

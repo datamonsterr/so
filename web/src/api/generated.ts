@@ -849,7 +849,7 @@ export interface SessionDetail {
 }
 
 /** What kind of connection a session is. */
-export type SessionKind = "orchestrator" | "interactive";
+export type SessionKind = "orchestrator" | "interactive" | "remote";
 
 export type SessionStatus = "active" | "escalated" | "failed" | "done";
 

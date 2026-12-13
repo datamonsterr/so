@@ -41,6 +41,11 @@ impl RunManager {
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return false;
         };
+        // A run another Machine runs keeps going there: its follower resumes with the Mesh.
+        if matches!(self.inner.store.get_remote_run(&row.id), Ok(Some(_))) {
+            self.adopt_mirror(&row.id);
+            return true;
+        }
         if row.state == RunState::Queued {
             lock(&self.inner.runs).insert(row.id.clone(), RunRt::default());
             self.request_drain();

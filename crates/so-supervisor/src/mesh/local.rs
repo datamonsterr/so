@@ -26,6 +26,8 @@ pub(crate) struct Lifecycle {
     operations: Arc<Semaphore>,
     startup: watch::Sender<bool>,
     tasks: Mutex<Option<JoinSet<()>>>,
+    /// Counts clearings of the Mesh; background tasks of one Mesh end when it changes.
+    epoch: watch::Sender<u64>,
     #[cfg(test)]
     pub(crate) peer_waiters: watch::Sender<usize>,
     #[cfg(test)]
@@ -44,6 +46,7 @@ impl Default for Lifecycle {
             operations: Arc::new(Semaphore::new(1)),
             startup: watch::channel(false).0,
             tasks: Mutex::new(Some(JoinSet::new())),
+            epoch: watch::channel(0).0,
             #[cfg(test)]
             peer_waiters: watch::channel(0).0,
             #[cfg(test)]
@@ -107,7 +110,7 @@ impl Lifecycle {
                 .is_some()
     }
 
-    fn current(&self) -> Option<Arc<Mesh>> {
+    pub(super) fn current(&self) -> Option<Arc<Mesh>> {
         self.active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -153,9 +156,15 @@ impl Lifecycle {
         self.operations.available_permits() == 0
     }
 
+    pub(super) fn epoch(&self) -> watch::Receiver<u64> {
+        self.epoch.subscribe()
+    }
+
     fn clear(&self) {
         let active = self.active.lock().unwrap_or_else(|e| e.into_inner()).take();
         drop(active);
+        // Tasks that served the Mesh just cleared end; the next Mesh starts its own.
+        self.epoch.send_modify(|e| *e += 1);
     }
 }
 
@@ -313,7 +322,7 @@ async fn local_call(
                     let active = start_mesh(state).await?;
                     enable(&state.paths, None).await?;
                     let mesh = Arc::clone(&active.mesh);
-                    state.mesh.set(active);
+                    bring_up(state, active).await;
                     mesh
                 }
             };
@@ -363,7 +372,7 @@ async fn local_call(
             };
             let skipped_accounts = mesh.members.skipped_accounts();
             if let Some(mesh) = new_mesh {
-                state.mesh.set(mesh);
+                bring_up(state, mesh).await;
             }
             let mut result = json!({"name": name});
             if !skipped_accounts.is_empty() {
@@ -533,6 +542,32 @@ impl Drop for StartupGuard<'_> {
     }
 }
 
+/// Puts a started Mesh in place, however it came up, and starts what Remote runs need:
+/// leftovers of a stopped Mesh swept first, then followers for runs another Machine was
+/// running for this one, retention of results nobody collects, and the HEAD of repos with
+/// open runs kept in step on the Machines that cache them. The tasks end with the Mesh.
+async fn bring_up(state: &Arc<SupervisorState>, active: ActiveMesh) {
+    if let Ok(root) = state.runs.repo_cache_root() {
+        let _ = state
+            .runs
+            .blocking(move || super::remote::sweep_transfers(&root))
+            .await;
+    }
+    state.mesh.set(active);
+    super::origin::resume_followers(state).await;
+    // Each task is bound to this Mesh before it starts, so a `disconnect` always ends it.
+    let (background, watch) = (
+        (Arc::clone(state), super::origin::Stop::new(state)),
+        (Arc::clone(state), super::origin::Stop::new(state)),
+    );
+    state
+        .mesh
+        .spawn_task(super::remote::background(background.0, background.1));
+    state
+        .mesh
+        .spawn_task(super::origin::head_watch(watch.0, watch.1));
+}
+
 /// Starts Mesh in the background after the local socket is bound so Mesh never blocks or fails it.
 pub(crate) async fn start_background(
     state: Arc<SupervisorState>,
@@ -566,7 +601,7 @@ pub(crate) async fn start_background(
         return;
     }
     match result {
-        Ok(mesh) => state.mesh.set(mesh),
+        Ok(mesh) => bring_up(&state, mesh).await,
         Err(err) => tracing::warn!(error = %err, "could not start Mesh"),
     }
 }

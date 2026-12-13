@@ -892,7 +892,6 @@ impl Members {
         live_connection(self.entries().get(&id)?)
     }
 
-    #[cfg(test)]
     pub async fn wait_connection(&self, id: EndpointId) -> Result<Connection, RpcError> {
         loop {
             let changed = self.changed.notified();

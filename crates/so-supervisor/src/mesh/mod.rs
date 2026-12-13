@@ -8,8 +8,11 @@ mod invite;
 mod local;
 mod members;
 mod mesh_log;
+pub(crate) mod origin;
 mod peer;
+mod remote;
 mod replication;
+mod repo;
 mod status;
 #[cfg(test)]
 mod tests;
@@ -196,6 +199,7 @@ impl ActiveMesh {
         );
         let (established, established_rx) = mpsc::unbounded_channel();
         let mesh = Arc::new(Mesh {
+            spawn_gates: Default::default(),
             hello: RwLock::new(Hello {
                 proto,
                 so_version: version.into(),
@@ -229,6 +233,11 @@ impl ActiveMesh {
             #[cfg(any(test, feature = "test-support"))]
             move_fault: loopback
                 .then(|| so_core::env::get("MESH_TEST_MOVE_FAULT"))
+                .flatten()
+                .map(PathBuf::from),
+            #[cfg(any(test, feature = "test-support"))]
+            remote_fault: loopback
+                .then(|| so_core::env::get("MESH_TEST_REMOTE_FAULT"))
                 .flatten()
                 .map(PathBuf::from),
             #[cfg(test)]
@@ -351,8 +360,14 @@ struct Address {
     direct_addrs: Vec<SocketAddr>,
 }
 
+/// Locks that serialise the spawns of one origin run, by (Machine id, origin run id).
+type SpawnGates =
+    std::sync::Mutex<std::collections::HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>;
+
 struct Mesh {
     endpoint: Endpoint,
+    /// One `peer_spawn` (or cancel-by-origin) at a time per (Machine, origin run id).
+    spawn_gates: SpawnGates,
     hello: RwLock<Hello>,
     loopback: bool,
     direct_only: bool,
@@ -378,6 +393,9 @@ struct Mesh {
     /// Test hook: a file that names a fault to inject into the next account move.
     #[cfg(any(test, feature = "test-support"))]
     move_fault: Option<PathBuf>,
+    /// Test hook: a file naming a Remote run fault (`kill`, `lag` or `offline`).
+    #[cfg(any(test, feature = "test-support"))]
+    remote_fault: Option<PathBuf>,
     #[cfg(test)]
     peer_hello_gate: Mutex<Option<Arc<TestGate>>>,
     #[cfg(test)]
