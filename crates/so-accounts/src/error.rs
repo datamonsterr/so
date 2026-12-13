@@ -51,6 +51,8 @@ pub enum AccountsError {
         tool: String,
         reason: String,
     },
+    #[error("auth file operation refused: {0}")]
+    AuthFiles(String),
 }
 
 impl AccountsError {
