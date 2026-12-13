@@ -152,8 +152,8 @@ pub struct SupervisorState {
     pub runs: RunManager,
     /// Accepted decider answers (SPEC 8.3), shared with the run manager.
     pub decisions: Arc<so_router::DecisionCache>,
-    /// Shared HTTP client for outbound calls (the route decider). Never follows redirects, so
-    /// the bearer key cannot be forwarded to another host.
+    /// HTTP client shared by the route and decider-test RPCs and the run manager's decider calls.
+    /// Redirects are disabled to protect the decider's bearer key.
     pub http: reqwest::Client,
     pub(crate) max_inflight: usize,
     pub(crate) started: Instant,
@@ -308,7 +308,7 @@ impl Supervisor {
         } = opts;
 
         let lock = acquire_lock(&paths.config_dir, lock_wait).await?;
-        let (store, operator_token_hash, http) = {
+        let (store, operator_token_hash, http, notification_http) = {
             let paths = paths.clone();
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let hash = crate::operator_token::load_or_create_hash(&paths)?;
@@ -317,7 +317,8 @@ impl Supervisor {
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .unwrap_or_default();
-                Ok((store, hash, http))
+                let notification_http = reqwest::Client::new();
+                Ok((store, hash, http, notification_http))
             })
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))??
@@ -334,6 +335,7 @@ impl Supervisor {
             mcp_exe,
             decisions: decisions.clone(),
             http: http.clone(),
+            notification_http,
         });
         let state = Arc::new(SupervisorState {
             store,
@@ -400,26 +402,16 @@ impl Supervisor {
             shutdown_rx.clone(),
         ));
         #[cfg(target_os = "linux")]
-        let mesh_startup = state
-            .config
-            .mesh
-            .enabled
-            .then(|| state.mesh.begin_startup())
-            .flatten();
-        let join = tokio::spawn(accept_loop(
-            state.clone(),
-            listener,
-            lock,
-            shutdown_rx.clone(),
-        ));
-        #[cfg(target_os = "linux")]
-        if let Some(permit) = mesh_startup {
-            tasks.spawn(crate::mesh::start_background(
+        if state.config.mesh.enabled
+            && let Some(permit) = state.mesh.begin_startup()
+        {
+            state.mesh.spawn_task(crate::mesh::start_background(
                 state.clone(),
                 permit,
-                shutdown_rx,
+                shutdown_rx.clone(),
             ));
         }
+        let join = tokio::spawn(accept_loop(state.clone(), listener, lock, shutdown_rx));
         Ok(SupervisorHandle {
             state,
             socket_path,
@@ -593,6 +585,9 @@ async fn accept_loop(
         }
     }
     listener.close().await;
+    // An admitted Mesh operation may still be writing files protected by the lock.
+    #[cfg(target_os = "linux")]
+    state.mesh.drain_tasks().await;
     // Release the lock before draining so a replacement daemon can start right away; the
     // connections left only end their sessions in the shared store.
     #[cfg(unix)]
@@ -669,7 +664,7 @@ impl Drop for ConnGuard {
     }
 }
 
-fn log_join(kind: &str, r: std::result::Result<(), tokio::task::JoinError>) {
+pub(crate) fn log_join(kind: &str, r: std::result::Result<(), tokio::task::JoinError>) {
     if let Err(e) = r
         && !e.is_cancelled()
     {

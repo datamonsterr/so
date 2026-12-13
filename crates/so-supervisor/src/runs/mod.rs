@@ -146,8 +146,11 @@ struct Inner {
     socket_path: PathBuf,
     mcp_exe: PathBuf,
     driver_cfg: DriverConfig,
-    /// For the route decider. Never follows redirects, so the bearer key cannot be forwarded.
+    /// Shared with the supervisor's decider RPCs. Run routing and rerouting use it with
+    /// redirects disabled to protect the decider's bearer key.
     http: reqwest::Client,
+    /// Discord webhook delivery uses the default redirect policy.
+    notification_http: reqwest::Client,
     /// Accepted decider answers, shared with the supervisor's `route`.
     decisions: Arc<so_router::DecisionCache>,
     /// The single place run state lives. Held only for short, non-awaiting sections.
@@ -212,6 +215,7 @@ pub(crate) struct RunManagerDeps {
     pub(crate) mcp_exe: Option<PathBuf>,
     pub(crate) decisions: Arc<so_router::DecisionCache>,
     pub(crate) http: reqwest::Client,
+    pub(crate) notification_http: reqwest::Client,
 }
 
 /// Cheap to clone; all clones share one state.
@@ -232,6 +236,7 @@ impl RunManager {
             mcp_exe,
             decisions,
             http,
+            notification_http,
         } = deps;
         let mcp_exe = mcp_exe
             .or_else(|| std::env::current_exe().ok())
@@ -250,6 +255,7 @@ impl RunManager {
             mcp_exe,
             driver_cfg: DriverConfig::default(),
             http,
+            notification_http,
             runs: Mutex::default(),
             connected: Mutex::default(),
             bus: Arc::default(),
@@ -286,7 +292,10 @@ impl RunManager {
     /// Starts sending notifications to the sinks the config asks for (Discord, desktop).
     /// Off by default so tests and embedded use never notify.
     pub fn enable_notifications(&self) {
-        let sinks = sinks_from_config(&self.inner.config.notifications, &self.inner.http);
+        let sinks = sinks_from_config(
+            &self.inner.config.notifications,
+            &self.inner.notification_http,
+        );
         self.inner.notifications.set_sinks(sinks);
     }
 
@@ -547,6 +556,7 @@ pub(crate) mod testutil {
             mcp_exe: None,
             decisions: Default::default(),
             http: Default::default(),
+            notification_http: Default::default(),
         });
         (m, dir)
     }

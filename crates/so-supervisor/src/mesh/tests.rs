@@ -5,11 +5,14 @@ use iroh::SecretKey;
 use serde_json::{Value, json};
 use so_core::fsutil;
 use so_core::proto::{
-    METHOD_LIST_RUNS, METHOD_MESH_DISCONNECT, METHOD_MESH_INVITE, METHOD_MESH_JOIN, METHOD_STATUS,
+    METHOD_LIST_RUNS, METHOD_MESH_DISCONNECT, METHOD_MESH_INVITE, METHOD_MESH_JOIN,
+    METHOD_MESH_MACHINES, METHOD_STATUS, RpcError, UNAVAILABLE,
 };
 
 use super::*;
-use crate::{ConnCtx, Supervisor, SupervisorHandle, SupervisorOptions, default_handlers};
+use crate::{
+    ConnCtx, Supervisor, SupervisorClient, SupervisorHandle, SupervisorOptions, default_handlers,
+};
 use tokio::io::AsyncReadExt;
 
 async fn machine(
@@ -830,27 +833,24 @@ async fn accept_hello_refuses_promotion_when_local_name_collides_with_pending() 
     assert!(!a.mesh.members.is_member(b.mesh.endpoint.id()));
 }
 
-#[tokio::test]
-async fn local_socket_serves_promptly_when_mesh_startup_is_blocked() {
-    use crate::SupervisorClient;
-    use so_core::proto::METHOD_MESH_MACHINES;
-
-    let root = tempfile::Builder::new()
-        .prefix("so-")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let dir = root.path().join("cfg");
+async fn gated_startup(root: &Path, fail: bool) -> (SupervisorHandle, Arc<TestGate>) {
+    let dir = root.join("cfg");
     fsutil::create_private_dirs(&dir).unwrap();
+    if fail {
+        // A regular file in place of the Mesh directory makes startup fail.
+        std::fs::write(dir.join("mesh"), b"not-a-dir").unwrap();
+    }
     let paths = so_core::Paths::from_dir(dir);
     let mut config = Config::default();
     config.machine.name = Some("local-first".into());
     config.mesh.enabled = true;
     config.mesh.relay = "none".into();
-    let sock = root.path().join("run/so.sock");
+    config.save(&paths).unwrap();
+    let sock = root.join("run/so.sock");
 
     let gate = TestGate::new();
     let gate_setup = Arc::clone(&gate);
-    let opts = SupervisorOptions::new(paths, config, sock.clone()).with_setup(move |state| {
+    let opts = SupervisorOptions::new(paths, config, sock).with_setup(move |state| {
         default_handlers(state);
         *state.mesh.startup_gate.lock().unwrap() = Some(gate_setup);
     });
@@ -861,16 +861,69 @@ async fn local_socket_serves_promptly_when_mesh_startup_is_blocked() {
         .unwrap();
     gate.wait_entered().await;
     assert!(sup.state().mesh.is_active());
+    (sup, gate)
+}
 
-    let client = timeout(Duration::from_secs(2), async {
-        let client = SupervisorClient::connect(&sock).await.unwrap();
+async fn status_client(sup: &SupervisorHandle) -> SupervisorClient {
+    timeout(Duration::from_secs(2), async {
+        let client = SupervisorClient::connect(sup.socket_path()).await.unwrap();
         client.hello_inspect("test", "/tmp", None).await.unwrap();
         let status: Value = client.call(METHOD_STATUS, &()).await.unwrap();
         assert!(status["pid"].is_number());
         client
     })
     .await
-    .expect("local hello and status must not block on Mesh");
+    .expect("local hello and status must not block on Mesh")
+}
+
+async fn queue_mesh_rpc(
+    sup: &SupervisorHandle,
+    method: &'static str,
+    params: Value,
+) -> JoinHandle<Result<Value, RpcError>> {
+    let state = Arc::clone(sup.state());
+    let mut waiters = state.mesh.local_waiters.subscribe();
+    let queued = *waiters.borrow() + 1;
+    // Call the handler directly so a transport shutdown cannot hide its error.
+    let rpc = tokio::spawn(async move {
+        let (tx, _rx) = mpsc::channel(1);
+        let (_closed, closed) = watch::channel(false);
+        let mut ctx = ConnCtx::new(crate::dispatch::Notifier::new(tx), closed);
+        ctx.make_test_operator();
+        local::handle_local(&state, &ctx, method, &params)
+            .await
+            .unwrap()
+    });
+    timeout(so_testkit::WAIT_TIMEOUT, waiters.wait_for(|n| *n == queued))
+        .await
+        .expect("Mesh RPC must reach the lifecycle permit")
+        .unwrap();
+    assert!(!rpc.is_finished());
+    rpc
+}
+
+async fn mesh_rpc_result(rpc: JoinHandle<Result<Value, RpcError>>) -> Result<Value, RpcError> {
+    timeout(so_testkit::WAIT_TIMEOUT, rpc)
+        .await
+        .expect("queued Mesh RPC must complete")
+        .unwrap()
+}
+
+async fn startup_invite(root: &Path) -> (SupervisorHandle, ActiveMesh, Value) {
+    timeout(so_testkit::WAIT_TIMEOUT, async {
+        let (remote, inviter) = machine(root, "remote", PROTO, SO_VERSION).await;
+        let offer = inviter.mesh.invite().await.unwrap();
+        (remote, inviter, json!({ "link": offer.link }))
+    })
+    .await
+    .expect("remote Machine must issue an Invite")
+}
+
+#[tokio::test]
+async fn local_socket_serves_promptly_when_mesh_startup_is_blocked() {
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (sup, gate) = gated_startup(root.path(), false).await;
+    let client = status_client(&sup).await;
 
     let machines_fut = tokio::spawn(async move {
         client
@@ -889,40 +942,81 @@ async fn local_socket_serves_promptly_when_mesh_startup_is_blocked() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["name"], "local-first");
     assert_eq!(rows[0]["self"], true);
-    sup.shutdown().await;
+    timeout(so_testkit::WAIT_TIMEOUT, sup.shutdown())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn mesh_mutations_wait_for_startup() {
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (remote, _inviter, join_params) = startup_invite(root.path()).await;
+    let (sup, gate) = gated_startup(root.path(), false).await;
+    let invite = queue_mesh_rpc(&sup, METHOD_MESH_INVITE, Value::Null).await;
+    let join = queue_mesh_rpc(&sup, METHOD_MESH_JOIN, join_params).await;
+    let disconnect =
+        queue_mesh_rpc(&sup, METHOD_MESH_DISCONNECT, json!({ "name": "remote" })).await;
+
+    gate.release();
+    assert!(mesh_rpc_result(invite).await.unwrap()["link"].is_string());
+    assert_eq!(mesh_rpc_result(join).await.unwrap()["name"], "remote");
+    assert_eq!(
+        mesh_rpc_result(disconnect).await.unwrap()["remote_removed"],
+        true
+    );
+    timeout(so_testkit::WAIT_TIMEOUT, sup.shutdown())
+        .await
+        .unwrap();
+    timeout(so_testkit::WAIT_TIMEOUT, remote.shutdown())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn queued_mesh_mutations_stop_when_shutdown_interrupts_startup() {
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (remote, _inviter, join_params) = startup_invite(root.path()).await;
+    let (sup, _gate) = gated_startup(root.path(), false).await;
+    let paths = sup.state().paths.clone();
+    let before = std::fs::read(paths.config_toml()).unwrap();
+    let invite = queue_mesh_rpc(&sup, METHOD_MESH_INVITE, Value::Null).await;
+    let join = queue_mesh_rpc(&sup, METHOD_MESH_JOIN, join_params).await;
+    let disconnect = queue_mesh_rpc(
+        &sup,
+        METHOD_MESH_DISCONNECT,
+        json!({ "name": "local-first" }),
+    )
+    .await;
+
+    timeout(so_testkit::WAIT_TIMEOUT, sup.shutdown())
+        .await
+        .unwrap();
+    for rpc in [invite, join, disconnect] {
+        let err = mesh_rpc_result(rpc).await.unwrap_err();
+        assert_eq!(err.code, UNAVAILABLE);
+        assert_eq!(err.message, "supervisor shutting down");
+    }
+    assert_eq!(std::fs::read(paths.config_toml()).unwrap(), before);
+    assert!(!paths.config_dir.join("mesh").exists());
+    assert!(!paths.config_dir.join("machines").exists());
+    timeout(so_testkit::WAIT_TIMEOUT, remote.shutdown())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn local_socket_serves_when_mesh_startup_fails() {
-    use crate::SupervisorClient;
-    use so_core::proto::METHOD_MESH_MACHINES;
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (remote, _inviter, join_params) = startup_invite(root.path()).await;
+    let (sup, gate) = gated_startup(root.path(), true).await;
+    let client = status_client(&sup).await;
+    let invite = queue_mesh_rpc(&sup, METHOD_MESH_INVITE, Value::Null).await;
+    let join = queue_mesh_rpc(&sup, METHOD_MESH_JOIN, join_params).await;
+    let disconnect =
+        queue_mesh_rpc(&sup, METHOD_MESH_DISCONNECT, json!({ "name": "remote" })).await;
 
-    let root = tempfile::Builder::new()
-        .prefix("so-")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let dir = root.path().join("cfg");
-    fsutil::create_private_dirs(&dir).unwrap();
-    // Place a regular file at `<config_dir>/mesh` so Mesh directory setup fails.
-    std::fs::write(dir.join("mesh"), b"not-a-dir").unwrap();
-    let paths = so_core::Paths::from_dir(dir);
-    let mut config = Config::default();
-    config.machine.name = Some("mesh-fail".into());
-    config.mesh.enabled = true;
-    config.mesh.relay = "none".into();
-    let sock = root.path().join("run/so.sock");
-
-    let opts = SupervisorOptions::new(paths, config, sock.clone()).with_setup(default_handlers);
-    let sup = timeout(Duration::from_secs(2), Supervisor::start(opts))
-        .await
-        .expect("Supervisor::start must succeed even when Mesh fails")
-        .unwrap();
-
-    let rows: Vec<Value> = timeout(Duration::from_secs(2), async {
-        let client = SupervisorClient::connect(&sock).await.unwrap();
-        client.hello_inspect("test", "/tmp", None).await.unwrap();
-        let status: Value = client.call(METHOD_STATUS, &()).await.unwrap();
-        assert!(status["pid"].is_number());
+    gate.release();
+    let rows: Vec<Value> = timeout(so_testkit::WAIT_TIMEOUT, async {
         client
             .call(METHOD_MESH_MACHINES, Value::Null)
             .await
@@ -931,7 +1025,59 @@ async fn local_socket_serves_when_mesh_startup_fails() {
     .await
     .expect("local RPCs must succeed even when Mesh fails");
     assert!(rows.is_empty());
-    sup.shutdown().await;
+    for rpc in [invite, join] {
+        assert_eq!(
+            mesh_rpc_result(rpc).await.unwrap_err().message,
+            "could not start Mesh"
+        );
+    }
+    assert_eq!(
+        mesh_rpc_result(disconnect).await.unwrap_err().message,
+        "Mesh is disabled"
+    );
+    timeout(so_testkit::WAIT_TIMEOUT, sup.shutdown())
+        .await
+        .unwrap();
+    timeout(so_testkit::WAIT_TIMEOUT, remote.shutdown())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn peer_machines_waits_for_startup_before_authorizing() {
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (sup, gate) = gated_startup(root.path(), false).await;
+    let (tx, _rx) = mpsc::channel(1);
+    let (_closed, closed) = watch::channel(false);
+    let ctx = ConnCtx::peer(
+        crate::dispatch::Notifier::new(tx),
+        closed,
+        Default::default(),
+        SecretKey::generate().public(),
+    );
+    {
+        let mut machines = std::pin::pin!(local::handle_local(
+            sup.state(),
+            &ctx,
+            METHOD_MESH_MACHINES,
+            &Value::Null,
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(machines.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        gate.release();
+        let err = timeout(so_testkit::WAIT_TIMEOUT, machines)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.message, member_required().message);
+    }
+    timeout(so_testkit::WAIT_TIMEOUT, sup.shutdown())
+        .await
+        .unwrap();
 }
 
 #[derive(Clone, Default)]

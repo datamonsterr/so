@@ -8,8 +8,10 @@ use so_core::proto::{
     METHOD_MESH_MACHINES, MachineRow, MeshJoinParams, RpcError,
 };
 use so_core::{Config, Paths};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
+use tokio::task::JoinSet;
 
+use crate::server::{log_join, wait_shutdown};
 use crate::{ConnCtx, SupervisorState};
 
 use super::{ActiveMesh, Mesh, Ticket, invalid, member_required, unavailable, unreachable};
@@ -18,8 +20,11 @@ pub(crate) struct Lifecycle {
     active: Mutex<Option<ActiveMesh>>,
     operations: Arc<Semaphore>,
     startup: watch::Sender<bool>,
+    tasks: Mutex<Option<JoinSet<()>>>,
     #[cfg(test)]
     pub(crate) peer_waiters: watch::Sender<usize>,
+    #[cfg(test)]
+    pub(crate) local_waiters: watch::Sender<usize>,
     #[cfg(test)]
     pub(crate) startup_gate: Mutex<Option<Arc<super::TestGate>>>,
 }
@@ -30,8 +35,11 @@ impl Default for Lifecycle {
             active: Mutex::new(None),
             operations: Arc::new(Semaphore::new(1)),
             startup: watch::channel(false).0,
+            tasks: Mutex::new(Some(JoinSet::new())),
             #[cfg(test)]
             peer_waiters: watch::channel(0).0,
+            #[cfg(test)]
+            local_waiters: watch::channel(0).0,
             #[cfg(test)]
             startup_gate: Mutex::default(),
         }
@@ -50,11 +58,26 @@ impl Lifecycle {
         Some(permit)
     }
 
-    fn finish_startup(&self, active: Option<ActiveMesh>) {
-        if let Some(active) = active {
-            self.set(active);
+    pub(crate) fn spawn_task(&self, task: impl Future<Output = ()> + Send + 'static) -> bool {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tasks) = tasks.as_mut() else {
+            return false;
+        };
+        while let Some(result) = tasks.try_join_next() {
+            log_join("Mesh lifecycle", result);
         }
-        self.startup.send_replace(false);
+        tasks.spawn(task);
+        true
+    }
+
+    /// Closes admission and waits for work that may still write Mesh or config files.
+    pub(crate) async fn drain_tasks(&self) {
+        let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut tasks) = tasks {
+            while let Some(result) = tasks.join_next().await {
+                log_join("Mesh lifecycle", result);
+            }
+        }
     }
 
     async fn wait_startup(&self) {
@@ -112,6 +135,15 @@ pub(crate) async fn handle_local(
         )));
     }
     if method == METHOD_MESH_MACHINES {
+        let mut shutdown = state.shutdown_signal();
+        tokio::select! {
+            _ = wait_shutdown(&mut shutdown) => return Some(Err(shutting_down())),
+            _ = ctx.closed() => return Some(Err(unavailable("client disconnected"))),
+            _ = state.mesh.wait_startup() => {}
+        }
+        if *shutdown.borrow() {
+            return Some(Err(shutting_down()));
+        }
         if let Some(peer_id) = ctx.peer_endpoint()
             && !state
                 .mesh
@@ -120,22 +152,28 @@ pub(crate) async fn handle_local(
         {
             return Some(Err(member_required()));
         }
-        tokio::select! {
-            _ = ctx.closed() => return Some(Err(unavailable("client disconnected"))),
-            _ = state.mesh.wait_startup() => {}
-        }
         return Some(machines(state).await);
     }
     // Once admitted, a lifecycle change completes even if the local client leaves.
-    let state = Arc::clone(state);
+    let task_state = Arc::clone(state);
     let peer = ctx.peer_endpoint();
     let method = method.to_owned();
     let params = params.clone();
+    let (reply, result) = oneshot::channel();
+    if !state.mesh.spawn_task(async move {
+        let _ = reply.send(local_call(&task_state, peer, &method, &params).await);
+    }) {
+        return Some(Err(shutting_down()));
+    }
     Some(
-        tokio::spawn(async move { local_call(&state, peer, &method, &params).await })
+        result
             .await
             .unwrap_or_else(|_| Err(unavailable("Mesh operation failed"))),
     )
+}
+
+fn shutting_down() -> RpcError {
+    unavailable("supervisor shutting down")
 }
 
 async fn local_call(
@@ -144,16 +182,26 @@ async fn local_call(
     method: &str,
     params: &Value,
 ) -> Result<Value, RpcError> {
-    #[cfg(test)]
-    if peer.is_some() {
-        state.mesh.peer_waiters.send_modify(|count| *count += 1);
+    let mut shutdown = state.shutdown_signal();
+    if *shutdown.borrow() {
+        return Err(shutting_down());
     }
-    let _operation = state
-        .mesh
-        .operations
-        .acquire()
-        .await
-        .map_err(|_| unreachable())?;
+    #[cfg(test)]
+    {
+        let waiters = if peer.is_some() {
+            &state.mesh.peer_waiters
+        } else {
+            &state.mesh.local_waiters
+        };
+        waiters.send_modify(|count| *count += 1);
+    }
+    let _operation = tokio::select! {
+        _ = wait_shutdown(&mut shutdown) => return Err(shutting_down()),
+        permit = state.mesh.operations.acquire() => permit.map_err(|_| unreachable())?,
+    };
+    if *shutdown.borrow() {
+        return Err(shutting_down());
+    }
     let active = state.mesh.current();
     if let Some(peer_id) = peer
         && !active
@@ -303,7 +351,7 @@ impl Drop for StartupGuard<'_> {
 pub(crate) async fn start_background(
     state: Arc<SupervisorState>,
     permit: OwnedSemaphorePermit,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) {
     let _permit = permit;
     let _guard = StartupGuard(&state.mesh);
@@ -316,22 +364,24 @@ pub(crate) async fn start_background(
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(gate) = gate {
+            let mut shutdown = shutdown.clone();
             tokio::select! {
-                _ = crate::server::wait_shutdown(&mut shutdown) => return,
+                _ = wait_shutdown(&mut shutdown) => return,
                 _ = gate.pause() => {}
             }
         }
     }
-    let result = tokio::select! {
-        _ = crate::server::wait_shutdown(&mut shutdown) => return,
-        res = ActiveMesh::start(&state, &state.config) => res,
-    };
+    if *shutdown.borrow() {
+        return;
+    }
+    // Startup can run blocking file writes. Keep the permit until those writes finish.
+    let result = ActiveMesh::start(&state, &state.config).await;
+    if *shutdown.borrow() {
+        return;
+    }
     match result {
-        Ok(mesh) => state.mesh.finish_startup(Some(mesh)),
-        Err(err) => {
-            tracing::warn!(error = %err, "could not start Mesh");
-            state.mesh.finish_startup(None);
-        }
+        Ok(mesh) => state.mesh.set(mesh),
+        Err(err) => tracing::warn!(error = %err, "could not start Mesh"),
     }
 }
 

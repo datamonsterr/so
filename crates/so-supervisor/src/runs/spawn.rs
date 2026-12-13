@@ -733,6 +733,7 @@ mod tests {
             mcp_exe: None,
             decisions: Default::default(),
             http: Default::default(),
+            notification_http: Default::default(),
         });
         let session = SessionRow {
             id: new_id(),
@@ -786,6 +787,7 @@ mod tests {
             mcp_exe: None,
             decisions: Default::default(),
             http: Default::default(),
+            notification_http: Default::default(),
         });
         let session = SessionRow {
             id: new_id(),
