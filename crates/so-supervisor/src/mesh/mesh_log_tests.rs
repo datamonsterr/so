@@ -729,9 +729,11 @@ fn one_author_may_spend_only_32_kib_on_left_entries() {
 #[test]
 fn active_members_are_capped_on_every_replica() {
     let a = SecretKey::generate();
+    let departing = SecretKey::generate();
     let mut history = History::new(a.public());
     history.append(&a, joined(&a, "a")).unwrap();
-    for index in 1..MAX_MEMBERS {
+    history.append(&a, joined(&departing, "m1")).unwrap();
+    for index in 2..MAX_MEMBERS {
         history
             .append(&a, joined(&SecretKey::generate(), &format!("m{index}")))
             .unwrap();
@@ -745,16 +747,8 @@ fn active_members_are_capped_on_every_replica() {
     stored.entries.push(signed.clone());
     assert_eq!(members_of(&stored).len(), MAX_MEMBERS);
     merge_kept_rejected(&mut history, signed);
-    // Leaving frees a slot.
-    let first = history
-        .replay()
-        .unwrap()
-        .members
-        .keys()
-        .find(|id| **id != a.public())
-        .copied()
-        .unwrap();
-    history.append(&a, left(first)).unwrap();
+    // Leaving frees a slot while the founder remains able to sign.
+    history.append(&a, left(departing.public())).unwrap();
     history.append(&a, joined(&extra, "extra")).unwrap();
 }
 
