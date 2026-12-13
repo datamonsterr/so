@@ -55,6 +55,7 @@ export type WorkflowRunDetail = Always<GenWorkflowStatus, 'steps'>
 
 export type {
   AccountFlag,
+  AccountRemoveResult,
   AccountsCfg,
   AckResult,
   AddAccountRequest,

@@ -12,6 +12,11 @@ export interface AccountFlag {
   until: string;
 }
 
+export interface AccountRemoveResult {
+  removed: boolean;
+  warnings?: string[];
+}
+
 export interface AccountView {
   /** Slot-holding runs plus active interactive sessions. */
   active_runs: number;
@@ -23,6 +28,8 @@ export interface AccountView {
   flags?: AccountFlag[] | null;
   harness: Harness;
   headroom?: Headroom[];
+  holder?: string | null;
+  holder_epoch?: number | null;
   name: string;
   /** Quota pools of the account (agy: gemini and claude). */
   pools?: string[] | null;

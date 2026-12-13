@@ -5,8 +5,9 @@ use iroh::{EndpointId, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use so_core::config::valid_machine_name;
-use so_core::proto::RpcError;
+use so_core::proto::{ACCOUNT_BUDGET, RpcError};
 
+use super::account_log::{AccountField, AccountState};
 use super::{Address, invalid, unavailable};
 
 pub(super) const MAX_LOG_BYTES: usize = 512 * 1024;
@@ -15,6 +16,8 @@ const MAX_ENTRIES: usize = 512;
 const SOFT_ENTRIES: usize = MAX_ENTRIES - 64;
 const SOFT_BYTES: usize = MAX_LOG_BYTES - 64 * 1024;
 const MAX_ENTRY_BYTES: usize = 4096;
+const MAX_ACCOUNT_ENTRY_BYTES: usize = 2048;
+const MAX_ACCOUNT_ENTRIES_PER_AUTHOR: usize = 160;
 /// A `Left` lists the revoked author's known entries, so it may be larger.
 const MAX_LEFT_BYTES: usize = 8192;
 const MAX_KNOWN: usize = 120;
@@ -74,9 +77,60 @@ pub(super) enum Body {
         endpoint_id: EndpointId,
         field: Field,
     },
+    AccountSet {
+        account: String,
+        field: AccountField,
+    },
+    AccountRemoved {
+        account: String,
+    },
+    Holder {
+        account: String,
+        endpoint_id: EndpointId,
+        epoch: u64,
+    },
     Merge {
         entries: Vec<String>,
     },
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Setting<'a> {
+    Machine(EndpointId, &'static str),
+    Account(&'a str, &'static str, &'a str),
+}
+
+impl Body {
+    fn setting(&self) -> Option<Setting<'_>> {
+        match self {
+            Self::MachineSet { endpoint_id, field } => {
+                Some(Setting::Machine(*endpoint_id, field.name()))
+            }
+            Self::AccountSet { account, field } => {
+                let (kind, subkey) = field.key();
+                Some(Setting::Account(account, kind, subkey))
+            }
+            Self::AccountRemoved { account } => Some(Setting::Account(account, "removed", "")),
+            Self::Holder { account, .. } => Some(Setting::Account(account, "holder", "")),
+            _ => None,
+        }
+    }
+
+    fn account_name(&self) -> Option<&str> {
+        match self {
+            Self::AccountSet { account, .. }
+            | Self::AccountRemoved { account }
+            | Self::Holder { account, .. } => Some(account),
+            _ => None,
+        }
+    }
+
+    fn is_account(&self) -> bool {
+        self.account_name().is_some()
+    }
+    fn can_vouch(&self) -> bool {
+        matches!(self, Self::Joined { .. } | Self::MachineSet { .. }) || self.is_account()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -112,6 +166,7 @@ pub(super) struct Machine {
 pub(super) struct View {
     pub members: BTreeMap<EndpointId, Machine>,
     pub fields: BTreeMap<(EndpointId, &'static str), Field>,
+    pub accounts: BTreeMap<String, AccountState>,
     pub name_clashes: Vec<(EndpointId, String)>,
     /// Rejected entries, with the reason replay gave. They stay in the log: every replica
     /// holds the union of the verified entries and derives the same view from it.
@@ -121,6 +176,42 @@ pub(super) struct View {
     barred: BTreeSet<Id>,
     #[cfg(test)]
     pub passes: usize,
+}
+
+#[derive(Default)]
+struct RemovalSavings {
+    entries: BTreeSet<Id>,
+    bytes: usize,
+    limited: usize,
+}
+
+impl RemovalSavings {
+    fn count_fits(&self, count: usize, limit: usize) -> bool {
+        // A replacement can use the reserve already occupied by the entries it replaces.
+        let limit = if self.entries.is_empty() {
+            limit
+        } else {
+            limit.max(count)
+        };
+        count - self.entries.len() < limit
+    }
+
+    fn fits(
+        &self,
+        count: usize,
+        bytes: usize,
+        size: usize,
+        soft_count: usize,
+        soft_bytes: usize,
+    ) -> bool {
+        let limit_bytes = if self.entries.is_empty() {
+            soft_bytes
+        } else {
+            soft_bytes.max(bytes)
+        };
+        self.count_fits(count, soft_count)
+            && bytes.saturating_sub(self.bytes).saturating_add(size) <= limit_bytes
+    }
 }
 
 impl Signed {
@@ -173,10 +264,49 @@ impl Signed {
         matches!(self.data.body, Body::Left { .. })
     }
 
+    fn is_account_removal(&self) -> bool {
+        matches!(self.data.body, Body::AccountRemoved { .. })
+    }
+
+    fn counts_toward_account_budget(&self) -> bool {
+        self.data.body.is_account() && !self.is_account_removal()
+    }
+
+    fn rank(&self) -> Result<(u64, Id), RpcError> {
+        Ok((self.data.lamport, self.id()?))
+    }
+
+    fn supersedes_account_entry(&self, older: &Self) -> Result<bool, RpcError> {
+        Ok(self.is_account_removal()
+            && self.data.author == older.data.author
+            && self.data.body.account_name() == older.data.body.account_name()
+            && self.rank()? > older.rank()?)
+    }
+
+    fn removal_savings(&self, entries: &[Self]) -> Result<RemovalSavings, RpcError> {
+        let mut savings = RemovalSavings::default();
+        if self.is_account_removal() {
+            for older in entries {
+                if self.supersedes_account_entry(older)? {
+                    savings.entries.insert(older.id()?);
+                    savings.bytes = savings.bytes.saturating_add(older.encoded_size());
+                    savings.limited += usize::from(older.counts_toward_account_budget());
+                }
+            }
+        }
+        Ok(savings)
+    }
+
+    fn encoded_size(&self) -> usize {
+        serde_json::to_vec(self).map_or(usize::MAX, |bytes| bytes.len() + 1)
+    }
+
     fn verify(&self) -> Result<(), RpcError> {
         let bytes = self.data.canonical()?;
         let limit = if self.is_left() {
             MAX_LEFT_BYTES
+        } else if self.data.body.is_account() {
+            MAX_ACCOUNT_ENTRY_BYTES
         } else {
             MAX_ENTRY_BYTES
         };
@@ -224,6 +354,21 @@ impl Signed {
                 field: Field::Description(description),
                 ..
             } => description.len() <= 1024,
+            Body::AccountSet { account, field } => {
+                so_core::account::validate_account_name(account).is_ok() && field.valid()
+            }
+            Body::AccountRemoved { account } => {
+                so_core::account::validate_account_name(account).is_ok()
+            }
+            Body::Holder {
+                account,
+                endpoint_id,
+                epoch,
+            } => {
+                so_core::account::validate_account_name(account).is_ok()
+                    && *epoch == 1
+                    && *endpoint_id == self.data.author
+            }
             Body::Left { known, .. } => {
                 known.len() <= MAX_KNOWN && known.iter().all(|id| decode_id(id).is_some())
             }
@@ -306,7 +451,7 @@ impl History {
                 }
             }
             body => {
-                if self.soft_full()? {
+                if !body.is_account() && self.soft_full()? {
                     return Err(unavailable("mesh_log_full"));
                 }
                 match &body {
@@ -316,15 +461,14 @@ impl History {
                     {
                         return Err(invalid("mesh_full"));
                     }
-                    Body::MachineSet { endpoint_id, field } => {
-                        // At the Lamport cap a newer own entry could not outrank the older one.
+                    _ if body.setting().is_some() => {
+                        // At the Lamport cap a newer own setting cannot outrank the previous one.
                         let next = self.next_lamport(false);
                         let author = key.public();
                         if self.entries.iter().any(|entry| {
                             entry.data.author == author
                                 && entry.data.lamport >= next
-                                && matches!(&entry.data.body, Body::MachineSet { endpoint_id: target, field: other }
-                                    if target == endpoint_id && other.name() == field.name())
+                                && entry.data.body.setting() == body.setting()
                         }) {
                             return Err(unavailable("mesh_log_full"));
                         }
@@ -335,6 +479,9 @@ impl History {
             }
         };
         let entry = Signed::new(key, self.next_lamport(left), body)?;
+        if entry.data.body.is_account() {
+            self.check_account_append(&entry)?;
+        }
         let id = entry.id()?;
         let mut staged = self.clone();
         let (_, view) = staged.merge_view(vec![entry])?;
@@ -342,6 +489,46 @@ impl History {
             return Err(invalid("mesh_log_invalid"));
         }
         *self = staged;
+        Ok(())
+    }
+
+    fn check_account_append(&self, entry: &Signed) -> Result<(), RpcError> {
+        let budget =
+            |limit: &str| RpcError::new(ACCOUNT_BUDGET, format!("account_budget: {limit}"));
+        if entry.data.canonical()?.len() + 128 > MAX_ACCOUNT_ENTRY_BYTES {
+            return Err(budget("one signed account entry may use at most 2 KiB"));
+        }
+        if entry.counts_toward_account_budget() {
+            let previous = self.entries.iter().filter(|older| {
+                older.data.author == entry.data.author && older.counts_toward_account_budget()
+            });
+            let replacing = entry.data.body.setting().is_some_and(|setting| {
+                previous
+                    .clone()
+                    .any(|older| older.data.body.setting().as_ref() == Some(&setting))
+            });
+            if !replacing && previous.count() >= MAX_ACCOUNT_ENTRIES_PER_AUTHOR {
+                return Err(budget(&format!(
+                    "one author may retain at most {MAX_ACCOUNT_ENTRIES_PER_AUTHOR} account entries other than tombstones"
+                )));
+            }
+        }
+        let savings = entry.removal_savings(&self.entries)?;
+        let bytes = self.encoded_len()?;
+        if !savings.fits(
+            self.entries.len(),
+            bytes,
+            entry.encoded_size(),
+            SOFT_ENTRIES,
+            SOFT_BYTES,
+        ) {
+            if !savings.count_fits(self.entries.len(), SOFT_ENTRIES) {
+                return Err(budget(&format!(
+                    "the shared log reached its {SOFT_ENTRIES}-entry soft limit"
+                )));
+            }
+            return Err(budget("the shared log reached its 448 KiB soft limit"));
+        }
         Ok(())
     }
 
@@ -368,7 +555,7 @@ impl History {
         for entry in &self.entries {
             let id = entry.id()?;
             if entry.data.author == author && !rejected.contains_key(&id) {
-                let set = matches!(entry.data.body, Body::MachineSet { .. });
+                let set = entry.data.body.setting().is_some();
                 mine.push((set, std::cmp::Reverse(entry.data.lamport), id));
             }
         }
@@ -392,8 +579,8 @@ impl History {
             .len())
     }
 
-    /// Establishing a Mesh merge vouches for the other Mesh's membership: its `Joined`
-    /// entries and the `MachineSet` entries of its current members. Members are equal
+    /// Establishing a Mesh merge vouches for the other Mesh's accepted account history
+    /// and `Joined` and `MachineSet` entries for current members. Members are equal
     /// administrators, so this adds no authority (ADR-0022). Its `Left` entries are not
     /// imported: a vouched `Left` could revoke the member that vouched for it, so members
     /// the other Mesh had removed are left out instead.
@@ -409,7 +596,7 @@ impl History {
             let current = match &entry.data.body {
                 Body::Joined { address, .. } => view.members.contains_key(&address.endpoint_id),
                 Body::MachineSet { endpoint_id, .. } => view.members.contains_key(endpoint_id),
-                _ => false,
+                body => body.is_account(),
             };
             if current && !view.rejected.contains_key(&id) && !already_present.contains(&id) {
                 missing.insert(id, entry);
@@ -603,20 +790,60 @@ impl History {
                 fresh.push(entry);
             }
         }
-        fresh.sort_by_key(|entry| !entry.is_left());
+        fresh.sort_by_key(|entry| (!entry.is_left(), !entry.is_account_removal()));
         let mut bytes = merged.encoded_len()?;
+        let mut account_counts = BTreeMap::<EndpointId, usize>::new();
+        for entry in &merged.entries {
+            if entry.counts_toward_account_budget() {
+                *account_counts.entry(entry.data.author).or_default() += 1;
+            }
+        }
+        let mut tombstones = BTreeMap::<(EndpointId, String), (u64, Id)>::new();
+        for entry in &merged.entries {
+            if let Body::AccountRemoved { account } = &entry.data.body {
+                tombstones.insert((entry.data.author, account.clone()), entry.rank()?);
+            }
+        }
         for entry in fresh {
-            let size = serde_json::to_vec(&entry).map_or(usize::MAX, |bytes| bytes.len() + 1);
+            if let Some(account) = entry.data.body.account_name()
+                && let Some(rank) = tombstones.get(&(entry.data.author, account.to_owned()))
+                && *rank > entry.rank()?
+            {
+                continue;
+            }
             let (max_entries, max_bytes) = if entry.is_left() {
                 (MAX_ENTRIES, MAX_LOG_BYTES)
             } else {
                 (SOFT_ENTRIES, SOFT_BYTES)
             };
-            if merged.entries.len() >= max_entries || bytes.saturating_add(size) > max_bytes {
+            let size = entry.encoded_size();
+            let savings = entry.removal_savings(&merged.entries)?;
+            if !savings.fits(merged.entries.len(), bytes, size, max_entries, max_bytes) {
                 tracing::warn!("Mesh log is full; entry dropped");
                 continue;
             }
-            bytes = bytes.saturating_add(size);
+            if entry.counts_toward_account_budget() {
+                let count = account_counts.entry(entry.data.author).or_default();
+                let replacing = entry.data.body.setting().is_some_and(|setting| {
+                    merged.entries.iter().any(|older| {
+                        older.data.author == entry.data.author
+                            && older.data.body.setting().as_ref() == Some(&setting)
+                    })
+                });
+                if !replacing && *count >= MAX_ACCOUNT_ENTRIES_PER_AUTHOR {
+                    tracing::warn!(reason = "account_author_budget", "Mesh log entry rejected");
+                    continue;
+                }
+                *count += usize::from(!replacing);
+            }
+            if let Body::AccountRemoved { account } = &entry.data.body {
+                tombstones.insert((entry.data.author, account.clone()), entry.rank()?);
+                *account_counts.entry(entry.data.author).or_default() -= savings.limited;
+                merged
+                    .entries
+                    .retain(|older| older.id().is_ok_and(|id| !savings.entries.contains(&id)));
+            }
+            bytes = bytes.saturating_sub(savings.bytes).saturating_add(size);
             merged.entries.push(entry);
         }
         merged.compact()?;
@@ -634,33 +861,33 @@ impl History {
         Ok((changed, view))
     }
 
-    /// Drops a `MachineSet` that the same author superseded for the same machine and field,
-    /// whether or not replay accepts either. Every replica applies this to the stored set,
-    /// so the survivor never depends on arrival order and honest churn cannot fill the log.
-    fn compact(&mut self) -> Result<(), RpcError> {
-        let mut newest: BTreeMap<(EndpointId, EndpointId, &'static str), (u64, Id)> =
-            BTreeMap::new();
+    /// Drops older same-author settings for the same field and account entries
+    /// superseded by that author's tombstone, even if replay rejects them.
+    pub(super) fn compact(&mut self) -> Result<(), RpcError> {
+        let mut newest = BTreeMap::new();
         for entry in &self.entries {
-            if let Body::MachineSet { endpoint_id, field } = &entry.data.body {
-                let key = (entry.data.author, *endpoint_id, field.name());
+            if let Some(setting) = entry.data.body.setting() {
                 let rank = (entry.data.lamport, entry.id()?);
-                let slot = newest.entry(key).or_insert(rank);
+                let slot = newest.entry((entry.data.author, setting)).or_insert(rank);
                 *slot = (*slot).max(rank);
             }
         }
         let mut keep = Vec::with_capacity(self.entries.len());
-        for entry in std::mem::take(&mut self.entries) {
-            let superseded = match &entry.data.body {
-                Body::MachineSet { endpoint_id, field } => {
-                    let rank = (entry.data.lamport, entry.id()?);
-                    newest
-                        .get(&(entry.data.author, *endpoint_id, field.name()))
-                        .is_some_and(|newest| *newest != rank)
-                }
-                _ => false,
-            };
-            if !superseded {
-                keep.push(entry);
+        for entry in &self.entries {
+            let rank = entry.rank()?;
+            let removed = entry.data.body.account_name().is_some_and(|account| {
+                newest
+                    .get(&(entry.data.author, Setting::Account(account, "removed", "")))
+                    .is_some_and(|tombstone| *tombstone > rank)
+            });
+            if !removed
+                && entry
+                    .data
+                    .body
+                    .setting()
+                    .is_none_or(|setting| newest.get(&(entry.data.author, setting)) == Some(&rank))
+            {
+                keep.push(entry.clone());
             }
         }
         self.entries = keep;
@@ -700,6 +927,16 @@ impl History {
                 > MAX_LOG_BYTES
         {
             return Err(reject("log_size"));
+        }
+        let mut account_counts = BTreeMap::<EndpointId, usize>::new();
+        for entry in &self.entries {
+            if entry.counts_toward_account_budget() {
+                let count = account_counts.entry(entry.data.author).or_default();
+                *count += 1;
+                if *count > MAX_ACCOUNT_ENTRIES_PER_AUTHOR {
+                    return Err(reject("account_author_budget"));
+                }
+            }
         }
         Ok(())
     }
@@ -846,6 +1083,7 @@ impl History {
                 return Ok(Self::finish(
                     active,
                     fields,
+                    &items,
                     reasons,
                     barred,
                     #[cfg(test)]
@@ -859,6 +1097,7 @@ impl History {
     fn finish(
         active: BTreeMap<EndpointId, ((u64, EndpointId, Id), Machine)>,
         fields: BTreeMap<(EndpointId, &'static str), Field>,
+        items: &[Item<'_>],
         rejected: BTreeMap<Id, &'static str>,
         barred: BTreeSet<Id>,
         #[cfg(test)] passes: usize,
@@ -890,9 +1129,39 @@ impl History {
                 (id, machine)
             })
             .collect();
+        let mut accounts = BTreeMap::<String, AccountState>::new();
+        for item in items {
+            let (_, _, author, id) = item.key;
+            if rejected.contains_key(&id) {
+                continue;
+            }
+            let order = (item.lamport, author, id);
+            match item.body {
+                Body::AccountSet { account, field } => accounts
+                    .entry(account.clone())
+                    .or_default()
+                    .set(order, field),
+                Body::AccountRemoved { account } => {
+                    accounts.entry(account.clone()).or_default().remove(order)
+                }
+                Body::Holder {
+                    account,
+                    endpoint_id,
+                    ..
+                } => accounts
+                    .entry(account.clone())
+                    .or_default()
+                    .claim(order, *endpoint_id),
+                _ => {}
+            }
+        }
+        for account in accounts.values_mut() {
+            account.resolve();
+        }
         View {
             members,
             fields,
+            accounts,
             name_clashes,
             rejected,
             barred,
@@ -987,7 +1256,7 @@ impl<'a> Run<'a> {
             if item.lamport > cap {
                 self.rejected.insert(id, "lamport");
             } else if !member && !self.vouched.contains(&id) {
-                if matches!(item.body, Body::Joined { .. } | Body::MachineSet { .. }) {
+                if item.body.can_vouch() {
                     self.pending.insert(index);
                 } else {
                     self.rejected.insert(id, "non_member_author");
@@ -1055,6 +1324,7 @@ impl<'a> Run<'a> {
                         .insert((*endpoint_id, field.name()), field.clone());
                 }
             }
+            Body::AccountSet { .. } | Body::AccountRemoved { .. } | Body::Holder { .. } => {}
             Body::Merge { .. } => {
                 // Only a member's `Merge` vouches, and only for what has not been applied.
                 self.vouched.extend(item.listed.iter().copied());

@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use so_core::CoreError;
 use so_core::proto::{
-    CAP_EXCEEDED, DECIDER_UNREACHABLE, DEPTH_LIMIT, INTERNAL_ERROR, INVALID_PARAMS,
+    ACCOUNT_BUDGET, CAP_EXCEEDED, DECIDER_UNREACHABLE, DEPTH_LIMIT, INTERNAL_ERROR, INVALID_PARAMS,
     INVALID_REQUEST, METHOD_NOT_FOUND, NOT_FOUND, PARSE_ERROR, RpcError, TIMEOUT, UNAVAILABLE,
 };
 use so_store::StoreError;
@@ -83,7 +83,7 @@ impl ApiError {
     pub fn from_rpc(e: RpcError) -> Self {
         let status = match e.code {
             NOT_FOUND => StatusCode::NOT_FOUND,
-            CAP_EXCEEDED | DEPTH_LIMIT => StatusCode::CONFLICT,
+            ACCOUNT_BUDGET | CAP_EXCEEDED | DEPTH_LIMIT => StatusCode::CONFLICT,
             INVALID_PARAMS => StatusCode::UNPROCESSABLE_ENTITY,
             UNAVAILABLE => StatusCode::SERVICE_UNAVAILABLE,
             TIMEOUT => StatusCode::GATEWAY_TIMEOUT,

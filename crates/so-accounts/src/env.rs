@@ -126,11 +126,30 @@ fn harness_vars(account: &AccountFile, host: &HostEnv, home: &Path) -> Vec<(Stri
     }
 }
 
+/// A standalone account can launch locally. A Mesh account needs its local Holder marker.
+pub fn require_holder(account: &AccountFile) -> Result<()> {
+    if let Some(holder) = &account.holder
+        && !account.held_locally()
+    {
+        return Err(AccountsError::HeldElsewhere {
+            name: account.name.clone(),
+            holder: holder.clone(),
+            local: account
+                .local_machine
+                .as_deref()
+                .unwrap_or("local")
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Builds the launch recipe, the same for supervised runs and interactive wrapper
 /// launches. No recipe needs bwrap (ADR-0005): agy reads its account from
 /// `--gemini_dir=<home>/.gemini` and never binds it over `~/.gemini`; the agy driver
 /// adds its own bwrap wrapper for supervised runs.
 pub fn build_launch(account: &AccountFile, host: &HostEnv) -> Result<Launch> {
+    require_holder(account)?;
     #[cfg(windows)]
     if account.harness == Harness::Agy {
         return Err(AccountsError::io(
@@ -305,5 +324,27 @@ mod tests {
         // Present but not executable does not count.
         std::fs::write(d.path().join("bin/plain"), "x").unwrap();
         assert!(resolve_binary("plain", Some(&path)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod holder_tests {
+    use super::*;
+
+    #[test]
+    fn holder_may_launch_and_other_machines_get_move_hint() {
+        let mut account =
+            AccountFile::new("codex-acc3", Harness::Codex, "~/.codex-acc3", "codex").unwrap();
+        assert!(require_holder(&account).is_ok());
+        account.holder = Some("a".into());
+        account.holder_epoch = Some(1);
+        account.held_here = Some(true);
+        assert!(require_holder(&account).is_ok());
+        account.held_here = Some(false);
+        account.local_machine = Some("b".into());
+        assert_eq!(
+            require_holder(&account).unwrap_err().to_string(),
+            "account codex-acc3 is held by a; run: so account move codex-acc3 b",
+        );
     }
 }

@@ -154,10 +154,59 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// Replaces the local projection of operator flags, independently of local quota flags.
+    pub fn project_mesh_account_flags(&self, flags: &[FlagRow]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let previous = {
+            let mut sql = tx
+                .prepare("DELETE FROM mesh_account_flags RETURNING account, pool, until, reason")?;
+            sql.query_map([], map_flag)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for flag in flags {
+            let reason = previous
+                .iter()
+                .find(|row| {
+                    row.account == flag.account
+                        && row.pool == flag.pool
+                        && row.until.timestamp_micros() == flag.until.timestamp_micros()
+                })
+                .map_or(flag.reason.as_str(), |row| row.reason.as_str());
+            tx.execute(
+                "INSERT INTO mesh_account_flags (account, pool, until, reason) VALUES (?1, ?2, ?3, ?4)",
+                params![flag.account, flag.pool, ts_to_sql(&flag.until), reason],
+            )?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// Stores the initiating Operator's reason locally for the current projected expiry.
+    pub fn annotate_mesh_account_flags(
+        &self,
+        account: &str,
+        pools: &[String],
+        until: DateTime<Utc>,
+        reason: &str,
+    ) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for pool in pools {
+            tx.execute(
+                "UPDATE mesh_account_flags SET reason = ?4 WHERE account = ?1 AND pool = ?2 AND until = ?3",
+                params![account, pool, ts_to_sql(&until), reason],
+            )?;
+        }
+        Ok(tx.commit()?)
+    }
+
     pub fn get_flag(&self, account: &str, pool: &str) -> Result<Option<FlagRow>> {
         let conn = self.conn();
         let mut st = conn.prepare(
-            "SELECT account, pool, until, reason FROM flags WHERE account = ?1 AND pool = ?2",
+            "SELECT account, pool, until, reason FROM flags WHERE account = ?1 AND pool = ?2
+             UNION ALL
+             SELECT account, pool, until, reason FROM mesh_account_flags WHERE account = ?1 AND pool = ?2
+             ORDER BY until DESC LIMIT 1",
         )?;
         let mut rows = st.query_map([account, pool], map_flag)?;
         Ok(rows.next().transpose()?)
@@ -167,8 +216,15 @@ impl Store {
     pub fn active_flags(&self, now: DateTime<Utc>, limit: usize) -> Result<Vec<FlagRow>> {
         let conn = self.conn();
         let mut st = conn.prepare(
-            "SELECT account, pool, until, reason FROM flags WHERE until > ?1 \
-             ORDER BY account, pool LIMIT ?2",
+            "SELECT account, pool, until, reason FROM (
+                SELECT account, pool, until, reason,
+                       row_number() OVER (PARTITION BY account, pool ORDER BY until DESC) AS rank
+                FROM (
+                    SELECT account, pool, until, reason FROM flags WHERE until > ?1
+                    UNION ALL
+                    SELECT account, pool, until, reason FROM mesh_account_flags WHERE until > ?1
+                )
+             ) WHERE rank = 1 ORDER BY account, pool LIMIT ?2",
         )?;
         let rows = st.query_map(params![ts_to_sql(&now), limit as i64], map_flag)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

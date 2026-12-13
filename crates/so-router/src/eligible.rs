@@ -114,6 +114,7 @@ pub fn usable_accounts<'a>(
         .iter()
         .filter(|a| {
             a.file.enabled
+                && a.file.held_locally()
                 && a.file.harness == harness
                 && a.active < a.file.cap
                 && a.pools.get(pool).is_some_and(|p| p.available)

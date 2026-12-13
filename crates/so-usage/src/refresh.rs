@@ -65,6 +65,7 @@ impl UsageRefresher {
                 match AccountFile::load(&path) {
                     Ok(account)
                         if account.enabled
+                            && account.held_locally()
                             && matches!(account.harness, Harness::Codex | Harness::Agy) =>
                     {
                         match sign_in_state(&account, &host) {

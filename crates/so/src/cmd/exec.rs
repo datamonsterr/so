@@ -20,6 +20,8 @@ pub fn run(ctx: &Ctx, account: &str, args: &[String]) -> Result<std::convert::In
         return Err(CliError::not_found(format!("account `{account}` not found")).into());
     }
     let acc = AccountFile::load(&file).with_context(|| format!("account `{account}`"))?;
+    so_accounts::env::require_holder(&acc)
+        .map_err(|err| CliError::new(crate::exit::FAILURE, err.to_string()))?;
     let host = ctx.host()?;
     let launch =
         build_launch(&acc, &host).with_context(|| format!("cannot launch account `{account}`"))?;

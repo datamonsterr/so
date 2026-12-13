@@ -5,19 +5,18 @@ use std::sync::Arc;
 use chrono::{TimeDelta, Utc};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use so_accounts::manage::AddOptions;
 use so_core::proto::{
     AccountAddParams, AccountFlagParams, AccountFlagUntil, AccountLoginRef, AccountNameParams,
     AccountRemoveParams, AccountRemoveResult, EmptyParams, INVALID_PARAMS, METHOD_ACCOUNT_ADD,
     METHOD_ACCOUNT_DISABLE, METHOD_ACCOUNT_ENABLE, METHOD_ACCOUNT_FLAG, METHOD_ACCOUNT_LIST,
     METHOD_ACCOUNT_LOGIN_CANCEL, METHOD_ACCOUNT_LOGIN_POLL, METHOD_ACCOUNT_LOGIN_START,
-    METHOD_ACCOUNT_REMOVE, METHOD_NOT_FOUND, RpcError,
+    METHOD_ACCOUNT_REMOVE, METHOD_NOT_FOUND, MeshAccountMutation, RpcError,
 };
 
 use crate::account_login;
 use crate::dispatch::internal;
 use crate::server::SupervisorState;
-use crate::services::{accounts, config_write_lock};
+use crate::services::accounts;
 
 pub(crate) const OPERATOR_METHODS: &[&str] = &[
     METHOD_ACCOUNT_ADD,
@@ -57,63 +56,84 @@ pub(crate) async fn handle(
             let p: AccountLoginRef = params(value)?;
             json(state.logins.cancel(&p.login_id).await?)
         }
-        _ => {
-            let (state, method) = (state.clone(), method.to_string());
-            tokio::task::spawn_blocking(move || edit(&state, &method, value))
+        METHOD_ACCOUNT_LIST => {
+            let _: EmptyParams = if value.is_null() {
+                EmptyParams::default()
+            } else {
+                params(value)?
+            };
+            let state = state.clone();
+            tokio::task::spawn_blocking(move || json(accounts::list(&state)?))
                 .await
                 .map_err(internal)?
         }
-    }
-}
-
-fn edit(state: &SupervisorState, method: &str, value: Value) -> Result<Value, RpcError> {
-    if method == METHOD_ACCOUNT_LIST {
-        let _: EmptyParams = if value.is_null() {
-            EmptyParams::default()
-        } else {
-            params(value)?
-        };
-        return json(accounts::list(state)?);
-    }
-    // Serialize file changes and login launch. Once started, a login runs independently.
-    let _lock = config_write_lock();
-    match method {
         METHOD_ACCOUNT_ADD => {
             let p: AccountAddParams = params(value)?;
-            let options = AddOptions {
-                home: p.home.as_deref(),
-                cap: p.cap,
-                priority: p.priority,
-                pools: p.pools,
-            };
-            json(accounts::add_with_options(
-                state, p.harness, &p.name, options,
-            )?)
+            json(
+                accounts::edit_view(
+                    state,
+                    MeshAccountMutation::Add {
+                        harness: p.harness,
+                        name: Some(p.name),
+                        count: 1,
+                        home: p.home,
+                        cap: p.cap,
+                        priority: p.priority,
+                        pools: p.pools,
+                    },
+                )
+                .await?,
+            )
         }
         METHOD_ACCOUNT_ENABLE | METHOD_ACCOUNT_DISABLE => {
             let p: AccountNameParams = params(value)?;
-            json(accounts::set_enabled(
-                state,
-                &p.name,
-                method == METHOD_ACCOUNT_ENABLE,
-            )?)
+            json(
+                accounts::edit_view(
+                    state,
+                    MeshAccountMutation::Patch {
+                        name: p.name,
+                        enabled: Some(method == METHOD_ACCOUNT_ENABLE),
+                        cap: None,
+                        priority: None,
+                        pools: None,
+                    },
+                )
+                .await?,
+            )
         }
         METHOD_ACCOUNT_FLAG => {
             let p: AccountFlagParams = params(value)?;
-            let action = flag_action(p.clear, p.until)?;
-            json(accounts::flag(
-                state,
-                &p.name,
-                p.pool.as_deref(),
-                action,
-                p.reason.as_deref(),
-            )?)
+            let until = match flag_action(p.clear, p.until)? {
+                accounts::FlagAction::Clear => None,
+                accounts::FlagAction::Until(until) => Some(until),
+            };
+            json(
+                accounts::edit_view(
+                    state,
+                    MeshAccountMutation::Flag {
+                        name: p.name,
+                        pool: p.pool,
+                        until,
+                        reason: p.reason,
+                    },
+                )
+                .await?,
+            )
         }
         METHOD_ACCOUNT_REMOVE => {
             let p: AccountRemoveParams = params(value)?;
-            state.logins.ensure_idle(&p.name)?;
-            accounts::remove(state, &p.name, p.purge)?;
-            json(AccountRemoveResult { removed: true })
+            let (_, warnings) = accounts::edit_with_warnings(
+                state,
+                MeshAccountMutation::Remove {
+                    name: p.name,
+                    purge: p.purge,
+                },
+            )
+            .await?;
+            json(AccountRemoveResult {
+                removed: true,
+                warnings,
+            })
         }
         _ => Err(RpcError::new(METHOD_NOT_FOUND, "unknown account method")),
     }

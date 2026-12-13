@@ -1,5 +1,6 @@
 //! Machine identity, signed membership and the Mesh transport (SPEC 22).
 
+mod account_log;
 mod discovery;
 mod identity;
 mod invite;
@@ -572,6 +573,15 @@ impl Mesh {
                 if let Ok(sample) = mesh.sample_status(&state).await {
                     mesh.publish_status(sample);
                 }
+            }
+        });
+        let members = Arc::clone(&self.members);
+        tasks.spawn(async move {
+            let mut tick = interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let _ = members.refresh_sign_ins().await;
             }
         });
         loop {

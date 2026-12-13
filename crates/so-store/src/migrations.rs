@@ -178,8 +178,20 @@ CREATE TABLE mesh_status (
 );
 ";
 
+const V15: &str = "
+CREATE TABLE mesh_account_flags (
+    account TEXT NOT NULL,
+    pool TEXT NOT NULL,
+    until TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (account, pool)
+);
+";
+
 /// Ordered migrations; entry `i` brings the database to version `i + 1`.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14];
+const MIGRATIONS: &[&str] = &[
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15,
+];
 
 /// Latest schema version known to this build.
 pub fn latest_version() -> i64 {

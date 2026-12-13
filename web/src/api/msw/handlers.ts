@@ -130,7 +130,7 @@ export function createHandlers({ large = false, largeOptions }: HandlerOptions =
       if (!base) return apiError(404, -32003, `account ${String(params.name)} not found`)
       return HttpResponse.json({ ...base, ...((await request.json()) as object) })
     }),
-    http.delete(`${B}/accounts/:name`, () => HttpResponse.json(ok)),
+    http.delete(`${B}/accounts/:name`, () => HttpResponse.json({ removed: true })),
     http.post(`${B}/accounts/:name/flag`, ({ params }) => HttpResponse.json(fx.accounts.find((a) => a.name === params.name) ?? fx.accounts[0])),
     http.post(`${B}/accounts/:name/login`, ({ params }) =>
       // Claude accounts sign in with a command; the others use a device code. The harness is what the

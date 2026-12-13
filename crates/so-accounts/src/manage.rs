@@ -408,6 +408,22 @@ fn check_purge(
     Ok(Some(chome))
 }
 
+/// Validates a purge while the account and its local ownership are still present.
+pub fn prepare_purge(
+    paths: &Paths,
+    cfg: &Config,
+    host: &HostEnv,
+    account: &AccountFile,
+) -> Result<Option<PathBuf>> {
+    let home = host.expand(&account.home)?;
+    check_purge(paths, cfg, host, account, &home)
+}
+
+/// Deletes only the validated local credential directory.
+pub fn purge_home(home: &Path) -> Result<()> {
+    std::fs::remove_dir_all(home).map_err(|e| AccountsError::io(home, e))
+}
+
 /// Removes the account's credential home (with `purge`, after safety checks),
 /// then its managed wrapper, then the account file last. Safety checks run
 /// first, so a refusal changes nothing.
@@ -417,14 +433,8 @@ pub fn remove(paths: &Paths, cfg: &Config, host: &HostEnv, name: &str, purge: bo
         return Err(AccountsError::NotFound(name.to_string()));
     }
     let account = AccountFile::load(&file)?;
-    let home = host.expand(&account.home)?;
-    let victim = if purge {
-        check_purge(paths, cfg, host, &account, &home)?
-    } else {
-        None
-    };
-    if let Some(v) = victim {
-        std::fs::remove_dir_all(&v).map_err(|e| AccountsError::io(&v, e))?;
+    if purge && let Some(home) = prepare_purge(paths, cfg, host, &account)? {
+        purge_home(&home)?;
     }
     remove_wrapper(&wrapper_dir(cfg, host)?, name)?;
     std::fs::remove_file(&file).map_err(|e| AccountsError::io(&file, e))?;
@@ -460,6 +470,7 @@ pub struct LoginPlan {
 }
 
 pub fn login_command(account: &AccountFile, host: &HostEnv, has_tty: bool) -> Result<LoginPlan> {
+    crate::env::require_holder(account)?;
     let bin = account.binary.clone();
     let wrapper_note = |msg: &str| Some(msg.to_string());
     let env = build_launch_vars(account, host)?;
@@ -493,6 +504,56 @@ pub fn login_command(account: &AccountFile, host: &HostEnv, has_tty: bool) -> Re
             note: wrapper_note("sign in from inside the agy session"),
         },
     })
+}
+
+/// Materializes a projected account, publishing the file after the home and wrapper are ready.
+pub fn project(paths: &Paths, cfg: &Config, host: &HostEnv, account: &AccountFile) -> Result<()> {
+    account.validate()?;
+    let home = host.expand(&account.home)?;
+    if account.held_here == Some(false) {
+        let check_dir = |dir: &Path| match std::fs::symlink_metadata(dir) {
+            Ok(metadata) if !metadata.is_dir() => Err(AccountsError::io(
+                dir,
+                std::io::Error::other("invalid Mesh credential directory"),
+            )),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(AccountsError::io(dir, error))
+            }
+            _ => Ok(()),
+        };
+        if let Some(parent) = home.parent() {
+            check_dir(parent)?;
+        }
+        check_dir(&home)?;
+        let credential_dir = if account.harness == Harness::Agy {
+            home.join(".gemini")
+        } else {
+            home
+        };
+        check_dir(&credential_dir)?;
+        so_core::fsutil::create_private_dirs(&credential_dir)
+            .map_err(|e| AccountsError::io(&credential_dir, e))?;
+    }
+    let dir = wrapper_dir(cfg, host)?;
+    let wrapper = dir.join(&account.name);
+    let needs_wrapper = !is_managed(&wrapper);
+    if needs_wrapper {
+        if wrapper.symlink_metadata().is_ok() {
+            return Err(AccountsError::ShadowsCommand {
+                name: account.name.clone(),
+                path: wrapper,
+            });
+        }
+        ensure_no_shadow(cfg, host, &account.name)?;
+        write_wrapper(&dir, &paths.wrappers_bak_dir(), &account.name, SELF_EXE)?;
+    }
+    if let Err(err) = account.save(paths) {
+        if needs_wrapper {
+            let _ = remove_wrapper(&dir, &account.name);
+        }
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

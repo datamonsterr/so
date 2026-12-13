@@ -20,6 +20,8 @@ use super::mesh_log::{Body, History, Signed, View};
 use super::status::{RateLimit, Status};
 use super::{Address, member_required, private_dir, unavailable};
 
+mod account_mutation;
+mod account_projection;
 mod projection;
 mod status_store;
 
@@ -78,6 +80,7 @@ struct MembershipChanges {
     invites: Invites,
     pairing: bool,
     history: Option<History>,
+    sign_in_observations: BTreeMap<String, so_core::proto::SignInState>,
 }
 
 #[cfg(test)]
@@ -129,6 +132,9 @@ pub(super) struct Members {
     /// Serializes durable admission, promotion and revocation on blocking workers.
     changes: Mutex<MembershipChanges>,
     pairing: AtomicBool,
+    account_projection_dirty: AtomicBool,
+    has_held_accounts: AtomicBool,
+    account_skips: Mutex<BTreeMap<String, String>>,
     changed: Notify,
     name: Mutex<Option<String>>,
     pub revision: watch::Sender<u64>,
@@ -229,8 +235,14 @@ impl Members {
                 invites,
                 pairing: true,
                 history,
+                sign_in_observations: BTreeMap::new(),
             }),
             pairing: AtomicBool::new(true),
+            account_projection_dirty: AtomicBool::new(false),
+            has_held_accounts: AtomicBool::new(false),
+            account_skips: Mutex::new(so_core::account::mesh_account_skips(
+                &so_core::Paths::from_dir(config_dir.to_owned()),
+            )),
             changed: Notify::new(),
             name: Mutex::new(None),
             revision: watch::channel(0).0,
@@ -243,12 +255,30 @@ impl Members {
             #[cfg(test)]
             remove_gate: Mutex::default(),
         };
-        if let Some(history) = members.changes().history.as_ref() {
-            let view = history
-                .replay()
-                .map_err(|err| io::Error::other(err.message))?;
-            members.refresh_projection(&view);
-            members.apply_view(view);
+        {
+            let mut changes = members.changes();
+            if let Some(mut history) = changes.history.clone() {
+                // Upgrade histories written before account tombstones reclaimed their entries.
+                let before = history.entries.len();
+                history
+                    .compact()
+                    .map_err(|error| io::Error::other(error.message))?;
+                let compacted = before != history.entries.len();
+                let view = history
+                    .replay()
+                    .map_err(|error| io::Error::other(error.message))?;
+                let adopted = view.members.contains_key(&members.key.public())
+                    && members.adopt_accounts(&mut history, &view);
+                if compacted || adopted {
+                    members
+                        .install(&mut changes, history)
+                        .map_err(|error| io::Error::other(error.message))?;
+                } else {
+                    members.refresh_projection(&view);
+                    members.refresh_accounts(&view);
+                    members.apply_view(view);
+                }
+            }
         }
         for (id, status, received_at) in members.store.mesh_statuses().map_err(io::Error::other)? {
             if let (Ok(id), Ok(status)) = (id.parse(), serde_json::from_str(&status))
@@ -517,6 +547,7 @@ impl Members {
                 tracing::warn!("could not finalize Mesh promotion journal");
             }
             members.refresh_projection(&view);
+            members.refresh_accounts(&view);
             members.apply_view(view);
             changes.history = Some(history);
             members.set_connection(&conn, "", true)?;
@@ -540,6 +571,8 @@ impl Members {
         for (member, _) in self.list() {
             history.append(&self.key, member.into_joined(true))?;
         }
+        let view = history.replay()?;
+        self.adopt_accounts(&mut history, &view);
         Ok(history)
     }
 
@@ -590,6 +623,7 @@ impl Members {
     ) -> Result<(), RpcError> {
         self.update(move |members, changes| {
             let mut history = history.checked(id)?;
+            history.compact()?;
             if !history
                 .replay()?
                 .members
@@ -614,6 +648,8 @@ impl Members {
                 merged.record_name_clashes(&members.key)?;
                 history = merged;
             }
+            let view = history.replay()?;
+            members.adopt_accounts(&mut history, &view);
             members.install(changes, history)
         })
         .await
@@ -699,6 +735,7 @@ impl Members {
             .write_mesh_history(&encoded, None)
             .map_err(|_| unavailable("mesh_log_storage_failure"))?;
         self.refresh_projection(&view);
+        self.refresh_accounts(&view);
         self.apply_view(view);
         changes.history = Some(history);
         Ok(())
