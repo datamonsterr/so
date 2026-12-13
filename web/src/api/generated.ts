@@ -330,7 +330,7 @@ export interface Event {
 }
 
 /** Every event type of SPEC 12. */
-export type EventType = "run_queued" | "run_started" | "state_changed" | "run_finished" | "attempt_started" | "failover" | "route_decision" | "tool_call_started" | "tool_call_finished" | "assistant_message" | "progress" | "message_sent" | "question_asked" | "question_answered" | "usage" | "user_joined" | "user_left" | "join_command_issued" | "stall_detected" | "nudge_sent" | "escalated" | "worktree_created" | "worktree_removed" | "check_result" | "review_accepted" | "review_rejected" | "report_extracted" | "advisor_requested" | "advisor_answered" | "advisor_failed";
+export type EventType = "run_queued" | "run_started" | "state_changed" | "run_finished" | "attempt_started" | "failover" | "route_decision" | "tool_call_started" | "tool_call_finished" | "assistant_message" | "assistant_delta" | "approval_requested" | "approval_resolved" | "turn_interrupted" | "tool_call_delta" | "progress" | "message_sent" | "question_asked" | "question_answered" | "usage" | "user_joined" | "user_left" | "join_command_issued" | "stall_detected" | "nudge_sent" | "escalated" | "worktree_created" | "worktree_removed" | "check_result" | "review_accepted" | "review_rejected" | "report_extracted" | "advisor_requested" | "advisor_answered" | "advisor_failed";
 
 export interface FlagRequest {
   clear?: boolean;

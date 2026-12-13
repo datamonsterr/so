@@ -13,6 +13,7 @@ mod http;
 pub mod insights;
 pub mod jev;
 pub mod levels;
+pub mod machine;
 pub mod route;
 pub mod select;
 pub mod system_one;
