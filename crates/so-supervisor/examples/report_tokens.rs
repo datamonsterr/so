@@ -92,6 +92,7 @@ fn build_raw_run_view(
         created_at: Some(row.created_at),
         finished_at: row.finished_at,
         messages,
+        machine: None,
     };
     Ok(serde_json::to_value(view)?)
 }

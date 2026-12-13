@@ -23,22 +23,26 @@ fn map(r: &Row<'_>) -> rusqlite::Result<MessageRow> {
     })
 }
 
+pub(crate) fn insert_message_on(conn: &rusqlite::Connection, m: &MessageRow) -> Result<()> {
+    conn.execute(
+        &format!("INSERT INTO messages ({COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)"),
+        params![
+            m.id,
+            m.session_id,
+            m.from_run,
+            m.to_run,
+            enum_to_sql(&m.kind),
+            m.body,
+            ts_to_sql(&m.created_at),
+            opt_ts_to_sql(&m.read_at)
+        ],
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub fn insert_message(&self, m: &MessageRow) -> Result<()> {
-        self.conn().execute(
-            &format!("INSERT INTO messages ({COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)"),
-            params![
-                m.id,
-                m.session_id,
-                m.from_run,
-                m.to_run,
-                enum_to_sql(&m.kind),
-                m.body,
-                ts_to_sql(&m.created_at),
-                opt_ts_to_sql(&m.read_at)
-            ],
-        )?;
-        Ok(())
+        insert_message_on(&self.conn(), m)
     }
 
     /// Unread messages of a session addressed to `to_run` (`None` = the orchestrator).

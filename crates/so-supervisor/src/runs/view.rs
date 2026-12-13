@@ -74,7 +74,7 @@ pub struct WaitOutcome {
 }
 
 impl RunManager {
-    fn join_for(&self, row: &RunRow) -> Option<JoinCommand> {
+    pub(crate) fn join_for(&self, row: &RunRow) -> Option<JoinCommand> {
         let live = lock(&self.inner.runs)
             .get(&row.id)
             .and_then(|rt| rt.live.as_ref().map(|l| l.join.clone()));
@@ -126,7 +126,13 @@ impl RunManager {
         }
         let skip = events.len().saturating_sub(RECENT_EVENTS);
         let recent_events = events.into_iter().skip(skip).collect();
-        let join = self.join_for(&row);
+        let id = row.id.clone();
+        let remote = self.db(move |s| s.get_remote_run(&id)).await?;
+        let join = if remote.is_some() {
+            None
+        } else {
+            self.join_for(&row)
+        };
         let rid = row.id.clone();
         let messages = self
             .db(move |s| s.list_messages_by_run(&rid, ALL_EVENTS))
@@ -159,10 +165,21 @@ impl RunManager {
             worktree: row.worktree_path,
             branch: row.branch,
             diff,
-            join_command: join.as_ref().map(|j| display_argv(&j.argv)),
-            join_cwd: join.as_ref().map(|j| j.cwd.to_string_lossy().into_owned()),
+            join_command: match &remote {
+                // Joining is done on the Machine that runs it (ADR-0022 §7).
+                Some(r) => r
+                    .join_command
+                    .as_ref()
+                    .map(|c| format!("on {}: {c}", r.machine)),
+                None => join.as_ref().map(|j| display_argv(&j.argv)),
+            },
+            join_cwd: match &remote {
+                Some(r) => r.join_cwd.clone(),
+                None => join.as_ref().map(|j| j.cwd.to_string_lossy().into_owned()),
+            },
             join_env: join
                 .as_ref()
+                .filter(|_| remote.is_none())
                 .map(|j| j.env.iter().map(|(k, _)| k.clone()).collect())
                 .unwrap_or_default(),
             name: row.name,
@@ -173,6 +190,7 @@ impl RunManager {
             created_at: Some(row.created_at),
             finished_at: row.finished_at,
             messages,
+            machine: remote.map(|r| r.machine),
         })
     }
 
@@ -185,8 +203,32 @@ impl RunManager {
         cap: usize,
         mode: DiffMode,
     ) -> R<Option<RunDiff>> {
-        let Some(created) = crate::services::worktrees::created_of(row) else {
-            return Ok(None);
+        let created = match crate::services::worktrees::created_of(row) {
+            Some(created) => created,
+            None => {
+                // A Remote run's work is in `refs/so/remote`, made current first.
+                if self.remote_of(&row.id).await?.is_none() {
+                    return Ok(None);
+                }
+                let refreshed = self.refresh_remote_branch(&row.id).await;
+                let id = row.id.clone();
+                let fresh = self.db(move |s| s.get_run(&id)).await?;
+                match fresh.as_ref().and_then(Self::mirror_created) {
+                    Some(created) => {
+                        // What was fetched before still shows when the Machine cannot be reached.
+                        if let Err(error) = refreshed {
+                            tracing::debug!(run = %row.id, error = %error.message, "could not refresh the branch");
+                        }
+                        created
+                    }
+                    // No branch here: a Machine that could not be asked is an error, not an
+                    // empty diff.
+                    None => {
+                        refreshed?;
+                        return Ok(None);
+                    }
+                }
+            }
         };
         let branch = created.branch.clone();
         let failed = |error: String| RunDiff {

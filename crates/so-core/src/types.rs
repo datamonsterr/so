@@ -214,11 +214,14 @@ str_enum!(RunState, |s| CoreError::UnknownValue { kind: "run state", value: s },
 pub enum SessionKind {
     Orchestrator,
     Interactive,
+    /// A Machine's stand-in for an origin Machine's session (SPEC 22.6).
+    Remote,
 }
 
 str_enum!(SessionKind, |s| CoreError::UnknownValue { kind: "session kind", value: s }, {
     Orchestrator => "orchestrator",
     Interactive => "interactive",
+    Remote => "remote",
 });
 
 /// One routable combination of harness, model and effort (SPEC 8.2). Its text form is the

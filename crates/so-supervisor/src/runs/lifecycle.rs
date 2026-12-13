@@ -125,7 +125,7 @@ impl Outcome {
         }
     }
 
-    fn cancelled() -> Self {
+    pub(crate) fn cancelled() -> Self {
         Self {
             to: RunState::Cancelled,
             error_kind: None,
@@ -589,6 +589,14 @@ impl RunManager {
             .or_else(|| row.prompt.clone())
             .unwrap_or_default();
         let (id, cwd) = (row.id.clone(), cwd.to_path_buf());
+        // A Remote run starts from the commit its origin sent (SPEC 22.6).
+        let remote_base = {
+            let id = id.clone();
+            self.db(move |s| s.get_remote_origin(&id))
+                .await
+                .map_err(|e| e.message)?
+                .map(|origin| origin.base_commit)
+        };
         let (created, rel, base_branch) = self
             .blocking(move || {
                 let info = worktree::repo_info(&cwd)
@@ -604,8 +612,15 @@ impl RunManager {
                     .unwrap_or(Path::new(""))
                     .to_path_buf();
                 let base_branch = worktree::current_branch(&info.toplevel);
-                worktree::create(&info, &template, &prefix, &hint, &id)
-                    .map(|c| (c, rel, base_branch))
+                worktree::create_at(
+                    &info,
+                    &template,
+                    &prefix,
+                    &hint,
+                    &id,
+                    remote_base.as_deref(),
+                )
+                .map(|c| (c, rel, base_branch))
             })
             .await
             .map_err(|e| e.message)??;
@@ -1024,6 +1039,10 @@ impl RunManager {
         if row.state.is_terminal() {
             return;
         }
+        // A Remote run's report was made by its Machine.
+        if matches!(self.remote_of(run_id).await, Ok(Some(_))) {
+            return;
+        }
         let checkpoints: Vec<so_core::Checkpoint> = row
             .checkpoints_json
             .as_deref()
@@ -1263,6 +1282,10 @@ impl RunManager {
         match self.db(move |s| s.get_run(&id)).await {
             Ok(Some(r)) if r.state.is_active() => {}
             _ => return false,
+        }
+        // Another Machine carries out the cancel of a run it runs.
+        if let Ok(Some(remote)) = self.remote_of(run_id).await {
+            return self.cancel_mirror(run_id, &remote).await;
         }
         // Flag first: a launch in flight sees it, and a live process is found below.
         let control = {

@@ -72,6 +72,18 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 /// `git -C cwd rev-parse --show-toplevel` plus dirty and HEAD checks. `None` when `cwd` is
 /// not inside a git repository.
 pub fn repo_info(cwd: &Path) -> Option<RepoInfo> {
+    // A bare repository (a Machine's Repo cache, SPEC 22.6) has no working tree: its
+    // directory is the top level, and it has "a HEAD" when it holds any commit.
+    if git(cwd, &["rev-parse", "--is-bare-repository"]).is_ok_and(|b| b == "true") {
+        let toplevel = PathBuf::from(git(cwd, &["rev-parse", "--absolute-git-dir"]).ok()?);
+        let has_head =
+            git(&toplevel, &["rev-list", "-n", "1", "--all"]).is_ok_and(|s| !s.is_empty());
+        return Some(RepoInfo {
+            toplevel,
+            dirty: false,
+            has_head,
+        });
+    }
     let toplevel = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"]).ok()?);
     let has_head = git(&toplevel, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
     let dirty = git(&toplevel, &["status", "--porcelain"]).is_ok_and(|s| !s.is_empty());
@@ -129,10 +141,27 @@ pub fn create(
     name_hint: &str,
     run_id: &str,
 ) -> Result<Created, String> {
+    create_at(repo, template, branch_prefix, name_hint, run_id, None)
+}
+
+/// [`create`] from the commit `base` instead of `HEAD`: a Remote run starts from the base
+/// commit its origin sent, whatever else the Repo cache holds.
+pub fn create_at(
+    repo: &RepoInfo,
+    template: &str,
+    branch_prefix: &str,
+    name_hint: &str,
+    run_id: &str,
+    base: Option<&str>,
+) -> Result<Created, String> {
     let leaf = format!("{}-{}", slug(name_hint), short_id(run_id));
     let path = expand_dir(template, &repo.toplevel).join(&leaf);
     let branch = format!("{branch_prefix}{leaf}");
-    let base = git(&repo.toplevel, &["rev-parse", "HEAD"])?;
+    let start = base.unwrap_or("HEAD");
+    let base = git(
+        &repo.toplevel,
+        &["rev-parse", "--verify", &format!("{start}^{{commit}}")],
+    )?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
@@ -140,7 +169,7 @@ pub fn create(
     let path_arg = path.to_string_lossy().into_owned();
     git(
         &repo.toplevel,
-        &["worktree", "add", "-b", &branch, &path_arg, "HEAD"],
+        &["worktree", "add", "-b", &branch, &path_arg, &base],
     )?;
     Ok(Created {
         path,
@@ -328,16 +357,17 @@ pub fn commit_all_with(
 
 /// True when the local branch exists in `repo`.
 pub fn branch_exists(repo: &Path, branch: &str) -> bool {
-    git(
-        repo,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ],
-    )
-    .is_ok()
+    git(repo, &["rev-parse", "--verify", "--quiet", &ref_of(branch)]).is_ok()
+}
+
+/// The ref a run's branch is: a full ref (a Remote run's `refs/so/remote/...`) as it is,
+/// any other name under `refs/heads`.
+pub fn ref_of(branch: &str) -> String {
+    if branch.starts_with("refs/") {
+        branch.to_owned()
+    } else {
+        format!("refs/heads/{branch}")
+    }
 }
 
 /// `s` quoted for a POSIX shell, left bare when it only has safe characters.
@@ -658,7 +688,7 @@ pub fn merge_branch_with(
     let started = SystemTime::now();
     let mut cmd = git_command(repo);
     cmd.args(["merge", "--no-edit", "-m", message])
-        .arg(format!("refs/heads/{branch}"))
+        .arg(ref_of(branch))
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_MERGE_AUTOEDIT", "no")
         .env("GIT_EDITOR", "true")
@@ -805,7 +835,7 @@ fn diff_with(c: &Created, cap: usize, stat_only: bool) -> Result<DiffOut, String
             c.base
         ));
     }
-    let tip = format!("refs/heads/{}", c.branch);
+    let tip = ref_of(&c.branch);
     let base = git(&c.repo, &["merge-base", &c.base, &tip]).unwrap_or_else(|_| c.base.clone());
     let live = c.path.is_dir();
     let (dir, target): (&Path, String) = if live {

@@ -241,7 +241,7 @@ async fn spawn_agent(m: &RunManager, ctx: ConnCtx, p: SpawnParams) -> Result<Val
         .as_ref()
         .filter(|_| wait)
         .map(|s| m.subscribe(std::slice::from_ref(s), None));
-    let (run_id, warnings) = m.spawn(&ctx, p).await?;
+    let (run_id, warnings) = m.spawn_routed(&ctx, p).await?;
     if let Some(sub) = sub.as_mut() {
         m.wait_runs(
             &ctx,

@@ -7,6 +7,7 @@
 //! harness sandbox.
 
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -849,6 +850,18 @@ impl RunManager {
         // Accept and reject of one run take turns; whoever comes second sees the new state.
         let _turn = self.lock_run(LockKind::Review, &id).await;
         let row = self.pending_review_run(ctx, &id).await?;
+        // A Remote run's branch is made current first, so the merge sees its last commit.
+        let remote = self.remote_of(&row.id).await?;
+        let row = if remote.is_some() {
+            if let Err(error) = self.mirror_accept_prepare(&row).await
+                && p.merge
+            {
+                return Err(error);
+            }
+            self.resolve_run(&row.id).await?
+        } else {
+            row
+        };
         let mut merged = None;
         let mut note = None;
         if p.merge {
@@ -869,6 +882,14 @@ impl RunManager {
             });
         }
         let merged = merged.is_some();
+        if merged && let Some(repo) = row.worktree_repo.clone() {
+            // Machines that cache the repo get the new HEAD ahead of the next run.
+            self.prewarm_after_merge(PathBuf::from(repo));
+        }
+        // The Machine that runs it hears of the decision before the run is finished here.
+        if let Some(remote) = &remote {
+            self.relay_review(remote, true, None).await?;
+        }
         self.emit(
             &row.session_id,
             Some(&row.id),
@@ -886,7 +907,8 @@ impl RunManager {
             limit: None,
             control: None,
         };
-        if !self.finish(&row.id, outcome).await {
+        // The Machine's own report of the finish may get here first.
+        if !self.finish(&row.id, outcome).await && remote.is_none() {
             return Err(rpc(INVALID_REQUEST, "the run changed state; try again"));
         }
         self.remove_accepted_worktree(&row.id).await;
@@ -989,6 +1011,15 @@ impl RunManager {
                 true,
             )
             .await;
+        if let Some(remote) = self.remote_of(&row.id).await? {
+            // The Machine resumes the run; it is `running` here at once, as for a local run.
+            self.relay_review(&remote, false, Some(&p.feedback)).await?;
+            let rid = row.id.clone();
+            let _ = self
+                .db(move |s| s.update_run_state(&rid, RunState::PendingReview, RunState::Running))
+                .await;
+            return Ok(AckResult { ok: true });
+        }
         match self
             .resume_finished(&row, &p.feedback, "review rejected", None, ctx.actor())
             .await?

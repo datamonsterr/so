@@ -98,6 +98,8 @@ impl From<RunView> for RunViewPublic {
             created_at,
             finished_at,
             messages,
+            // The web UI shows Machines with US-09.
+            machine: _,
         } = v;
         Self {
             run_id,

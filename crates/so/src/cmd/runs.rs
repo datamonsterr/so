@@ -77,7 +77,9 @@ pub(crate) fn rpc(e: ClientError) -> anyhow::Error {
 
 pub fn run(ctx: &Ctx, cmd: RunsCmd) -> Result<ExitCode> {
     match cmd {
-        RunsCmd::List { all } => list(ctx, all).map(|()| ExitCode::SUCCESS),
+        RunsCmd::List { all, machine } => {
+            list(ctx, all, machine.as_deref()).map(|()| ExitCode::SUCCESS)
+        }
         RunsCmd::Show { run, diff } => runtime()?
             .block_on(show(ctx, &run, diff))
             .map(|()| ExitCode::SUCCESS),
@@ -94,8 +96,33 @@ pub fn run(ctx: &Ctx, cmd: RunsCmd) -> Result<ExitCode> {
     }
 }
 
-fn row_json(r: &RunRow) -> Value {
+/// The Machine of each run: the one that runs a Remote run, this one for the rest.
+struct Machines {
+    local: String,
+    remote: std::collections::HashMap<String, String>,
+}
+
+impl Machines {
+    fn load(ctx: &Ctx) -> Self {
+        let local = ctx
+            .config()
+            .ok()
+            .and_then(|c| c.machine.name)
+            .unwrap_or_else(|| "local".into());
+        let remote = open_existing_store(&ctx.paths)
+            .and_then(|s| s.remote_machines().ok())
+            .unwrap_or_default();
+        Self { local, remote }
+    }
+
+    fn of(&self, run: &RunRow) -> &str {
+        self.remote.get(&run.id).map_or(&self.local, String::as_str)
+    }
+}
+
+fn row_json(r: &RunRow, machine: &str) -> Value {
     json!({
+        "machine": machine,
         "id": r.id,
         "session_id": r.session_id,
         "parent_run": r.parent_run_id,
@@ -132,9 +159,13 @@ pub fn read_runs(ctx: &Ctx, all: bool) -> Result<Vec<RunRow>> {
     Ok(rows)
 }
 
-fn list(ctx: &Ctx, all: bool) -> Result<()> {
-    let rows = read_runs(ctx, all)?;
-    let value = Value::Array(rows.iter().map(row_json).collect());
+fn list(ctx: &Ctx, all: bool, machine: Option<&str>) -> Result<()> {
+    let machines = Machines::load(ctx);
+    let mut rows = read_runs(ctx, all)?;
+    if let Some(machine) = machine {
+        rows.retain(|r| machines.of(r) == machine);
+    }
+    let value = Value::Array(rows.iter().map(|r| row_json(r, machines.of(r))).collect());
     ctx.emit(&value, |w| {
         let table: Vec<Vec<String>> = rows
             .iter()
@@ -144,6 +175,7 @@ fn list(ctx: &Ctx, all: bool) -> Result<()> {
                     r.state.to_string(),
                     r.harness.to_string(),
                     r.account.clone().unwrap_or_default(),
+                    machines.of(r).to_owned(),
                     r.depth.to_string(),
                     r.name.clone().unwrap_or_default(),
                     r.created_at.format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -153,7 +185,7 @@ fn list(ctx: &Ctx, all: bool) -> Result<()> {
         write_table(
             w,
             &[
-                "RUN", "STATE", "HARNESS", "ACCOUNT", "DEPTH", "NAME", "CREATED",
+                "RUN", "STATE", "HARNESS", "ACCOUNT", "MACHINE", "DEPTH", "NAME", "CREATED",
             ],
             &table,
         )
