@@ -21,11 +21,12 @@ ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
 RUN_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 OPERATION_ID = re.compile(r"[0-9]{13}-[0-9a-f]{32}")
 MAX_SPEC_BYTES = 80 * 1024
+DEFAULT_CODEX_MODEL = "gpt-6.3-astra"
 PREAMBLE = """You are the coordinator for Orca launch {id}.
 When the task calls for delegation, use the SO MCP server to spawn,
 wait for, inspect and review delegates. Give the user the SO Run IDs.
 Use automatic routing unless the task calls for a specific choice. For explicit
-Codex choices use GPT-6.2, and for explicit Antigravity choices use Gemini 4
+Codex choices use GPT-6.3 Astra, and for explicit Antigravity choices use Gemini 4
 Hydrogen Low or Medium, unless the task requests a different model. Let
 SO select the account unless the user pins one. Handle review and cancellation through
 SO. Follow the user's instructions on whether to delegate.
@@ -208,8 +209,8 @@ def launch_arguments(args):
     if not re.fullmatch(r"(?:identity:.+|id:.+::/.+|folder:.+|path:/.*)", args.worktree):
         raise BridgeError("Use an exact identity:, id:, folder: or absolute path: workspace selector.")
     agent = args.agent or "codex"
-    model = args.model or ("gpt-6.2-sol" if agent == "codex" else None)
-    effort = args.effort or ("medium" if agent == "codex" and model == "gpt-6.2-sol" else None)
+    model = args.model or (DEFAULT_CODEX_MODEL if agent == "codex" else None)
+    effort = args.effort or ("medium" if agent == "codex" and model == DEFAULT_CODEX_MODEL else None)
     if effort and not model:
         raise BridgeError("An explicit effort requires a model.")
     path = args.spec_file.absolute()
@@ -629,11 +630,11 @@ def doctor(args):
                 choices.extend(model for model in models if obj(model).get("state") == "on")
     old = [m.get("ref") or m["model"] for m in choices
            if re.search(r"(?:^|[/:])gpt-6\.1(?:$|[-.:/])", str(m.get("model", "")), re.IGNORECASE)]
-    codex_62 = any(m.get("harness") == "codex" and re.search(r"(?:^|[/:])gpt-6\.2(?:$|[-.:/])", str(m.get("model", "")), re.IGNORECASE)
-                   for m in choices)
-    check("configured_routes", not problem and codex_62 and not old,
+    codex_astra = any(m.get("harness") == "codex" and m.get("model") == DEFAULT_CODEX_MODEL
+                      for m in choices)
+    check("configured_routes", not problem and codex_astra and not old,
           {"active_gpt_6_1": old, "active_refs": sorted({m["ref"] for m in choices if isinstance(m.get("ref"), str)}),
-           "guidance": "Inspect `so --json levels list` for active GPT-6.2 and GPT-6.1 choices."})
+           "guidance": "Inspect `so --json levels list` for active GPT-6.3 Astra and GPT-6.1 choices."})
     explicit_profile = args.profile_config
     profile_config = explicit_profile or (claude_config_path() if args.agent == "claude" else codex_home_path() / "config.toml")
     wt_path = (extract_worktree_path(args.worktree) or args.worktree) if args.worktree else os.getcwd()
@@ -676,7 +677,7 @@ def parser():
     start.add_argument("--worktree", help="exact existing local workspace selector")
     start.add_argument("--spec-file", type=Path, help="UTF-8 task spec file")
     start.add_argument("--agent", help="Orca agent (default codex)")
-    start.add_argument("--model", help="provider model (default gpt-6.2-sol for Codex)")
+    start.add_argument("--model", help=f"provider model (default {DEFAULT_CODEX_MODEL} for Codex)")
     start.add_argument("--effort", help="provider effort (default medium for the default Codex model)")
     start.add_argument("--surface", choices=("chat", "terminal"), help="Orca surface (default chat)")
     start.add_argument("--retry-launch", metavar="OPERATION_ID", help="explicitly replay this launch's stored request")

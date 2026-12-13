@@ -8,28 +8,28 @@
 name = "trivial"
 min = 0
 max = 12
-models = ["agy/gemini-3.8-flash-low/low", "agy/gemini-3.8-flash-medium/medium"]
+models = ["agy/gemini-4-hydrogen-low/low", "agy/gemini-4-hydrogen-medium/medium"]
 
 [[router.levels]]
 name = "simple"
 min = 13
 max = 37
-models = ["agy/gemini-3.8-flash-medium/medium", "codex/gpt-6-luna/medium", "opencode/opencode/deepseek-v4.1-flash-free"]
+models = ["agy/gemini-4-hydrogen-medium/medium", "codex/gpt-6-luna/medium", "opencode/opencode/deepseek-v4.1-flash-free"]
 
 [[router.levels]]
 name = "moderate"
 min = 38
 max = 62
-models = ["codex/gpt-6-luna/medium", "agy/gemini-3.8-flash-high/high", "codex/gpt-6.1-sol/medium"]
+models = ["codex/gpt-6-luna/medium", "agy/gemini-4-hydrogen-high/high", "codex/gpt-6.3-astra/low"]
 
 [[router.levels]]
 name = "complex"
 min = 63
 max = 87
-models = ["codex/gpt-6.1-sol/high", "agy/claude-sonnet-4-6/thinking"]
+models = ["codex/gpt-6.3-astra/medium", "agy/claude-sonnet-5-5-high/high"]
 
 [[router.levels]]
 name = "expert"
 min = 88
 max = 100
-models = ["codex/gpt-6.1-sol/xhigh", "codex/gpt-6.1-sol/high", "agy/claude-sonnet-4-6/thinking"]
+models = ["codex/gpt-6.3-astra/high", "codex/gpt-6.3-astra/medium", "agy/claude-sonnet-5-5-high/high"]

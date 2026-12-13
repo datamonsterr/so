@@ -148,7 +148,7 @@ One harness, model and effort combination, written as the model ref `harness/mod
 _Avoid_: Option, route option, model config, role
 
 **Model ref**:
-The string `harness/model[/effort]` that names a Choice, for example `codex/gpt-6.1-sol/high` or `agy/claude-sonnet-4-6/thinking`. The last segment is the effort only when the harness accepts it; for `opencode` the rest is `provider/model[/variant]`.
+The string `harness/model[/effort]` that names a Choice, for example `codex/gpt-6.3-astra/high` or `agy/claude-sonnet-5-5-high/high`. The last segment is the effort only when the harness accepts it; for `opencode` the rest is `provider/model[/variant]`.
 _Avoid_: Model id, model name (for the full string)
 
 **Complexity**:

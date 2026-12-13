@@ -395,9 +395,9 @@ The catalog is used only for discovery, validation, tiers and the free flag. `mo
 The routable set is the models listed on levels in `config.toml`. Each listed model is a model ref, a single string that binds harness, model and effort, so the router can never produce an unsupported combination. A ref has the form `harness/model[/effort]`:
 
 - `harness` is `codex`, `agy`, `opencode` or `claude`.
-- For `codex`, `agy` and `claude` the last segment is the effort when the harness accepts it: `claude` takes low, medium, high, xhigh and max; `agy` takes low, medium, high, xhigh, max and thinking; `codex` takes minimal, low, medium, high, xhigh, max and ultra. Otherwise the whole rest is the model and there is no effort.
+- For `codex`, `agy` and `claude` the last segment is the effort when the harness accepts it: `claude` takes low, medium, high, xhigh and max; `agy` takes low, medium, high, xhigh, max and thinking; `codex` takes minimal, low, medium, high, xhigh, max, ultra and persistent. Otherwise the whole rest is the model and there is no effort.
 - For `opencode` the rest is `provider/model[/variant]`. Two segments mean no effort, three or more mean the last one is the effort: `opencode/opencode/muse-spark-1.3` and `opencode/openai/gpt-5/high`.
-- `agy/claude-sonnet-4-6/thinking` and `agy/claude-sonnet-4-6` are valid. `agy/claude-sonnet-4-6/high` is rejected at load, because `high` is not an agy effort for that model.
+- For legacy configs, `agy/claude-sonnet-4-6/thinking` and `agy/claude-sonnet-4-6` are valid. `agy/claude-sonnet-4-6/high` is rejected at load, because `high` is not an agy effort for that model.
 
 The ref string is the id everywhere: `choice_id` in runs, the `route_decision` event, route results and `list_harnesses`.
 
@@ -406,20 +406,20 @@ The ref string is the id everywhere: `choice_id` in runs, the `route_decision` e
 name = "complex"
 min = 63
 max = 87
-models = ["agy/claude-sonnet-4-6/thinking", "opencode/opencode/muse-spark-1.3", "codex/gpt-6.1-sol/high"]
+models = ["agy/claude-sonnet-5-5-high/high", "opencode/opencode/muse-spark-1.3", "codex/gpt-6.1-sol/high"]
 ```
 
 A level lists its models in preference order: the first eligible one is preferred. `tier` (`high`, `mid` or `fast`) applies only when `models` is empty, and a level needs one of the two. Duplicate refs in one level are rejected. A model is enabled by being listed; there is no separate switch, and models carry no role, description or priority.
 
-A file that still has `[[choices]]` at the top level, or `choices = [...]` on a level, fails to load with this message: `[[choices]] is no longer read: list models on each [[router.levels]] entry as harness/model/effort, e.g. models = ["codex/gpt-6.1-sol/high"] (docs/guide/routing.md)`. There is no compatibility mode; the message is the migration guide.
+A file that still has `[[choices]]` at the top level, or `choices = [...]` on a level, fails to load with this message: `[[choices]] is no longer read: list models on each [[router.levels]] entry as harness/model/effort, e.g. models = ["codex/gpt-6.3-astra/medium"] (docs/guide/routing.md)`. There is no compatibility mode; the message is the migration guide.
 
 `init` seeds five levels, with these models in order:
 
-- trivial (0-12): `agy/gemini-3.8-flash-low/low`, `agy/gemini-3.8-flash-medium/medium`
-- simple (13-37): `agy/gemini-3.8-flash-medium/medium`, `opencode/opencode/deepseek-v4.1-flash-free`
-- moderate (38-62): `agy/gemini-3.8-flash-high/high`, `codex/gpt-6.1-sol/medium`
-- complex (63-87): `agy/claude-sonnet-4-6/thinking`, `opencode/opencode/muse-spark-1.3`, `codex/gpt-6.1-sol/high`
-- expert (88-100): `opencode/opencode/muse-spark-1.3`, `codex/gpt-6.1-sol/high`, `agy/claude-sonnet-4-6/thinking`
+- trivial (0-12): `agy/gemini-4-hydrogen-low/low`, `agy/gemini-4-hydrogen-medium/medium`
+- simple (13-37): `agy/gemini-4-hydrogen-medium/medium`, `codex/gpt-6-luna/medium`, `opencode/opencode/deepseek-v4.1-flash-free`
+- moderate (38-62): `codex/gpt-6-luna/medium`, `agy/gemini-4-hydrogen-high/high`, `codex/gpt-6.3-astra/low`
+- complex (63-87): `codex/gpt-6.3-astra/medium`, `agy/claude-sonnet-5-5-high/high`
+- expert (88-100): `codex/gpt-6.3-astra/high`, `codex/gpt-6.3-astra/medium`, `agy/claude-sonnet-5-5-high/high`
 
 Claude is not seeded. Codex models are seeded, so they start routing when a codex account is added. A Claude model routes only when a level lists it, for example `claude/claude-sonnet-5-5/medium`, and it still ranks last unless the call names it (8.4).
 
@@ -799,7 +799,7 @@ instruction = "Rate the complexity of task_content against the ordered criteriaâ
 # name = "complex"
 # min = 63
 # max = 87
-# models = ["codex/gpt-6.1-sol/high", "agy/claude-sonnet-4-6/thinking"]   # preference order
+# models = ["codex/gpt-6.1-sol/high", "agy/claude-sonnet-5-5-high/high"]   # preference order
 
 [router.jev]
 endpoint = "https://openrouter.ai/api/alpha/decisions"

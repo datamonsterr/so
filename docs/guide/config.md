@@ -133,7 +133,7 @@ Each level maps a range of complexity (0 to 100, from the decider or from the he
 name = "complex"
 min = 63
 max = 87
-models = ["agy/claude-sonnet-4-6/thinking", "opencode/opencode/muse-spark-1.3", "codex/gpt-6.1-sol/high"]
+models = ["agy/claude-sonnet-5-5-high/high", "opencode/opencode/muse-spark-1.3", "codex/gpt-6.3-astra/medium"]
 ```
 
 | Key | Default | Meaning |
@@ -141,7 +141,7 @@ models = ["agy/claude-sonnet-4-6/thinking", "opencode/opencode/muse-spark-1.3", 
 | `name` | required | Level name. Non-empty and unique after trimming. |
 | `min` | required | Lowest complexity in the level, an integer from 0 to 100 |
 | `max` | required | Highest integer in the level, from `min` to 100. The level covers up to `max + 1`, so 37.5 is in `0`-`37`. With `max = 100`, 100.0 is included too. |
-| `models` | `[]` | Model refs in preference order, for example `"codex/gpt-6.1-sol/high"`. The first eligible one is preferred. A model is enabled by being listed. |
+| `models` | `[]` | Model refs in preference order, for example `"codex/gpt-6.3-astra/medium"`. The first eligible one is preferred. A model is enabled by being listed. |
 | `tier` | unset | `high`, `mid` or `fast`. Used only when `models` is empty: then every eligible model of that tier is a candidate, in config order. Ignored when `models` is set. |
 
 A level needs `models`, `tier`, or both. With no `[[router.levels]]` in the file, the defaults are `low` 0-37 (tier `fast`), `mid` 38-62 (tier `mid`) and `high` 63-100 (tier `high`), with no models. The default levels list no models, so nothing routes until some level lists models; `so init` seeds five levels that do. `so init` writes the five seeded levels (`trivial`, `simple`, `moderate`, `complex`, `expert`) into a new config file; the list is in [routing](routing.md#seeded-levels). Gaps between levels are allowed. A complexity that falls in a gap goes to the nearest level, and a tie goes to the higher one. An explicit empty list, `router.levels = []`, loads and turns levels off: `level` is null and every eligible model is ranked by the heuristic scorer.
@@ -264,7 +264,7 @@ When a run needs help, a short read-only **advisor run** on the highest level's 
 
 ### Removed: choices table
 
-The old top-level choices table, and a `choices = [...]` list on a level, are no longer read. The config fails to load with this message: `[[choices]] is no longer read: list models on each [[router.levels]] entry as harness/model/effort, e.g. models = ["codex/gpt-6.1-sol/high"] (docs/guide/routing.md)`. Move each entry to a model ref on the level, as described in [routing](routing.md#migrating-from-the-choices-table).
+The old top-level choices table, and a `choices = [...]` list on a level, are no longer read. The config fails to load with this message: `[[choices]] is no longer read: list models on each [[router.levels]] entry as harness/model/effort, e.g. models = ["codex/gpt-6.3-astra/medium"] (docs/guide/routing.md)`. Move each entry to a model ref on the level, as described in [routing](routing.md#migrating-from-the-choices-table).
 
 ## Environment variables
 

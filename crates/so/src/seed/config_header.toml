@@ -48,7 +48,7 @@
 # name = "high"
 # min = 63
 # max = 100
-# models = ["agy/gemini-3.8-flash-high/high", "agy/gemini-3.8-flash-medium/medium"]
+# models = ["agy/gemini-4-hydrogen-high/high", "agy/gemini-4-hydrogen-medium/medium"]
 
 # [worktrees]
 # dir = "{repo_parent}/{repo}-worktrees"

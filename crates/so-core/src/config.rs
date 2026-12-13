@@ -1209,7 +1209,7 @@ pub struct Config {
     pub advisor: Advisor,
 }
 
-const OLD_CHOICES_HINT: &str = "list models on each [[router.levels]] entry as harness/model/effort, e.g. models = [\"codex/gpt-6.1-sol/high\"] (docs/guide/routing.md)";
+const OLD_CHOICES_HINT: &str = "list models on each [[router.levels]] entry as harness/model/effort, e.g. models = [\"codex/gpt-6.3-astra/medium\"] (docs/guide/routing.md)";
 
 /// Optional keys are absent from the default value tree, so they are listed here.
 const OPTION_KEYS: [&str; 10] = [
@@ -1682,13 +1682,13 @@ mod tests {
         assert_eq!(c.advisor.timeout.to_string(), "10m");
         let path = std::path::Path::new("config.toml");
         let c = Config::parse(
-            "[advisor]\nmodel = \"codex/gpt-6.2-sol/xhigh\"\nmax_consults = 1",
+            "[advisor]\nmodel = \"codex/gpt-6.3-astra/high\"\nmax_consults = 1",
             path,
         )
         .unwrap();
         assert_eq!(
             c.advisor.model.unwrap().to_string(),
-            "codex/gpt-6.2-sol/xhigh"
+            "codex/gpt-6.3-astra/high"
         );
         assert_eq!(c.advisor.max_consults, 1);
         assert!(Config::parse("[advisor]\nmax_consults = 11", path).is_err());
@@ -2409,7 +2409,7 @@ mod tests {
 
     #[test]
     fn old_choices_keys_get_a_pointer_to_the_new_ones() {
-        let hint = "list models on each [[router.levels]] entry as harness/model/effort, e.g. models = [\"codex/gpt-6.1-sol/high\"] (docs/guide/routing.md)";
+        let hint = "list models on each [[router.levels]] entry as harness/model/effort, e.g. models = [\"codex/gpt-6.3-astra/medium\"] (docs/guide/routing.md)";
         let e = levels_err("[[choices]]\nid = \"a\"\nharness = \"codex\"\nmodel = \"m\"\n");
         assert!(
             e.contains(&format!("[[choices]] is no longer read: {hint}")),

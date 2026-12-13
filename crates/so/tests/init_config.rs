@@ -58,14 +58,18 @@ fn seeded_levels_parse_with_core_config() {
     let cfg = so_core::Config::load(&e.paths()).unwrap();
     let refs: Vec<String> = cfg.choices().iter().map(|c| c.id()).collect();
     assert!(refs.len() >= 8, "{refs:?}");
-    assert!(refs.contains(&"agy/gemini-3.8-flash-medium/medium".to_string()));
-    assert!(refs.contains(&"agy/claude-sonnet-4-6/thinking".to_string()));
-    // Codex refs are listed: without a signed-in account they are just not eligible.
-    assert!(
-        cfg.choices()
-            .iter()
-            .any(|c| c.harness == so_core::Harness::Codex)
-    );
+    assert!(refs.contains(&"agy/gemini-4-hydrogen-medium/medium".to_string()));
+    assert!(refs.contains(&"agy/claude-sonnet-5-5-high/high".to_string()));
+    for effort in ["low", "medium", "high"] {
+        assert!(refs.contains(&format!("codex/gpt-6.3-astra/{effort}")));
+    }
+    let catalog = so_router::catalog::Catalog::default_catalog();
+    for choice in cfg.choices() {
+        let model = catalog.get(choice.harness, &choice.model).unwrap();
+        if let Some(effort) = &choice.effort {
+            assert!(model.efforts.contains(effort), "{}", choice.id());
+        }
+    }
     // Claude stays out of the seed: auto routing never spends it unless the user adds a line.
     assert!(
         cfg.choices()

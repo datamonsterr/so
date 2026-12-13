@@ -108,8 +108,8 @@ async fn refresh_merges_reports_and_caches_models_dev() {
         now: chrono::Utc::now(),
     };
     let choices: Vec<Choice> = [
-        "agy/gemini-3.8-flash-low/low",
-        "agy/gemini-3.8-flash-lwo/low",
+        "agy/gemini-4-hydrogen-low/low",
+        "agy/gemini-4-hydrogen-lwo/low",
     ]
     .iter()
     .map(|r| r.parse().unwrap())
@@ -173,7 +173,7 @@ async fn refresh_merges_reports_and_caches_models_dev() {
     assert_eq!(rep.unknown_choice_models.len(), 1);
     assert_eq!(
         rep.unknown_choice_models[0].choice,
-        "agy/gemini-3.8-flash-lwo/low"
+        "agy/gemini-4-hydrogen-lwo/low"
     );
     // The fake agy lists only gemini-9-flash: both agy choices are absent from that list,
     // while the (unlisted) codex and opencode harnesses have no choice here to report.
@@ -185,15 +185,15 @@ async fn refresh_merges_reports_and_caches_models_dev() {
     assert_eq!(
         missing,
         [
-            "agy/gemini-3.8-flash-low/low",
-            "agy/gemini-3.8-flash-lwo/low"
+            "agy/gemini-4-hydrogen-low/low",
+            "agy/gemini-4-hydrogen-lwo/low"
         ]
     );
     assert!(rep.unassigned_models.iter().any(|m| m.model == "gpt-new"));
     assert!(
         !rep.unassigned_models
             .iter()
-            .any(|m| m.model == "gemini-3.8-flash-low")
+            .any(|m| m.model == "gemini-4-hydrogen-low")
     );
     assert_eq!(choices.len(), 2);
 

@@ -12,19 +12,19 @@ A model ref has the form `harness/model[/effort]`:
 - For `codex`, `agy` and `claude`, the last segment is the effort when the harness accepts it. Otherwise the whole rest is the model, and there is no effort.
   - `claude`: `low`, `medium`, `high`, `xhigh`, `max`.
   - `agy`: `low`, `medium`, `high`, `xhigh`, `max`, `thinking`.
-  - `codex`: `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`.
+  - `codex`: `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`.
 - For `opencode` the rest is `provider/model[/variant]`. Two segments mean no effort; three or more mean the last segment is the effort. `opencode/opencode/deepseek-v4.1-flash-free` is a model with no effort, and `opencode/openai/gpt-5/high` has effort `high`.
 
-Examples: `codex/gpt-6.1-sol/high`, `agy/gemini-3.8-flash-medium/medium`, `agy/claude-sonnet-4-6/thinking`, `claude/claude-sonnet-5-5/medium`.
+Examples: `codex/gpt-6.3-astra/medium`, `agy/gemini-4-hydrogen-medium/medium`, `agy/claude-sonnet-5-5-high/high`, `claude/claude-sonnet-5-5/medium`.
 
-`agy/claude-sonnet-4-6/thinking` and `agy/claude-sonnet-4-6` are both valid. `agy/claude-sonnet-4-6/high` is rejected when the config loads, because that model has no `high` effort. The ref string is the id everywhere: it appears as `choice_id` in runs, in `route_decision` events, in route results and in `list_harnesses`.
+Both `agy/claude-sonnet-5-5-high/high` and `agy/claude-sonnet-5-5-high` are valid. The ref string is the id everywhere: it appears as `choice_id` in runs, in `route_decision` events, in route results and in `list_harnesses`.
 
 ```toml
 [[router.levels]]
 name = "complex"
 min = 63
 max = 87
-models = ["agy/claude-sonnet-4-6/thinking", "opencode/opencode/muse-spark-1.3", "codex/gpt-6.1-sol/high"]
+models = ["agy/claude-sonnet-5-5-high/high", "opencode/opencode/muse-spark-1.3", "codex/gpt-6.3-astra/medium"]
 ```
 
 A level lists its models in preference order. The first eligible model is preferred. A model is enabled by being listed; there is no separate enable switch, role, description or priority field.
@@ -42,8 +42,8 @@ Add a `families` table to any complexity level to give different kinds of work t
 name = "moderate"
 min = 38
 max = 62
-models = ["codex/gpt-6-luna/medium", "agy/gemini-3.8-flash-high/high", "codex/gpt-6.1-sol/medium"]
-families = { code_review = ["codex/gpt-6.1-sol/medium"], ui_design = ["agy/gemini-3.8-flash-high/high"] }
+models = ["codex/gpt-6-luna/medium", "agy/gemini-4-hydrogen-high/high", "codex/gpt-6.3-astra/low"]
+families = { code_review = ["codex/gpt-6.3-astra/low"], ui_design = ["agy/gemini-4-hydrogen-high/high"] }
 ```
 
 The router scores complexity and classifies the [task family](#openrouter-workspace-classifier) in the same Decisions request. Complexity selects the level. Eligible models preferred for that family lead within the level, followed by the level's usual order. Set preferences for models already available through the level's `models` list or tier. With an absent family answer, an unconfigured family, or unavailable preferred models, the level's usual order applies. Explicit pins still constrain routing.
@@ -55,7 +55,7 @@ Use `so models list` to check model refs and `so route "Review the parser change
 Older configs defined a choices table and listed its entries by id on each level. That format is gone. A config that still has the old table at the top level, or a `choices` list on a level, fails to load with this message:
 
 ```
-[[choices]] is no longer read: list models on each [[router.levels]] entry as harness/model/effort, e.g. models = ["codex/gpt-6.1-sol/high"] (docs/guide/routing.md)
+[[choices]] is no longer read: list models on each [[router.levels]] entry as harness/model/effort, e.g. models = ["codex/gpt-6.3-astra/medium"] (docs/guide/routing.md)
 ```
 
 There is no compatibility mode. To move, write each approved combination as a ref, put the refs on the level in the order you want, and delete the old choices table. The old `enabled`, role, `description` and `priority` keys have no equivalent: enable a model by listing it, and express preference by order.
@@ -66,11 +66,11 @@ There is no compatibility mode. To move, write each approved combination as a re
 
 | Level | Range | Models |
 |---|---|---|
-| `trivial` | 0-12 | `agy/gemini-3.8-flash-low/low`, `agy/gemini-3.8-flash-medium/medium` |
-| `simple` | 13-37 | `agy/gemini-3.8-flash-medium/medium`, `codex/gpt-6-luna/medium`, `opencode/opencode/deepseek-v4.1-flash-free` |
-| `moderate` | 38-62 | `codex/gpt-6-luna/medium`, `agy/gemini-3.8-flash-high/high`, `codex/gpt-6.1-sol/medium` |
-| `complex` | 63-87 | `codex/gpt-6.1-sol/high`, `agy/claude-sonnet-4-6/thinking` |
-| `expert` | 88-100 | `codex/gpt-6.1-sol/xhigh`, `codex/gpt-6.1-sol/high`, `agy/claude-sonnet-4-6/thinking` |
+| `trivial` | 0-12 | `agy/gemini-4-hydrogen-low/low`, `agy/gemini-4-hydrogen-medium/medium` |
+| `simple` | 13-37 | `agy/gemini-4-hydrogen-medium/medium`, `codex/gpt-6-luna/medium`, `opencode/opencode/deepseek-v4.1-flash-free` |
+| `moderate` | 38-62 | `codex/gpt-6-luna/medium`, `agy/gemini-4-hydrogen-high/high`, `codex/gpt-6.3-astra/low` |
+| `complex` | 63-87 | `codex/gpt-6.3-astra/medium`, `agy/claude-sonnet-5-5-high/high` |
+| `expert` | 88-100 | `codex/gpt-6.3-astra/high`, `codex/gpt-6.3-astra/medium`, `agy/claude-sonnet-5-5-high/high` |
 
 Codex leads from `moderate` up, so a signed-in Codex account is used once a task needs more than a Flash worker. `gpt-6-luna` is seeded only for `moderate` and below. Claude is not seeded. To allow a Claude model, list it on a level, for example `claude/claude-sonnet-5-5/medium`. Claude still ranks last unless a call names it (see [Claude rank](#claude-rank)).
 
@@ -106,7 +106,7 @@ Routing insights: 42 history runs
 simple 13-37: 18 runs
   accepted 72.2% rejected 16.7% failed 5.6% failover 11.1%
   median complexity 24.0 median duration 61200.0 ms
-  model agy/gemini-3.8-flash-medium/medium: 12 runs, 83.3% success
+  model agy/gemini-4-hydrogen-medium/medium: 12 runs, 83.3% success
   [history] c=34 accepted Rename the config loader and update its callers (borderline)
 high 63-100: 0 runs
   accepted - rejected - failed - failover -
@@ -208,7 +208,7 @@ No level lists a Claude model by default, so auto routing does not use Claude ac
 
 `model` on `spawn_agent`, `route` and `route --model` accepts either a plain model name or a model ref.
 
-- A ref pins harness, model and effort together. `route --model codex/gpt-6.1-sol/high` picks that model.
+- A ref pins harness, model and effort together. `route --model codex/gpt-6.3-astra/medium` picks that model.
 - A value whose first segment is a harness name is a ref. If the ref's rest does not parse for that harness, the call fails.
 - An explicit `harness` or `effort` that disagrees with the ref is an error (`INVALID_PARAMS`), for example `model ref names codex but harness is agy`.
 - A value whose first segment is not a harness name is a plain model name, as before. `opencode/<one segment>` is also a plain model name, so `opencode/deepseek-v4.1-flash-free` works as a model.
@@ -221,7 +221,7 @@ Invalid efforts cannot reach routing: a ref with an effort its harness does not 
 
 ```sh
 so route "Rename the foo module to bar" --explain
-so route "Port the parser to the new API" --agent worker --model codex/gpt-6.1-sol/high
+so route "Port the parser to the new API" --agent worker --model codex/gpt-6.3-astra/medium
 ```
 
 `route` previews only. It reserves nothing. The task needs no quotes: `route fix a typo in README` routes "fix a typo in README". A task that starts with `eval` or `-` needs `--` first, as in `route -- eval the parser`, because `route eval` is the evaluation command.
@@ -290,7 +290,7 @@ Jev runs when an OpenRouter key resolves. When no OpenRouter key resolves, the l
 `route --explain` shows `source: clef` when Clef answers:
 
 ```text
-route: agy/gemini-3.8-flash-low/low on agy-acc1
+route: agy/gemini-4-hydrogen-low/low on agy-acc1
 source: clef
 complexity: 8.0 (clef)
 level: trivial
@@ -427,7 +427,7 @@ To test it by hand, flag an account: `so account flag codex-acc1 --hours 1`. The
 
 The effort of a ref is checked when the config loads, against the list in [Models and levels](#models-and-levels). `opencode` passes its variant on to the provider without checking it.
 
-`thinking` is a special value for agy. Some agy models are the thinking variant themselves (`claude-sonnet-4-6` is "Claude Sonnet 4.6 (Thinking)"), so there is no effort to pass. `agy/claude-sonnet-4-6/thinking` tells the router to rank the model with the top effort tier, and the agy driver launches without `--effort`. The agy thinking-variant models (`claude-sonnet-4-6`, `claude-opus-4-6-thinking`) take no `--effort`, so a ref with a real effort on one of them is rejected when the config loads, and `spawn_agent` refuses that pairing with `INVALID_PARAMS` before creating a worktree. Leave the effort out or use `thinking`.
+Legacy AGY configs may use `thinking` for models with built-in reasoning. SO drops that hint at launch. For current AGY models, use the ID from `agy models` and its matching effort, such as `agy/gemini-4-neon-xhigh/xhigh`. Omit the effort for orchestrators.
 
 `models.toml` lists known models per harness, with tier, efforts, pool and cost. A default ships in the binary. `so models refresh` collects models from the harness CLIs and models.dev, and reports listed models that the catalog does not know and catalog models that no level lists. When an enabled Claude account exists, refresh also adds the documented Claude models `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` and `claude-fable-5-1`. Catalog models that no level lists are reported as unassigned; they are discoverable, but are not routable until listed on a level. `so models list` prints them. The catalog is for discovery and validation. It never edits your config.
 

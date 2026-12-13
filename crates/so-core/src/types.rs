@@ -87,7 +87,16 @@ impl Harness {
             Harness::Claude => Some(&["low", "medium", "high", "xhigh", "max"]),
             // `thinking` is the hint above, dropped at launch.
             Harness::Agy => Some(&["low", "medium", "high", "xhigh", "max", EFFORT_THINKING]),
-            Harness::Codex => Some(&["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]),
+            Harness::Codex => Some(&[
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent",
+            ]),
             Harness::Opencode => None,
         }
     }
