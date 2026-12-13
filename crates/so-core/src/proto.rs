@@ -200,6 +200,9 @@ pub struct MeshAccountMove {
     pub machine: String,
     #[serde(default)]
     pub force: bool,
+    /// Old supervisors reject this field before acting on a force request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified_fencing: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -207,8 +210,9 @@ pub struct MeshAccountMoveResult {
     pub name: String,
     pub machine: String,
     pub holder_epoch: u64,
-    /// The Holder could not be asked: the target has no login and needs `so account login`.
+    /// Retained for clients of the previous protocol. Verified moves return false.
     pub forced: bool,
+    /// Verified moves transfer the login and return false.
     pub login_required: bool,
 }
 

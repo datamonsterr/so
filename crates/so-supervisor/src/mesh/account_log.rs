@@ -128,13 +128,30 @@ impl AccountField {
     }
 }
 
+/// The previous projection of a legacy log that lacks the signed handoff chain.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct LegacyFence {
+    creation: Option<Order>,
+    claim: Order,
+    pub holder: EndpointId,
+    pub epoch: u64,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Claim {
+    pub order: Order,
+    pub holder: EndpointId,
+    pub epoch: u64,
+    pub has_proof: bool,
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct AccountState {
+    pub legacy_fence: Option<LegacyFence>,
     pub fields: BTreeMap<(&'static str, String), (Order, AccountField)>,
     removed: Option<Order>,
     definitions: BTreeMap<EndpointId, (Order, Definition)>,
-    /// Every claim as `(order, endpoint, epoch)`.
-    holders: Vec<(Order, EndpointId, u64)>,
+    holders: Vec<Claim>,
 }
 
 impl AccountState {
@@ -165,8 +182,13 @@ impl AccountState {
         self.removed = self.removed.max(Some(order));
     }
 
-    pub fn claim(&mut self, order: Order, endpoint: EndpointId, epoch: u64) {
-        self.holders.push((order, endpoint, epoch));
+    pub fn claim(&mut self, order: Order, holder: EndpointId, epoch: u64, has_proof: bool) {
+        self.holders.push(Claim {
+            order,
+            holder,
+            epoch,
+            has_proof,
+        });
     }
 
     /// Resolves the winning creation as a unit, then applies later live edits per field.
@@ -195,39 +217,60 @@ impl AccountState {
     pub fn claimed_by(&self, author: EndpointId) -> bool {
         self.holders
             .iter()
-            .any(|(order, endpoint, _)| *endpoint == author && Some(*order) > self.removed)
+            .any(|claim| claim.holder == author && Some(claim.order) > self.removed)
     }
 
-    /// The first epoch-1 claimant in replay order. Its complete definition creates the
-    /// account, however often the Holder moves later.
+    /// The first epoch-1 claimant selects the definition, however often the Holder moves.
+    fn creation(&self) -> Option<&Claim> {
+        self.holders
+            .iter()
+            .filter(|claim| claim.epoch == 1 && Some(claim.order) > self.removed)
+            .min_by_key(|claim| claim.order)
+    }
+
     fn creator(&self) -> Option<EndpointId> {
-        self.holders
-            .iter()
-            .filter(|(order, _, epoch)| *epoch == 1 && Some(*order) > self.removed)
-            .map(|(order, id, _)| (*order, *id))
-            .min()
-            .map(|(_, id)| id)
+        self.creation().map(|claim| claim.holder)
     }
 
-    /// The Holder and its epoch: the highest epoch wins, and equal epochs go to the claim
-    /// first in replay order. A claim with a lower epoch can never win, whenever it arrives.
+    fn winning_claim(&self) -> Option<&Claim> {
+        self.holders
+            .iter()
+            .filter(|claim| Some(claim.order) > self.removed)
+            .min_by_key(|claim| (std::cmp::Reverse(claim.epoch), claim.order))
+    }
+
+    pub fn winning_fence(&self) -> Option<LegacyFence> {
+        self.winning_claim().map(|claim| LegacyFence {
+            creation: self.creation().map(|creation| creation.order),
+            claim: claim.order,
+            holder: claim.holder,
+            epoch: claim.epoch,
+        })
+    }
+
+    pub fn apply_legacy_fence(&mut self, fence: &LegacyFence) {
+        let same_creation = self.creation().map(|claim| claim.order) == fence.creation;
+        let verified = self.holders.iter().any(|claim| claim.order == fence.claim);
+        if !same_creation || !verified {
+            self.legacy_fence = Some(fence.clone());
+        }
+    }
+
+    /// Only the authoritative chain can authorize launches or a handoff.
+    pub fn handoff_authority(&self) -> Option<&Claim> {
+        self.legacy_fence
+            .is_none()
+            .then(|| self.winning_claim())
+            .flatten()
+    }
+
     pub fn holder_claim(&self) -> Option<(EndpointId, u64)> {
-        self.holders
-            .iter()
-            .filter(|(order, _, _)| Some(*order) > self.removed)
-            .map(|(order, id, epoch)| (std::cmp::Reverse(*epoch), *order, *id))
-            .min()
-            .map(|(epoch, _, id)| (id, epoch.0))
+        self.handoff_authority()
+            .map(|claim| (claim.holder, claim.epoch))
     }
 
-    /// The Machine that wrote the winning claim.
     pub fn holder_author(&self) -> Option<EndpointId> {
-        self.holders
-            .iter()
-            .filter(|(order, _, _)| Some(*order) > self.removed)
-            .map(|(order, _, epoch)| (std::cmp::Reverse(*epoch), *order))
-            .min()
-            .map(|(_, order)| order.1)
+        self.winning_claim().map(|claim| claim.order.1)
     }
 
     pub fn holder(&self) -> Option<EndpointId> {

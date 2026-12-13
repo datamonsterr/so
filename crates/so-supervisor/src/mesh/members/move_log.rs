@@ -38,6 +38,9 @@ impl Members {
             return Err(super::super::member_required());
         }
         let state = view.accounts.get(name).ok_or_else(not_found)?;
+        if state.legacy_fence.is_some() {
+            return Err(super::super::account_move::fencing_required());
+        }
         let (Some(harness), Some((holder, epoch))) = (state.harness(), state.holder_claim()) else {
             return Err(not_found());
         };
@@ -138,20 +141,23 @@ impl Members {
         }
     }
 
-    /// Appends the claim that hands the account to `to`, if `holder` still holds it at
+    /// Appends the claim that hands the account to `to`, if this Machine still holds it at
     /// `epoch` and `idle` still passes, and installs it: this Machine's projection then
     /// deletes its own copy of the login. Returns the new epoch.
     pub(in crate::mesh) async fn append_claim(
         self: &Arc<Self>,
         name: String,
-        holder: (EndpointId, u64),
+        epoch: u64,
         to: EndpointId,
         idle: impl FnOnce() -> Result<(), RpcError> + Send + 'static,
     ) -> Result<u64, RpcError> {
         self.update(move |members, changes| {
             let _lock = config_write_lock();
             let snapshot = members.snapshot(changes, &name)?;
-            if (snapshot.holder, snapshot.epoch) != holder {
+            if snapshot.holder != members.key.public() {
+                return Err(super::super::account_move::not_holder());
+            }
+            if snapshot.epoch != epoch {
                 return Err(super::super::account_move::stale_epoch());
             }
             if !snapshot.names.contains_key(&to) {
@@ -166,6 +172,7 @@ impl Members {
                     account: name,
                     endpoint_id: to,
                     epoch,
+                    proof: None,
                 },
             )?;
             members.install(changes, history)?;

@@ -228,7 +228,7 @@ pub struct AccountMove {
     pub name: String,
     /// The Machine that becomes the Holder
     pub machine: String,
-    /// The Holder is unreachable: take the account without its login, which is discarded
+    /// Request a takeover. A remote Holder requires verified fencing
     #[arg(long)]
     pub force: bool,
 }

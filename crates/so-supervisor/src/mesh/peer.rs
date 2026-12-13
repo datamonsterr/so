@@ -518,6 +518,10 @@ async fn serve_call(
     subs: Arc<ConnectionSubs>,
     mut wire: Wire,
 ) {
+    #[cfg(any(test, feature = "test-support"))]
+    if mesh.move_fault().as_deref() == Some("partition") {
+        return;
+    }
     let Ok(Ok(request)) = timeout(HANDSHAKE_TIMEOUT, wire.read::<Request>(MAX_LINE_BYTES)).await
     else {
         return;
