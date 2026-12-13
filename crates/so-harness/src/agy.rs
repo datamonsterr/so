@@ -636,6 +636,7 @@ pub struct AgyParser {
     session: Option<String>,
     id_tx: watch::Sender<Option<String>>,
     in_turn: bool,
+    turn_generation: u64,
     /// Text of agent_response steps still streaming, by step index.
     text: HashMap<u64, String>,
     /// Text of the most recent completed non-empty agent_response step in the current turn.
@@ -660,6 +661,7 @@ impl AgyParser {
             session: None,
             id_tx,
             in_turn: false,
+            turn_generation: 0,
             text: HashMap::new(),
             last_agent_response: None,
             tools: HashMap::new(),
@@ -691,6 +693,7 @@ impl AgyParser {
     fn begin_turn(&mut self, out: &mut Vec<HarnessEvent>) {
         if !self.in_turn {
             self.in_turn = true;
+            self.turn_generation = self.turn_generation.saturating_add(1);
             out.push(HarnessEvent::TurnStarted);
         }
     }
@@ -721,12 +724,27 @@ impl AgyParser {
             Some("agent_response") => {
                 if let Some(d) = s["text_delta"].as_str() {
                     self.text.entry(index).or_default().push_str(d);
+                    let conversation = self.session.as_deref().unwrap_or("agy");
+                    let turn_id = format!("{conversation}:{}", self.turn_generation);
+                    out.push(HarnessEvent::AssistantDelta {
+                        turn_id: Some(turn_id),
+                        item_id: format!("step:{index}:{}", self.turn_generation),
+                        text: d.to_owned(),
+                    });
                 }
                 if done && let Some(t) = self.text.remove(&index) {
                     let t = t.trim_end();
                     if !t.is_empty() {
                         self.last_agent_response = Some(t.to_string());
-                        out.push(HarnessEvent::AssistantMessage { text: t.into() });
+                        out.push(HarnessEvent::AssistantMessageReconciled {
+                            turn_id: Some(format!(
+                                "{}:{}",
+                                self.session.as_deref().unwrap_or("agy"),
+                                self.turn_generation
+                            )),
+                            item_id: format!("step:{index}:{}", self.turn_generation),
+                            text: t.into(),
+                        });
                     }
                 }
             }
@@ -748,7 +766,28 @@ impl AgyParser {
                 if done {
                     self.started_tools.remove(&index);
                     self.tools.remove(&index);
-                    out.push(HarnessEvent::ToolCallFinished { name, ok: true });
+                    out.push(HarnessEvent::ToolCallFinishedIdentified {
+                        turn_id: Some(format!(
+                            "{}:{}",
+                            self.session.as_deref().unwrap_or("agy"),
+                            self.turn_generation
+                        )),
+                        item_id: format!("step:{index}:{}", self.turn_generation),
+                        name,
+                        ok: true,
+                        result: None,
+                    });
+                } else {
+                    out.push(HarnessEvent::ToolCallDelta {
+                        turn_id: Some(format!(
+                            "{}:{}",
+                            self.session.as_deref().unwrap_or("agy"),
+                            self.turn_generation
+                        )),
+                        item_id: format!("step:{index}:{}", self.turn_generation),
+                        name,
+                        content: serde_json::json!({"tool_info": s["tool_info"]}),
+                    });
                 }
             }
             _ => {}
@@ -882,6 +921,20 @@ fn parse_structured_response(
 mod tests {
     use super::*;
 
+    #[test]
+    fn step_update_text_delta_is_forwarded_before_step_completion() {
+        let mut p = AgyParser::standalone(false);
+        let events = p.parse_line(r#"{"event":"step_update","step_update":{"conversation_id":"conv-4","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"part"}}"#);
+        assert_eq!(
+            events,
+            vec![HarnessEvent::AssistantDelta {
+                turn_id: Some("agy:0".into()),
+                item_id: "step:3:0".into(),
+                text: "part".into()
+            }]
+        );
+    }
+
     const FIXTURE: &str = include_str!("../tests/fixtures/agy/transcript.jsonl");
 
     #[test]
@@ -901,8 +954,9 @@ mod tests {
                 SessionStarted { .. } => "start",
                 TurnStarted => "turn_start",
                 AssistantMessage { .. } => "msg",
+                AssistantMessageReconciled { .. } => "msg",
                 ToolCallStarted { .. } => "tool+",
-                ToolCallFinished { .. } => "tool-",
+                ToolCallFinishedIdentified { .. } => "tool-id",
                 Usage { .. } => "usage",
                 TurnFinished { .. } => "turn_end",
                 _ => "other",
@@ -914,11 +968,17 @@ mod tests {
                 "start",
                 "turn_start",
                 "tool+",
-                "tool-",
+                "other",
+                "tool-id",
+                "other",
+                "other",
                 "msg",
                 "usage",
                 "turn_end",
                 "turn_start",
+                "other",
+                "other",
+                "other",
                 "msg",
                 "usage",
                 "turn_end"
@@ -937,14 +997,16 @@ mod tests {
             }
         );
         assert_eq!(
-            events[4],
-            AssistantMessage {
+            events[7],
+            AssistantMessageReconciled {
+                turn_id: Some("c0f1599d-37b9-4c82-be74-b28e7c59be25:1".into()),
+                item_id: "step:3:1".into(),
                 text: "done".into()
             }
         );
         // Cumulative result usage becomes per-turn deltas.
         assert!(matches!(
-            events[5],
+            events[8],
             Usage {
                 input_tokens: 18488,
                 output_tokens: 85,
@@ -952,7 +1014,7 @@ mod tests {
             }
         ));
         assert!(matches!(
-            events[9],
+            events[15],
             Usage {
                 input_tokens: 9570,
                 output_tokens: 15,
@@ -960,7 +1022,7 @@ mod tests {
             }
         ));
         assert!(
-            matches!(&events[6], TurnFinished { is_error: false, error_kind: None, result_text: Some(t), .. } if t == "done\n")
+            matches!(&events[9], TurnFinished { is_error: false, error_kind: None, result_text: Some(t), .. } if t == "done\n")
         );
     }
 

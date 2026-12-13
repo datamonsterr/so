@@ -32,6 +32,32 @@ const RESUME_AFTER_DEATH: &str =
 
 /// Stderr lines kept to classify an exit.
 const STDERR_TAIL_LINES: usize = 20;
+const TOOL_DATA_BYTES: usize = 16 * 1024;
+const ASSISTANT_TEXT_BYTES: usize = 256 * 1024;
+
+fn bounded_tool_data(value: Value) -> Value {
+    let mut encoded = value.to_string();
+    if encoded.len() <= TOOL_DATA_BYTES {
+        return value;
+    }
+    let mut end = TOOL_DATA_BYTES;
+    while !encoded.is_char_boundary(end) {
+        end -= 1;
+    }
+    encoded.truncate(end);
+    json!({"truncated": true, "preview": encoded})
+}
+
+fn bounded_assistant_text(text: String) -> (String, bool) {
+    if text.len() <= ASSISTANT_TEXT_BYTES {
+        return (text, false);
+    }
+    let mut end = ASSISTANT_TEXT_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_owned(), true)
+}
 
 pub(crate) struct PumpCtx {
     pub run_id: String,
@@ -165,6 +191,30 @@ impl RunManager {
                 )
                 .await;
             }
+            HarnessEvent::AssistantMessageReconciled {
+                turn_id,
+                item_id,
+                text,
+            } => {
+                let (text, truncated) = bounded_assistant_text(text);
+                self.emit_run(pc, st, EventType::AssistantMessage, json!({"turn_id": turn_id, "item_id": item_id, "excerpt": excerpt(&text, EXCERPT_CHARS), "text": text, "truncated": truncated, "operation": "replace"})).await;
+            }
+            HarnessEvent::AssistantDelta {
+                turn_id,
+                item_id,
+                text,
+            } => {
+                let (text, truncated) = bounded_assistant_text(text);
+                self.emit_run(pc, st, EventType::AssistantDelta, json!({"turn_id": turn_id, "item_id": item_id, "text": text, "truncated": truncated, "operation": "append"})).await;
+            }
+            HarnessEvent::ToolCallDelta {
+                turn_id,
+                item_id,
+                name,
+                content,
+            } => {
+                self.emit_run(pc, st, EventType::ToolCallDelta, json!({"turn_id": turn_id, "item_id": item_id, "name": name, "content": bounded_tool_data(content), "operation": "replace"})).await;
+            }
             HarnessEvent::ToolCallStarted { name } => {
                 self.emit_run(pc, st, EventType::ToolCallStarted, json!({"name": name}))
                     .await;
@@ -177,6 +227,15 @@ impl RunManager {
                     json!({"name": name, "ok": ok}),
                 )
                 .await;
+            }
+            HarnessEvent::ToolCallFinishedIdentified {
+                turn_id,
+                item_id,
+                name,
+                ok,
+                result,
+            } => {
+                self.emit_run(pc, st, EventType::ToolCallFinished, json!({"turn_id": turn_id, "item_id": item_id, "name": name, "ok": ok, "result": result.map(bounded_tool_data)})).await;
             }
             HarnessEvent::Usage {
                 input_tokens,

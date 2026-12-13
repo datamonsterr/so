@@ -194,6 +194,7 @@ fn tool_name(item: &Value) -> Option<String> {
         "dynamicToolCall" | "collabAgentToolCall" => {
             Some(item["tool"].as_str().unwrap_or(ty).to_string())
         }
+        "functionCall" => Some(item["name"].as_str().unwrap_or("function").to_string()),
         _ => None,
     }
 }
@@ -315,11 +316,26 @@ impl CodexParser {
             Some("item/agentMessage/delta") => {
                 if let (Some(id), Some(d)) = (p["itemId"].as_str(), p["delta"].as_str()) {
                     self.append_delta(id, d);
+                    return vec![HarnessEvent::AssistantDelta {
+                        turn_id: p["turnId"].as_str().map(str::to_owned),
+                        item_id: id.to_owned(),
+                        text: d.to_owned(),
+                    }];
                 }
                 vec![]
             }
             Some("item/started") => tool_name(&p["item"])
-                .map(|name| vec![HarnessEvent::ToolCallStarted { name }])
+                .map(|name| {
+                    vec![
+                        HarnessEvent::ToolCallStarted { name: name.clone() },
+                        HarnessEvent::ToolCallDelta {
+                            turn_id: p["turnId"].as_str().map(str::to_owned),
+                            item_id: p["item"]["id"].as_str().unwrap_or_default().to_owned(),
+                            name,
+                            content: json!({"status": p["item"]["status"], "arguments": p["item"]["arguments"], "changes": p["item"]["changes"]}),
+                        },
+                    ]
+                })
                 .unwrap_or_default(),
             Some("item/completed") => self.item_completed(&p["item"]),
             Some("thread/tokenUsage/updated") => {
@@ -397,9 +413,12 @@ impl CodexParser {
 
     fn item_completed(&mut self, item: &Value) -> Vec<HarnessEvent> {
         if let Some(name) = tool_name(item) {
-            return vec![HarnessEvent::ToolCallFinished {
+            return vec![HarnessEvent::ToolCallFinishedIdentified {
+                turn_id: self.shared().turn_id.clone(),
+                item_id: item["id"].as_str().unwrap_or_default().to_owned(),
                 name,
                 ok: item_ok(item),
+                result: None,
             }];
         }
         if item["type"] != "agentMessage" {
@@ -419,7 +438,11 @@ impl CodexParser {
             self.final_text = Some(text.clone());
         }
         self.last_text = Some(text.clone());
-        vec![HarnessEvent::AssistantMessage { text }]
+        vec![HarnessEvent::AssistantMessageReconciled {
+            turn_id: self.shared().turn_id.clone(),
+            item_id: item["id"].as_str().unwrap_or_default().to_owned(),
+            text,
+        }]
     }
 
     /// A zero-token `Usage` carrying the fresh limits (the token counts come
@@ -592,9 +615,9 @@ mod tests {
             .map(|e| match e {
                 SessionStarted { .. } => "start",
                 TurnStarted => "turn_start",
-                AssistantMessage { .. } => "msg",
+                AssistantMessage { .. } | AssistantMessageReconciled { .. } => "msg",
                 ToolCallStarted { .. } => "tool+",
-                ToolCallFinished { .. } => "tool-",
+                ToolCallFinishedIdentified { .. } => "tool-id",
                 Usage {
                     rate_limits: None, ..
                 } => "usage",
@@ -609,11 +632,13 @@ mod tests {
                 "start",
                 "turn_start",
                 "tool+",
-                "tool-",
+                "other",
+                "tool-id",
                 "usage",
                 "limits",
                 "usage",
                 "limits",
+                "other",
                 "msg",
                 "usage",
                 "limits",
@@ -633,14 +658,17 @@ mod tests {
             }
         );
         assert_eq!(
-            events[3],
-            ToolCallFinished {
+            events[4],
+            ToolCallFinishedIdentified {
+                turn_id: Some("01a162ee-5c0a-7793-ba41-1eb34f44e5fa".into()),
+                item_id: "exec-54f01f53-4eee-4373-8edd-8983087bd750".into(),
                 name: "fileChange".into(),
-                ok: true
+                ok: true,
+                result: None
             }
         );
         assert_eq!(
-            events[4],
+            events[5],
             Usage {
                 input_tokens: 16096,
                 output_tokens: 103,
@@ -651,7 +679,7 @@ mod tests {
         let Usage {
             rate_limits: Some(rl),
             ..
-        } = &events[5]
+        } = &events[6]
         else {
             panic!()
         };
@@ -660,13 +688,15 @@ mod tests {
         assert_eq!(rl.weekly_used_pct, Some(70.0));
         assert_eq!(rl.weekly_resets_at, Some(1793082987));
         assert_eq!(
-            events[8],
-            AssistantMessage {
+            events[10],
+            AssistantMessageReconciled {
+                turn_id: Some("01a162ee-5c0a-7793-ba41-1eb34f44e5fa".into()),
+                item_id: "msg_00d65b3a273bfb89016ad9d6a6b84481918f1043cfc4212020".into(),
                 text: "done".into()
             }
         );
         assert_eq!(
-            events[11],
+            events[13],
             TurnFinished {
                 result_text: Some("done".into()),
                 structured: None,
@@ -684,12 +714,38 @@ mod tests {
         p.notification(&json!({"method": "item/agentMessage/delta", "params": {"itemId": "large", "delta": text}}));
         p.notification(&json!({"method": "item/agentMessage/delta", "params": {"itemId": "large", "delta": "tail"}}));
         let events = p.notification(&json!({"method": "item/completed", "params": {"item": {"type": "agentMessage", "id": "large", "text": ""}}}));
-        let HarnessEvent::AssistantMessage { text } = &events[0] else {
+        let HarnessEvent::AssistantMessageReconciled { text, .. } = &events[0] else {
             panic!("missing text")
         };
         assert!(text.len() <= 1024 * 1024);
         assert!(text.contains("[... deltas truncated ...]"));
         assert!(text.ends_with("tail"));
+    }
+
+    #[test]
+    fn emits_live_codex_text_and_identity_bearing_tool_updates() {
+        let mut p = parser(false);
+        p.notification(&json!({"method":"turn/started","params":{"turn":{"id":"turn-7"}}}));
+        assert_eq!(p.notification(&json!({"method":"item/agentMessage/delta","params":{"turnId":"turn-7","itemId":"msg-9","delta":"hello"}})), vec![HarnessEvent::AssistantDelta { turn_id: Some("turn-7".into()), item_id: "msg-9".into(), text: "hello".into() }]);
+        assert_eq!(p.notification(&json!({"method":"item/agentMessage/delta","params":{"turnId":"turn-7","itemId":"msg-9","delta":" world"}})), vec![HarnessEvent::AssistantDelta { turn_id: Some("turn-7".into()), item_id: "msg-9".into(), text: " world".into() }]);
+        let tool = json!({"type":"functionCall","id":"call-1","name":"shell","arguments":{"command":"pwd"}});
+        let started = p.notification(
+            &json!({"method":"item/started","params":{"turnId":"turn-7","item":tool}}),
+        );
+        assert!(
+            matches!(&started[1], HarnessEvent::ToolCallDelta { item_id, .. } if item_id == "call-1")
+        );
+        let done = p.notification(&json!({"method":"item/completed","params":{"item":{"type":"functionCall","id":"call-1","name":"shell","status":"completed","result":"ok"}}}));
+        assert!(
+            matches!(&done[0], HarnessEvent::ToolCallFinishedIdentified { item_id, result: None, .. } if item_id == "call-1")
+        );
+        let second = json!({"type":"functionCall","id":"call-2","name":"shell","arguments":{"command":"ls"}});
+        let started2 = p.notification(
+            &json!({"method":"item/started","params":{"turnId":"turn-7","item":second}}),
+        );
+        assert!(
+            matches!(&started2[1], HarnessEvent::ToolCallDelta { item_id, .. } if item_id == "call-2")
+        );
     }
 
     #[test]
@@ -745,7 +801,9 @@ mod tests {
             "params": {"item": {"type": "agentMessage", "id": "m1", "text": "", "phase": "final_answer"}}}));
         assert_eq!(
             ev,
-            [HarnessEvent::AssistantMessage {
+            [HarnessEvent::AssistantMessageReconciled {
+                turn_id: None,
+                item_id: "m1".into(),
                 text: "done".into()
             }]
         );
