@@ -37,11 +37,21 @@ tracing.workspace = true
 chrono.workspace = true
 schemars = { workspace = true, features = ["chrono04"] }
 jsonschema = { version = "0.63", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bip39 = { version = "3", default-features = false }
+data-encoding = "2"
+iroh = { version = "1.7", default-features = false, features = ["tls-aws-lc-rs"] }
+iroh-mdns-address-lookup = "0.6"
+
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+[features]
+test-support = []
 
 [dev-dependencies]
 tracing-subscriber.workspace = true

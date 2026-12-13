@@ -39,6 +39,7 @@ toml.workspace = true
 toml_edit = "0.25"
 
 [dev-dependencies]
+data-encoding = "2"
 insta.workspace = true
 assert_cmd.workspace = true
 predicates.workspace = true
@@ -48,10 +49,12 @@ serde_json.workspace = true
 so-testkit = { path = "../so-testkit" }
 rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+iroh = { version = "1.7", default-features = false, features = ["tls-aws-lc-rs"] }
+
 [features]
-# Builds `e2e-seed`, the fixture that fills a supervisor for the web UI's real-server browser
-# tests. Never shipped.
-test-support = []
+# Builds `e2e-seed`, `so-test`, and test-only Mesh hooks. Never shipped.
+test-support = ["so-supervisor/test-support"]
 
 [[bin]]
 name = "so"
@@ -64,6 +67,11 @@ path = "src/bin/superorchestrator.rs"
 [[bin]]
 name = "e2e-seed"
 path = "src/bin/e2e-seed.rs"
+required-features = ["test-support"]
+
+[[bin]]
+name = "so-test"
+path = "src/bin/so-test.rs"
 required-features = ["test-support"]
 
 # `publish = false` hides this binary from dist; opt it back in for release archives.

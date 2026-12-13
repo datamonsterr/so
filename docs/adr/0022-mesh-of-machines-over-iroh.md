@@ -14,7 +14,7 @@ The supervisor socket already supports what a remote peer needs: an Operator con
 
 1. **Transport is iroh (QUIC, dial by public key).** Each Machine has a persistent ed25519 secret key in `<config dir>/mesh/secret.key` (mode 0600). The public key is its endpoint id. While the Mesh is enabled, the supervisor runs one iroh endpoint with ALPN `so/peer/1`. Connections are end-to-end encrypted, iroh punches through NAT where it can, and otherwise traffic goes through a relay.
    - **Address lookup:** mDNS for the LAN and iroh's DNS lookup for other networks.
-   - **`mesh.relay`:** `default` uses n0's public relays; a URL uses a relay the person runs; `none` keeps the Mesh to the LAN only, so nothing leaves the network.
+   - **`mesh.relay`:** `default` uses n0's public relays; a URL uses a relay the person runs; `none` uses relay-free direct connections.
    - The supervisor socket and the web UI still bind only to the local machine.
 2. **Only members get in.** The endpoint accepts a connection only from an endpoint id in the member list, or from the other side of a live Invite during pairing. A member's connection opens a Peer connection on the local supervisor. It can make every Operator call (ADR-0020) plus `peer_spawn`, the Mesh methods and account move. An Operator connection alone cannot spawn, so remote runs live in a per-origin remote session on the target (SPEC 22.6). Each `machine_id` is its endpoint id.
 3. **Pairing uses an Invite.** On any member, `so invite`, or "Add machine" in the web UI, creates an Invite. It is single-use and valid for 10 minutes. It shows two ways to join:
@@ -43,8 +43,9 @@ The supervisor socket already supports what a remote peer needs: an Operator con
 
 ## Consequences
 
+- **Pairing rollout.** US-01 uses a dedicated `so/invite/1` ALPN and bilateral member files. US-03 adds signed log exchange and transitive membership.
 - **New dependency.** iroh 1.x (MIT or Apache-2.0) with mDNS address lookup. `cargo deny` must pass.
-- **Relays.** With the default relays, n0 sees endpoint ids and IP addresses but not traffic, which is end-to-end encrypted. n0 describes its public relays as having no SLA, so the guide documents `mesh.relay = none` for LAN-only use and how to self-host a relay.
+- **Relays.** With the default relays, n0 sees endpoint ids and IP addresses but not traffic, which is end-to-end encrypted. n0 describes its public relays as having no SLA, so the guide documents `mesh.relay = none` for relay-free direct connections and how to self-host a relay.
 - **Exposure.** A Machine now accepts network connections, but only from member keys and only on SO's ALPN. Any member controls every member, with Operator rights. `so disconnect` revokes a member, and SECURITY.md says both.
 - **Membership travels between members.** Everyone learns about a new member from the others, so any one compromised member can add a Machine. Members accept signed log entries only from members they already know. Revoking a member is one `so disconnect` on any Machine.
 - **Offline Machines.** A Machine that is offline shows as `unreachable`. Its runs keep going and sync up when it comes back.

@@ -765,8 +765,9 @@ migrate [--apply]
   config.toml        defaults, limits, router, usage, worktrees, ui, notifications
   models.toml        model catalog
   accounts/<name>.toml
-  machines/<name>.toml   Mesh members, generated from the Mesh log (22.3)
+  machines/<name>.toml   Mesh membership (22.2), generated from the Mesh log starting in US-03
   mesh/secret.key        Machine identity (22.1)
+  mesh/invites.toml      Invite digests, expiry and use state (22.2)
   agents/<name>/AGENT.md
   workflows/<name>.js
   state.db
@@ -959,7 +960,7 @@ The Codex plugin is in `plugin-codex/`, separate from the Claude Code `plugin/`:
 - **Unit tests:** routing score, Jev response validation and gate, event normalisation per harness, account environment building, agent materialisation, worktree naming, config parsing.
 - **Driver tests** use recorded fixtures (codex app-server JSON-RPC transcripts, opencode SSE, claude and agy stream-json) and fake harness binaries that replay them. They cover live messages, cancel, resume, quota errors and failover.
 - **Store tests** use a temporary `state.db` and include a crash and reconcile of the supervisor.
-- **Mesh tests** use `so-testkit`'s `MeshHarness`: two to four supervisors with separate homes, real iroh endpoints on loopback with `mesh.relay = none`, and an injected address lookup in place of mDNS. Real LAN, relay and cross-network joins are covered by `scripts/smoke.sh --mesh`.
+- **Mesh tests** use `so-testkit`'s `MeshHarness`: supervisors with separate homes and real iroh endpoints on loopback with `mesh.relay = none`. US-01 passes direct loopback addresses in the Invite exchange. US-10 adds the manual smoke test for LAN, relay and cross-network joins.
 - **MCP tests** drive `so mcp` over stdio with an rmcp client: tools, tasks, progress, depth and cap errors.
 - **UI tests:** API contract tests in Rust and component tests for the timeline in the frontend.
 - **CI:** GitHub Actions on Ubuntu, Arch (container) and macOS, running `cargo test`, `cargo clippy -D warnings`, `cargo fmt --check` and the frontend build. Windows CI checks all supervisor targets and runs the named pipe transport tests. CI never logs in to real accounts.
@@ -973,14 +974,14 @@ A Mesh joins several Linux machines, each running its own supervisor, so that an
 
 - **Machine identity.**
   - Each Machine has an ed25519 secret key in `<config dir>/mesh/secret.key` (0600 in a 0700 directory), created on first use. Its public key is the Machine's **endpoint id** and `machine_id`.
-  - `machine.name` defaults to the hostname. It matches the account name rule (`^[a-z][a-z0-9-]{1,31}$`); characters outside the rule become `-`.
+  - `machine.name` defaults to the hostname. Machine names match `^[a-z][a-z0-9-]{0,31}$`. The default is lowercased, characters outside the rule become `-`, and the result is made to fit the rule.
 - **Transport.** It uses iroh 1.x QUIC with ALPN `so/peer/1`. The supervisor runs the endpoint while `mesh.enabled` is true. Joining or inviting sets it to true.
   - **Address lookup:** mDNS on the LAN, plus iroh DNS lookup unless `mesh.relay = "none"`.
-  - **Relay** (`mesh.relay`): `default` uses n0's public relays; a URL names a relay the person runs; `none` means direct connections on the LAN only.
+  - **Relay** (`mesh.relay`): `default` uses n0's public relays; a URL names a relay the person runs; `none` uses relay-free direct connections.
 - **Peer channel.**
   - One QUIC connection to each member, kept open, with one bidirectional stream per call.
   - Frames are the supervisor socket's JSON-RPC.
-  - After a dropped connection it reconnects with backoff from 1 s to 30 s.
+  - After a dropped connection it reconnects with backoff from 1 s to 30 s. In US-01 the joiner dials the initial Peer channel and the inviter reconnects the shared channel after drops.
   - The endpoint refuses connections from endpoint ids that are not members, apart from the other side of a live Invite.
 - **Peer connection.** A Peer channel opens a connection of the Peer connection kind on the receiving supervisor. It can make every call an Operator connection can (SPEC 20), plus the `mesh_*`, `peer_*` and `account_release`/`account_accept` methods.
 - **Handshake.** The first call is `peer_hello {proto, so_version, endpoint_id, name}`. A different major `proto` is refused with `peer_version_mismatch`, and the error names both `so` versions.
@@ -992,12 +993,12 @@ A Mesh joins several Linux machines, each running its own supervisor, so that an
   - **link:** `so://join/<ticket>`. The ticket is base32 of `{endpoint_id, relay_url, direct_addrs, secret: 128 bits, expires}` and works from any network. The UI also shows it as a QR code.
 - **`so join <code|link> [--name N]`**:
   - **Code:** it browses mDNS for an inviter that advertises an Invite. It then runs SPAKE2 (`spake2` crate, Ed25519 group) with the code as the password and confirms the keys before it sends any identity. Three failed confirmations on the inviter cancel the Invite.
-  - **Link:** it dials the ticket's endpoint and proves it knows `secret`.
-  - **Then:** both sides exchange `{endpoint_id, name}` and their Mesh logs (22.3), and merge them. The joiner sets `mesh.enabled = true`.
-  - **Exit status:** it exits 0 once the inviter has reached the joiner over a Peer channel. Otherwise it exits 1 with the reason: `invite_expired`, `invite_used`, `code_mismatch`, `peer_version_mismatch` or `unreachable`.
+  - **Link:** it dials the ticket's endpoint on the `so/invite/1` ALPN and proves it knows `secret`. This ALPN only handles the Invite handshake.
+  - **Then:** on `so/invite/1`, both sides exchange `{endpoint_id, name}`: the inviter records a persisted pending entry bound to the joiner's authenticated endpoint id, marks the Invite claimed by that endpoint, and replies with its identity (without writing a member file or granting Operator rights). The joiner persists its member record for the inviter, then dials the inviter on `so/peer/1` and sends `peer_hello`. The inviter promotes the pending entry to a member and marks the Invite used when it accepts a valid `peer_hello` from that same endpoint (pending endpoints may only send `peer_hello`, never other RPCs). Claimed-but-unpromoted pending entries expire at Invite expiry plus a 60 s grace window; same-endpoint retries before that deadline repeat the exchange idempotently, other endpoints get `invite_used`, and attempts past the deadline get `invite_expired`. US-01 persists bilateral membership in `<config dir>/machines/<name>.toml` and requires distinct names. US-03 adds the exchange and merge of Mesh logs (22.3). The joiner sets `mesh.enabled = true` once it observes promotion on the live Peer channel, or deletes its member record and exits 1 otherwise.
+  - **Exit status:** it exits 0 once the inviter's promotion is observed on the live Peer channel. Otherwise it exits 1 with the reason: `invite_expired`, `invite_used`, `code_mismatch`, `peer_version_mismatch` or `unreachable`.
 - **Transitive membership.** One join makes every Machine of both sides a member of every other. Each Machine dials every member it knows. Joining two existing Meshes merges them.
-- **`so disconnect <name> [--yes]`** writes a `left` entry. Every member closes that Machine's channel and refuses its key from then on. A Machine that disconnects itself also clears its own member list and sets `mesh.enabled = false`.
-- **`so machines [--json]`** lists one row per member: name, endpoint id (short), `self`, status (`direct`, `relayed`, `stale`, `unreachable`), runs/cap, Held accounts, `so` version and Status age.
+- **`so disconnect <name> [--yes]`** removes the local membership, removes the matching membership on the other Machine when reachable, and closes the Peer channel. Machines that removed the membership refuse the key from then on. US-03 writes a `left` entry and spreads it to every member. A Machine that disconnects itself also clears its own member list and sets `mesh.enabled = false`.
+- **`so machines [--json]`** lists one row per member: name, endpoint id (short in the table and full in JSON), `self`, status (`direct`, `relayed`, `stale`, `unreachable`), runs/cap, Held accounts, `so` version and Status age. US-01 shows the Peer channel status and the local run load. Remote load, Held accounts and remote Status age arrive in later stories.
 
 ### 22.3 Mesh log
 
@@ -1109,7 +1110,7 @@ Machine routing runs before the route (8.3) for every spawn while `mesh.enabled`
   - The UI still binds to loopback (14).
 - **Config:**
 
-  ```toml not-config
+  ```toml
   [machine]
   name = "gpu-box"
 
@@ -1128,12 +1129,11 @@ Machine routing runs before the route (8.3) for every spawn while `mesh.enabled`
   unreachable_after = "10m"
   ```
 
-  The `not-config` tag on this block is removed once `Config::parse` accepts these keys (US-01).
 - **Data model:** new tables `mesh_log` (id, author, lamport, kind, body_json, sig) and `mesh_status` (endpoint_id, record_json, observed_at). `runs` gains `machine`, `remote_run_id`, `remote_seq`, `origin_machine` and `origin_run_id`; `attempts` gains `machine`; `sessions.kind` gains `remote`; accounts gain `holder` and `holder_epoch`.
 
 ### 22.9 Security
 
-- **Trust.** Membership is the trust boundary. Every member has Operator rights on every other member, and any member can admit a new one. `so disconnect` revokes a member everywhere.
+- **Trust.** Membership is the trust boundary. Every member has Operator rights on every other member, and any member can admit a new one. `so disconnect` revokes the member locally and removes membership on the other Machine only when reachable; spreading revocation to all members is US-03.
 - **Invites.** An Invite is single-use, lasts 10 minutes and is cancelled after three failed codes. The code is checked with SPAKE2, so it cannot be tested offline. The link carries a 128-bit secret and should be treated like a password until it expires.
 - **On the wire.** Traffic is end-to-end encrypted (QUIC TLS 1.3 with raw public keys). With `mesh.relay = default`, n0's relays see endpoint ids and IP addresses but not traffic.
 - **Credentials.** The secret key, the Operator token, Run identity tokens and auth file bytes never appear in logs, events, `state.db` rows (apart from `mesh_log` signatures), results or Debug output.

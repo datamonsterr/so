@@ -12,6 +12,11 @@ use so_core::config::Level;
 use so_store::Store;
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
+mod mesh;
+#[cfg(target_os = "linux")]
+pub use mesh::{MeshHarness, MeshMachine, assert_mesh_secrets_private};
+
 pub const CLAUDE_TRANSCRIPT: &str =
     include_str!("../../so-harness/tests/fixtures/claude/transcript.jsonl");
 
@@ -45,18 +50,29 @@ where
 /// from a build directory (`target/debug/build/...`) or with a target directory unrelated
 /// to `current_exe()`, so guessing the path from the running test is not reliable.
 pub fn harness_bin(bin: &str) -> PathBuf {
+    build_test_bin("so-harness", bin, &["--features", "test-support"])
+}
+
+/// Builds `so-test` with `test-support` enabled for Mesh integration tests and returns its path.
+#[must_use]
+pub fn mesh_bin() -> PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| build_test_bin("so", "so-test", &["--features", "test-support"]))
+        .clone()
+}
+
+fn build_test_bin(package: &str, bin: &str, args: &[&str]) -> PathBuf {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let out = Command::new(cargo)
         .args([
             "build",
             "-p",
-            "so-harness",
-            "--features",
-            "test-support",
+            package,
             "--bin",
             bin,
             "--message-format=json",
         ])
+        .args(args)
         .output()
         .expect("run cargo build for test-support binary");
     assert!(

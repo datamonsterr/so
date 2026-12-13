@@ -12,6 +12,8 @@ pub mod error;
 pub mod handlers;
 mod lines;
 pub mod lock;
+#[cfg(target_os = "linux")]
+mod mesh;
 pub mod notify;
 mod operator_token;
 pub mod reconcile;

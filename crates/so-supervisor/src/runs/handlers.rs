@@ -111,13 +111,13 @@ pub(super) fn register(state: &Arc<SupervisorState>) {
         async move {
             let r: RunRef = params(p)?;
             let row = m.resolve_run(&r.run).await?;
-            let ctx = if ctx.operator {
+            let ctx = if ctx.is_operator() {
                 ctx.operator_in(row.session_id.clone())
             } else {
                 ctx
             };
             m.authorize_run_or_inspect(&ctx, &row).await?;
-            m.cancel_as(&row.id, ctx.operator.then(|| ctx.actor()))
+            m.cancel_as(&row.id, ctx.is_operator().then(|| ctx.actor()))
                 .await?;
             let row = m.resolve_run(&row.id).await?;
             json(m.run_view(row).await?)
@@ -225,7 +225,7 @@ async fn operator_target(
     ctx: ConnCtx,
     run: &mut String,
 ) -> Result<ConnCtx, RpcError> {
-    if !ctx.operator {
+    if !ctx.is_operator() {
         return Ok(ctx);
     }
     let row = m.resolve_run(run).await?;
