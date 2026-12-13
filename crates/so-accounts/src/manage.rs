@@ -1197,3 +1197,27 @@ mod tests {
         assert!(p.note.is_some());
     }
 }
+
+#[cfg(test)]
+#[test]
+fn holder_metadata_survives_account_file_round_trip() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::from_dir(root.path().to_owned());
+    std::fs::create_dir_all(paths.accounts_dir()).unwrap();
+    let file = paths.account_file("codex-mesh");
+    std::fs::write(
+        &file,
+        r#"name = "codex-mesh"
+harness = "codex"
+home = "~/.codex-mesh"
+binary = "codex"
+holder = "machine-a"
+holder_epoch = 1
+"#,
+    )
+    .unwrap();
+    AccountFile::load(&file).unwrap().save(&paths).unwrap();
+    let saved = std::fs::read_to_string(file).unwrap();
+    assert!(saved.contains("holder = \"machine-a\""));
+    assert!(saved.contains("holder_epoch = 1"));
+}
