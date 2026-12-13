@@ -5,8 +5,9 @@ use iroh::EndpointId;
 use serde_json::{Value, json};
 use so_core::config::valid_machine_name;
 use so_core::proto::{
-    INVALID_REQUEST, METHOD_MESH_DISCONNECT, METHOD_MESH_INVITE, METHOD_MESH_JOIN,
-    METHOD_MESH_MACHINES, MachineRow, MeshJoinParams, RpcError, is_invite_code,
+    INVALID_REQUEST, METHOD_MESH_ACCOUNT, METHOD_MESH_DISCONNECT, METHOD_MESH_INVITE,
+    METHOD_MESH_JOIN, METHOD_MESH_MACHINES, MachineRow, MeshAccountMutation, MeshAccountResult,
+    MeshJoinParams, RpcError, is_invite_code,
 };
 use so_core::{Config, Paths};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
@@ -114,6 +115,39 @@ impl Lifecycle {
             .map(|active| Arc::clone(&active.mesh))
     }
 
+    pub(crate) async fn account_mutation(
+        &self,
+        action: MeshAccountMutation,
+        state: Arc<SupervisorState>,
+    ) -> Result<Option<MeshAccountResult>, RpcError> {
+        let _operation = self
+            .operations
+            .acquire()
+            .await
+            .map_err(|_| shutting_down())?;
+        match self.current() {
+            Some(mesh) => {
+                mesh.members
+                    .account_mutation(action, mesh.local_member(), state)
+                    .await
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Retries adoption of a local account Mesh skipped, after a standalone edit.
+    pub(crate) async fn readopt_skipped(&self, name: &str) -> Result<(), RpcError> {
+        let _operation = self
+            .operations
+            .acquire()
+            .await
+            .map_err(|_| shutting_down())?;
+        match self.current() {
+            Some(mesh) => mesh.members.readopt_skipped(name.to_owned()).await,
+            None => Ok(()),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn is_operation_locked(&self) -> bool {
         self.operations.available_permits() == 0
@@ -133,7 +167,11 @@ pub(crate) async fn handle_local(
 ) -> Option<Result<Value, RpcError>> {
     if !matches!(
         method,
-        METHOD_MESH_INVITE | METHOD_MESH_JOIN | METHOD_MESH_MACHINES | METHOD_MESH_DISCONNECT
+        METHOD_MESH_INVITE
+            | METHOD_MESH_JOIN
+            | METHOD_MESH_MACHINES
+            | METHOD_MESH_DISCONNECT
+            | METHOD_MESH_ACCOUNT
     ) {
         return None;
     }
@@ -141,6 +179,12 @@ pub(crate) async fn handle_local(
         return Some(Err(RpcError::new(
             INVALID_REQUEST,
             "an Operator connection is required",
+        )));
+    }
+    if method == METHOD_MESH_ACCOUNT && ctx.peer_endpoint().is_some() {
+        return Some(Err(RpcError::new(
+            INVALID_REQUEST,
+            "a local Operator connection is required",
         )));
     }
     if method == METHOD_MESH_MACHINES {
@@ -236,6 +280,19 @@ async fn local_call(
         return Err(member_required());
     }
     match method {
+        METHOD_MESH_ACCOUNT => {
+            let action: MeshAccountMutation = serde_json::from_value(params.clone())
+                .map_err(|_| invalid("mesh_account_invalid"))?;
+            let result = match active {
+                Some(mesh) => {
+                    mesh.members
+                        .account_mutation(action, mesh.local_member(), Arc::clone(state))
+                        .await?
+                }
+                None => None,
+            };
+            serde_json::to_value(result).map_err(|_| unavailable("mesh_account_storage_failure"))
+        }
         METHOD_MESH_INVITE => {
             let mesh = match active {
                 Some(mesh) => {
@@ -294,10 +351,15 @@ async fn local_call(
                     .await?
                 }
             };
+            let skipped_accounts = mesh.members.skipped_accounts();
             if let Some(mesh) = new_mesh {
                 state.mesh.set(mesh);
             }
-            Ok(json!({"name": name}))
+            let mut result = json!({"name": name});
+            if !skipped_accounts.is_empty() {
+                result["skipped_accounts"] = json!(skipped_accounts);
+            }
+            Ok(result)
         }
         METHOD_MESH_DISCONNECT => {
             let name = params

@@ -51,8 +51,9 @@ function RemoveBody({ name, open, onClose }: { name: string; open: boolean; onCl
               remove.mutate(
                 { name, purge },
                 {
-                  onSuccess: () => {
+                  onSuccess: (result) => {
                     toast.success(`Removed ${name}`)
+                    result.warnings?.forEach((warning) => toast.warning(warning))
                     onClose()
                   },
                 },

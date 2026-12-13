@@ -60,7 +60,23 @@ pub(super) async fn notify_leave(conn: &Connection, history: &History) -> bool {
 }
 
 async fn send_history(conn: &Connection, entries: &[Signed]) -> Result<(), RpcError> {
-    let reply: Value = call(conn, SYNC, json!(entries), HANDSHAKE_BYTES).await?;
+    let params = json!(entries);
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(path) = so_core::env::get("MESH_TEST_ACCOUNT_HISTORY") {
+        let mut bytes = serde_json::to_vec(&params).map_err(|_| invalid("mesh_log_invalid"))?;
+        bytes.push(b'\n');
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)?
+                .write_all(&bytes)
+        })
+        .await
+        .map_err(|_| invalid("mesh_test_capture"))?
+        .map_err(|_| invalid("mesh_test_capture"))?;
+    }
+    let reply: Value = call(conn, SYNC, params, HANDSHAKE_BYTES).await?;
     if reply["ok"] == true {
         Ok(())
     } else {

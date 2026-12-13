@@ -8,8 +8,8 @@ The person wants account definitions and the logins themselves to be available o
 
 ## Decision
 
-1. **Definitions are replicated automatically.** Account `.toml` files hold no secrets. Every `account add`, `import`, `remove`, `enable`, `disable`, `flag` and sign-in is written to the shared Mesh log (ADR-0025 §7), and a new member receives all of them when it joins. Each Machine writes its own wrapper and an empty credential home.
-2. **Each login has exactly one Holder.** Every account records `holder = "<machine>"`. Only the Holder has the login files, and only the Holder may launch the account. The Holder's caps, headroom and usage probes apply unchanged, because an account is never live in two places.
+1. **Definitions are replicated automatically.** Account `.toml` files hold no secrets. Every `account add`, `import`, `remove`, `enable`, `disable`, `flag` and sign-in is written to the shared Mesh log (ADR-0025 §7), and a new member receives all of them when it joins. Each Machine writes its own wrapper. The Holder keeps local home and binary overrides. Replicas create an empty managed credential home and resolve the harness binary locally. A creation carries the full definition in one signed setting alongside its Holder claim. The first claimant supplies the whole initial definition when names collide. The losing Machine preserves its TOML under `mesh/conflicts/` and keeps its original credentials. If it later becomes Holder, it uses the default home. Local definitions that exceed Mesh wire or log limits stay standalone and get a diagnostic on join and account listing rather than stopping adoption of other accounts. Operator flags replicate per pool, while automatic quota cooldowns and usage stay local.
+2. **Each login has exactly one Holder.** Every account records `holder = "<machine>"` and its epoch. A new account or an account adopted on join starts at epoch 1 with its originating Machine as Holder. Only the Holder has the login files, and only the Holder may launch the account. The Holder's caps, headroom and usage probes apply unchanged, because an account is never live in two places.
 3. **A move transfers the login.** `so account move <name> <machine>`, or an automatic move during routing (ADR-0024):
    - requires the account to have no active runs or interactive sessions on the current Holder;
    - reads that harness's auth files on the Holder;
@@ -19,7 +19,7 @@ The person wants account definitions and the logins themselves to be available o
    - sets `holder` on every member.
 
    The move is fenced by a Holder epoch (ADR-0025 §8). It is atomic from the Holder's point of view: it is blocked during the transfer, and an interrupted move rolls back to the old Holder. The SPEC lists the auth files for each harness, and nothing else in the home is moved: no session history and no config.
-4. **The wrapper on a non-Holder refuses.** `so exec` on another Machine exits non-zero and prints `account held by <machine>; run: so account move <name> <this-machine>`.
+4. **The wrapper on a non-Holder refuses.** `so exec` on another Machine exits with status 1 and prints `account <name> is held by <machine>; run: so account move <name> <this-machine>`.
 5. **The Claude login on macOS is out of scope.** It lives in the Keychain. The mesh is Linux-only.
 
 ## Considered options

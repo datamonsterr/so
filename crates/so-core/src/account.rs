@@ -33,6 +33,15 @@ pub fn validate_account_name(name: &str) -> Result<()> {
     }
 }
 
+/// A quota pool identifier that can be shared in a signed account definition.
+pub fn valid_pool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 fn default_cap() -> u32 {
     2
 }
@@ -58,6 +67,12 @@ struct RawAccount {
     pools: Option<Vec<String>>,
     #[serde(default)]
     pass_env: Vec<String>,
+    holder: Option<String>,
+    holder_epoch: Option<u64>,
+    local_machine: Option<String>,
+    held_here: Option<bool>,
+    mesh_signed_in: Option<crate::proto::SignInState>,
+    mesh_conflict: Option<String>,
 }
 
 impl From<RawAccount> for AccountFile {
@@ -73,6 +88,12 @@ impl From<RawAccount> for AccountFile {
             enabled: r.enabled,
             pools,
             pass_env: r.pass_env,
+            holder: r.holder,
+            holder_epoch: r.holder_epoch,
+            local_machine: r.local_machine,
+            held_here: r.held_here,
+            mesh_signed_in: r.mesh_signed_in,
+            mesh_conflict: r.mesh_conflict,
         }
     }
 }
@@ -101,6 +122,18 @@ pub struct AccountFile {
     pub pools: Vec<String>,
     /// Exact names of additional inherited variables; values are never stored here.
     pub pass_env: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder_epoch: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_machine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_here: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_signed_in: Option<crate::proto::SignInState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_conflict: Option<String>,
 }
 
 impl AccountFile {
@@ -117,6 +150,12 @@ impl AccountFile {
             enabled: true,
             pools: default_pools(harness),
             pass_env: Vec::new(),
+            holder: None,
+            holder_epoch: None,
+            local_machine: None,
+            held_here: None,
+            mesh_signed_in: None,
+            mesh_conflict: None,
         })
     }
 
@@ -143,6 +182,11 @@ impl AccountFile {
             ));
         }
         Ok(())
+    }
+
+    /// Whether this Machine may launch the account.
+    pub fn held_locally(&self) -> bool {
+        self.holder.is_none() || self.held_here == Some(true)
     }
 
     /// The account's `pass_env` plus the global `accounts.pass_env`, deduplicated.
@@ -186,8 +230,8 @@ impl AccountFile {
         crate::fsutil::write_atomic(&path, text.as_bytes())
     }
 
-    /// All account files, sorted by name. A missing directory yields an empty list.
-    pub fn list(paths: &Paths) -> Result<Vec<Self>> {
+    /// Local account TOML paths in name order, including files that cannot be parsed.
+    pub fn files(paths: &Paths) -> Result<Vec<std::path::PathBuf>> {
         let dir = paths.accounts_dir();
         let rd = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
@@ -198,12 +242,32 @@ impl AccountFile {
         for entry in rd {
             let path = entry.map_err(|e| CoreError::io(&dir, e))?.path();
             if path.extension().is_some_and(|x| x == "toml") {
-                out.push(Self::load(&path)?);
+                out.push(path);
             }
         }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out.sort_unstable();
         Ok(out)
     }
+
+    /// All account files, sorted by name. A missing directory yields an empty list.
+    pub fn list(paths: &Paths) -> Result<Vec<Self>> {
+        Self::files(paths)?
+            .iter()
+            .map(|path| Self::load(path))
+            .collect()
+    }
+}
+
+/// Machine-local diagnostics. The file contains no account fields or credential material.
+pub fn mesh_account_skips_path(paths: &Paths) -> std::path::PathBuf {
+    paths.config_dir.join("mesh/account-skips.json")
+}
+
+pub fn mesh_account_skips(paths: &Paths) -> std::collections::BTreeMap<String, String> {
+    std::fs::read(mesh_account_skips_path(paths))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -27,6 +27,12 @@ pub enum AccountsError {
     BinaryNotFound(String),
     #[error("account `{0}` already exists")]
     AlreadyExists(String),
+    #[error("account {name} is held by {holder}; run: so account move {name} {local}")]
+    HeldElsewhere {
+        name: String,
+        holder: String,
+        local: String,
+    },
     #[error("account `{0}` not found")]
     NotFound(String),
     #[error("credential home {0} does not exist")]

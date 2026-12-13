@@ -2,6 +2,7 @@
 
 use std::io::Write;
 use std::os::fd::AsFd;
+use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
 use anyhow::{Context, Result, bail};
@@ -10,6 +11,7 @@ use dialoguer::{Confirm, Input};
 use serde_json::{Value, json};
 use so_accounts::tooling::{SystemExec, ToolState, check_account, prepare_account};
 use so_accounts::{HostEnv, ImportCandidate, ScanReport, manage, scan_new_report};
+use so_core::proto::{METHOD_MESH_ACCOUNT, MeshAccountMutation, MeshAccountResult};
 use so_core::{AccountFile, Config, Harness, Paths};
 use so_store::Store;
 use so_supervisor::services::accounts::{FlagAction, apply_flag, flag_pools};
@@ -49,6 +51,66 @@ fn load_account(paths: &Paths, name: &str) -> Result<AccountFile> {
     Ok(AccountFile::load(&file)?)
 }
 
+fn mesh_mutation(
+    ctx: &Ctx,
+    cfg: &Config,
+    action: MeshAccountMutation,
+) -> Result<Option<MeshAccountResult>> {
+    if !cfg.mesh.enabled {
+        return Ok(None);
+    }
+    let result: Option<MeshAccountResult> = super::runs::runtime()?.block_on(async {
+        super::mesh::operator(ctx)
+            .await?
+            .call(METHOD_MESH_ACCOUNT, action)
+            .await
+            .map_err(super::runs::rpc)
+    })?;
+    if let Some(result) = &result {
+        for warning in &result.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
+    Ok(result)
+}
+
+fn mesh_home(home: &str) -> Result<String> {
+    if home == "~" || home.starts_with("~/") || Path::new(home).is_absolute() {
+        return Ok(home.to_owned());
+    }
+    Ok(std::path::absolute(home)?.to_string_lossy().into_owned())
+}
+
+fn import_account(
+    ctx: &Ctx,
+    cfg: &Config,
+    host: &HostEnv,
+    name: &str,
+    harness: Harness,
+    home: &str,
+) -> Result<AccountFile> {
+    if let Some(result) = mesh_mutation(
+        ctx,
+        cfg,
+        MeshAccountMutation::Import {
+            name: name.to_owned(),
+            harness,
+            home: if cfg.mesh.enabled {
+                mesh_home(home)?
+            } else {
+                home.to_owned()
+            },
+        },
+    )? {
+        return result
+            .created
+            .into_iter()
+            .next()
+            .context("no account was imported");
+    }
+    Ok(manage::import(&ctx.paths, cfg, host, name, harness, home)?)
+}
+
 fn add(ctx: &Ctx, a: AccountAdd) -> Result<ExitCode> {
     let harness = parse_harness(&a.harness)?;
     if a.name.is_some() && a.count > 1 {
@@ -60,20 +122,42 @@ fn add(ctx: &Ctx, a: AccountAdd) -> Result<ExitCode> {
     }
     let cfg = ctx.config()?;
     let host = ctx.host()?;
-    let (created, error) = match &a.name {
-        Some(name) => {
-            match manage::add(&ctx.paths, &cfg, &host, harness, name, a.home.as_deref()) {
-                Ok(acc) => (vec![acc], None),
-                Err(e) => (Vec::new(), Some(e)),
-            }
-        }
-        None => {
-            let batch = manage::add_numbered(&ctx.paths, &cfg, &host, harness, a.count);
-            (batch.created, batch.error)
-        }
+    let (created, error) = if let Some(result) = mesh_mutation(
+        ctx,
+        &cfg,
+        MeshAccountMutation::Add {
+            harness,
+            name: a.name.clone(),
+            count: a.count,
+            home: if cfg.mesh.enabled {
+                a.home.as_deref().map(mesh_home).transpose()?
+            } else {
+                a.home.clone()
+            },
+            cap: None,
+            priority: None,
+            pools: None,
+        },
+    )? {
+        (result.created, result.error.map(anyhow::Error::msg))
+    } else if let Some(name) = &a.name {
+        (
+            vec![manage::add(
+                &ctx.paths,
+                &cfg,
+                &host,
+                harness,
+                name,
+                a.home.as_deref(),
+            )?],
+            None,
+        )
+    } else {
+        let batch = manage::add_numbered(&ctx.paths, &cfg, &host, harness, a.count);
+        (batch.created, batch.error.map(anyhow::Error::from))
     };
     if created.is_empty() {
-        return Err(error.map_or_else(|| anyhow::anyhow!("no account was created"), Into::into));
+        return Err(error.unwrap_or_else(|| anyhow::anyhow!("no account was created")));
     }
     ctx.refresh_skill();
     let logins = created
@@ -185,14 +269,7 @@ fn import(ctx: &Ctx, a: AccountImport) -> Result<ExitCode> {
     let (Some(name), Some(harness), Some(home)) = (a.name, a.harness, a.home) else {
         bail!("`account import <name>` needs --harness and --home (or use --scan)");
     };
-    let acc = manage::import(
-        &ctx.paths,
-        &cfg,
-        &host,
-        &name,
-        parse_harness(&harness)?,
-        &home,
-    )?;
+    let acc = import_account(ctx, &cfg, &host, &name, parse_harness(&harness)?, &home)?;
     ctx.refresh_skill();
     ctx.emit_ok(
         json!({ "name": acc.name, "harness": acc.harness.as_str(), "home": acc.home }),
@@ -236,7 +313,7 @@ pub(crate) fn ask_and_import(
             continue;
         }
         let home = host.tildify(&c.home);
-        match manage::import(&ctx.paths, cfg, host, &c.name, c.harness, &home) {
+        match import_account(ctx, cfg, host, &c.name, c.harness, &home) {
             Ok(acc) => out.names.push(acc.name),
             Err(e) => {
                 eprintln!("could not import {}: {e}", c.name);
@@ -348,7 +425,8 @@ fn login(ctx: &Ctx, name: &str) -> Result<ExitCode> {
 
 /// Runs the account's login command on the terminal. `Ok(false)` when it exited non-zero.
 pub fn run_login(ctx: &Ctx, account: &AccountFile, host: &HostEnv) -> Result<bool> {
-    let plan = manage::login_command(account, host, stdin_is_tty())?;
+    let account = load_account(&ctx.paths, &account.name)?;
+    let plan = manage::login_command(&account, host, stdin_is_tty())?;
     if let Some(note) = &plan.note
         && !ctx.json
     {
@@ -385,7 +463,18 @@ fn remove(ctx: &Ctx, a: AccountRemove) -> Result<ExitCode> {
             bail!("name did not match; nothing removed");
         }
     }
-    manage::remove(&ctx.paths, &cfg, &host, &a.name, a.purge)?;
+    if mesh_mutation(
+        ctx,
+        &cfg,
+        MeshAccountMutation::Remove {
+            name: a.name.clone(),
+            purge: a.purge,
+        },
+    )?
+    .is_none()
+    {
+        manage::remove(&ctx.paths, &cfg, &host, &a.name, a.purge)?;
+    }
     ctx.refresh_skill();
     ctx.emit_ok(
         json!({ "name": a.name, "purged": a.purge }),
@@ -395,7 +484,21 @@ fn remove(ctx: &Ctx, a: AccountRemove) -> Result<ExitCode> {
 }
 
 fn set_enabled(ctx: &Ctx, name: &str, enabled: bool) -> Result<ExitCode> {
-    manage::set_enabled(&ctx.paths, &ctx.host()?, name, enabled)?;
+    if mesh_mutation(
+        ctx,
+        &ctx.config()?,
+        MeshAccountMutation::Patch {
+            name: name.to_owned(),
+            enabled: Some(enabled),
+            cap: None,
+            priority: None,
+            pools: None,
+        },
+    )?
+    .is_none()
+    {
+        manage::set_enabled(&ctx.paths, &ctx.host()?, name, enabled)?;
+    }
     ctx.refresh_skill();
     let word = if enabled { "enabled" } else { "disabled" };
     ctx.emit_ok(
@@ -408,9 +511,32 @@ fn set_enabled(ctx: &Ctx, name: &str, enabled: bool) -> Result<ExitCode> {
 fn flag(ctx: &Ctx, a: AccountFlag) -> Result<ExitCode> {
     let account = load_account(&ctx.paths, &a.name)?;
     let pools = flag_pools(&account, a.pool.as_deref());
-    let store = Store::open(ctx.paths.state_db()).context("could not open state.db")?;
+    let apply = |until| -> Result<()> {
+        if mesh_mutation(
+            ctx,
+            &ctx.config()?,
+            MeshAccountMutation::Flag {
+                name: a.name.clone(),
+                pool: a.pool.clone(),
+                until,
+                reason: None,
+            },
+        )?
+        .is_none()
+        {
+            let store = Store::open(ctx.paths.state_db()).context("could not open state.db")?;
+            apply_flag(
+                &store,
+                &a.name,
+                &pools,
+                until.map_or(FlagAction::Clear, FlagAction::Until),
+                None,
+            )?;
+        }
+        Ok(())
+    };
     if a.clear {
-        apply_flag(&store, &a.name, &pools, FlagAction::Clear, None)?;
+        apply(None)?;
         ctx.emit_ok(
             json!({ "name": a.name, "pools": pools, "until": null }),
             &format!("cleared cooldown on {}", a.name),
@@ -421,12 +547,12 @@ fn flag(ctx: &Ctx, a: AccountFlag) -> Result<ExitCode> {
         (Some(s), _) => DateTime::parse_from_rfc3339(s)
             .with_context(|| format!("`{s}` is not an RFC 3339 time"))?
             .with_timezone(&Utc),
-        (None, Some(h)) if h.is_finite() && h > 0.0 => {
-            Utc::now() + Duration::seconds((h * 3600.0) as i64)
-        }
+        (None, Some(h)) if h.is_finite() && h > 0.0 => Duration::try_seconds((h * 3600.0) as i64)
+            .and_then(|duration| Utc::now().checked_add_signed(duration))
+            .context("--hours is out of range")?,
         _ => bail!("--hours must be a positive number"),
     };
-    apply_flag(&store, &a.name, &pools, FlagAction::Until(until), None)?;
+    apply(Some(until))?;
     ctx.emit_ok(
         json!({ "name": a.name, "pools": pools, "until": until.to_rfc3339() }),
         &format!("{} in cooldown until {}", a.name, until.to_rfc3339()),

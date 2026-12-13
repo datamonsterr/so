@@ -2462,3 +2462,66 @@ async fn code_candidate_deadline_covers_a_stall_between_challenge_and_confirmati
     .await
     .expect("stalled confirmation test timed out");
 }
+
+#[tokio::test]
+async fn mesh_account_patch_refuses_enabling_a_second_agy_on_macos() {
+    use so_accounts::HostEnv;
+    use so_core::{AccountFile, Harness, Paths, Platform, proto::MeshAccountMutation};
+
+    timeout(so_testkit::WAIT_TIMEOUT, async {
+        // Use a short temporary directory to stay within the Unix socket path limit.
+        let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+        let dir = root.path().join("a");
+        fsutil::create_private_dirs(&dir).unwrap();
+        let paths = Paths::from_dir(dir.clone());
+        let host = HostEnv {
+            home: dir.join("home"),
+            path_var: None,
+            platform: Platform::MacOs,
+        };
+        fsutil::create_private_dirs(&host.home).unwrap();
+        let mut config = Config::default();
+        config.machine.name = Some("a".into());
+        config.mesh.relay = "none".into();
+        config.save(&paths).unwrap();
+        for (name, enabled) in [("agy-first", true), ("agy-second", false)] {
+            let mut account =
+                AccountFile::new(name, Harness::Agy, &format!("~/.{name}"), "agy").unwrap();
+            account.enabled = enabled;
+            account.save(&paths).unwrap();
+        }
+
+        let supervisor = Supervisor::start(
+            SupervisorOptions::new(paths.clone(), config.clone(), dir.join("so.sock"))
+                .with_host(host)
+                .with_setup(default_handlers),
+        )
+        .await
+        .unwrap();
+        let state = supervisor.state();
+        let active = ActiveMesh::start_with(state, &config, true, PROTO, SO_VERSION)
+            .await
+            .unwrap();
+        state.mesh.set(active);
+        let result = crate::services::accounts::edit(
+            state,
+            MeshAccountMutation::Patch {
+                name: "agy-second".into(),
+                enabled: Some(true),
+                cap: None,
+                priority: None,
+                pools: None,
+            },
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(error.message.contains("a second agy account"), "{error:?}");
+        assert!(
+            !AccountFile::load(&paths.account_file("agy-second"))
+                .unwrap()
+                .enabled
+        );
+    })
+    .await
+    .unwrap();
+}

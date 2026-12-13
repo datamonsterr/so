@@ -508,6 +508,7 @@ fn converges(root: &SecretKey, entries: &[Signed], dropped: Option<&[&Signed]>) 
         );
         assert_eq!(other.rejected, view.rejected);
         assert_eq!(other.fields, view.fields);
+        assert_eq!(other.accounts, view.accounts);
     }
     reference
 }
@@ -1331,4 +1332,421 @@ fn chained_backdated_lefts_are_banned_together() {
     assert!(!raw_view.rejected.contains_key(&honest.id().unwrap()));
     assert!(!raw_view.rejected.contains_key(&honest2.id().unwrap()));
     assert_converges(a, &entries, &[&backdated, &backdated2]);
+}
+
+#[test]
+fn account_fields_converge_by_union_and_revoked_edits_cannot_override_them() {
+    let a = SecretKey::generate();
+    let b = SecretKey::generate();
+    let account = "codex-shared";
+    let set_field = |key: &SecretKey, lamport, field| {
+        Signed::signed_by(
+            key,
+            lamport,
+            Body::AccountSet {
+                account: account.into(),
+                field,
+            },
+        )
+        .unwrap()
+    };
+    let mut entries = mesh_with_b(&a, &b).entries;
+    let older = set_field(&a, 8, AccountField::Cap(1));
+    let edit_a = set_field(&a, 10, AccountField::Cap(2));
+    let edit_b = set_field(&b, 10, AccountField::Cap(3));
+    entries.extend([
+        older.clone(),
+        edit_a,
+        edit_b.clone(),
+        set_field(&b, 9, AccountField::Enabled(false)),
+    ]);
+    let converged = assert_converges(&a, &entries, &[&older]);
+    let view = converged.replay().unwrap();
+    let fields = &view.accounts[account].fields;
+    assert_eq!(
+        fields[&("cap", String::new())].1,
+        AccountField::Cap(if a.public() > b.public() { 2 } else { 3 })
+    );
+    assert_eq!(
+        fields[&("enabled", String::new())].1,
+        AccountField::Enabled(false)
+    );
+
+    let mut revoked = converged;
+    revoked.append(&a, left(b.public())).unwrap();
+    let barred = set_field(&b, 12, AccountField::Cap(4));
+    let mut entries = revoked.entries;
+    entries.push(barred.clone());
+    let recovered = assert_converges(&a, &entries, &[&barred]);
+    assert_eq!(recovered.replay().unwrap().accounts, view.accounts);
+}
+
+fn account_edit(key: &SecretKey, lamport: u64, field: AccountField) -> Signed {
+    Signed::signed_by(
+        key,
+        lamport,
+        Body::AccountSet {
+            account: "shared-account".into(),
+            field,
+        },
+    )
+    .unwrap()
+}
+
+fn account_removed(key: &SecretKey, lamport: u64) -> Signed {
+    Signed::signed_by(
+        key,
+        lamport,
+        Body::AccountRemoved {
+            account: "shared-account".into(),
+        },
+    )
+    .unwrap()
+}
+
+fn account_claim(key: &SecretKey, lamport: u64) -> Signed {
+    Signed::signed_by(
+        key,
+        lamport,
+        Body::Holder {
+            account: "shared-account".into(),
+            endpoint_id: key.public(),
+            epoch: 1,
+        },
+    )
+    .unwrap()
+}
+
+fn account_initial(harness: so_core::Harness, cap: u32) -> AccountField {
+    AccountField::Definition(super::super::account_log::Definition {
+        harness,
+        cap,
+        priority: 0,
+        enabled: true,
+        pools: vec!["default".into()],
+        pass_env: Vec::new(),
+        signed_in: so_core::proto::SignInState::SignedOut,
+    })
+}
+
+#[test]
+fn account_sign_in_cannot_revive_a_removed_definition() {
+    use so_core::{Harness, proto::SignInState};
+
+    let a = SecretKey::generate();
+    let b = SecretKey::generate();
+    let mut entries = mesh_with_b(&a, &b).entries;
+    let earlier_tombstone = account_removed(&b, 4);
+    entries.extend([
+        earlier_tombstone.clone(),
+        account_claim(&a, 5),
+        account_edit(&a, 6, account_initial(Harness::Codex, 8)),
+        account_edit(
+            &a,
+            7,
+            AccountField::Flag {
+                pool: "old-pool".into(),
+                until: None,
+            },
+        ),
+        account_removed(&b, 10),
+        account_edit(&a, 11, AccountField::SignedIn(SignInState::SignedIn)),
+    ]);
+    let view = assert_converges(&a, &entries, &[&earlier_tombstone])
+        .replay()
+        .unwrap();
+    assert!(!view.accounts["shared-account"].active());
+    assert_eq!(view.accounts["shared-account"].harness(), None);
+}
+
+#[test]
+fn account_recreation_drops_all_pre_removal_fields() {
+    use so_core::Harness;
+
+    let a = SecretKey::generate();
+    let b = SecretKey::generate();
+    let mut entries = mesh_with_b(&a, &b).entries;
+    entries.extend([
+        account_claim(&a, 5),
+        account_edit(&a, 6, account_initial(Harness::Codex, 8)),
+        account_edit(
+            &a,
+            7,
+            AccountField::Flag {
+                pool: "old-pool".into(),
+                until: None,
+            },
+        ),
+        account_removed(&b, 10),
+        account_claim(&b, 11),
+        account_edit(&b, 12, account_initial(Harness::Claude, 2)),
+        account_edit(&b, 13, AccountField::Enabled(false)),
+    ]);
+    let view = assert_converges(&a, &entries, &[]).replay().unwrap();
+    let state = &view.accounts["shared-account"];
+    assert!(state.active());
+    assert_eq!(state.holder(), Some(b.public()));
+    assert_eq!(state.fields().count(), 7);
+    assert!(state.fields().any(|field| *field == AccountField::Cap(2)));
+    assert!(
+        state
+            .fields()
+            .any(|field| *field == AccountField::Enabled(false))
+    );
+    assert!(
+        state
+            .fields()
+            .all(|field| !matches!(field, AccountField::Flag { .. }))
+    );
+}
+
+#[test]
+fn account_holder_ties_use_the_lowest_author() {
+    let a = SecretKey::generate();
+    let b = SecretKey::generate();
+    let mut state = AccountState::default();
+    state.claim((6, b.public(), [40; 32]), b.public());
+    state.claim((6, a.public(), [10; 32]), a.public());
+    assert_eq!(state.holder(), Some(a.public().min(b.public())));
+}
+
+#[test]
+fn account_entry_body_and_size_are_checked_before_storage() {
+    let key = SecretKey::generate();
+    let cases = [
+        Body::AccountSet {
+            account: "../x".into(),
+            field: AccountField::Cap(2),
+        },
+        Body::AccountSet {
+            account: "shared-account".into(),
+            field: AccountField::PassEnv(vec!["API_KEY=value".into()]),
+        },
+        Body::AccountSet {
+            account: "shared-account".into(),
+            field: AccountField::PassEnv(vec!["A".repeat(120); 20]),
+        },
+    ];
+    for (body, reason) in cases
+        .into_iter()
+        .zip(["entry_body", "entry_body", "entry_size"])
+    {
+        let log = super::super::tests::MeshLog::default();
+        let _capture = log.capture();
+        assert!(Signed::signed_by(&key, 2, body).unwrap().verify().is_err());
+        assert!(String::from_utf8_lossy(&log.0.lock().unwrap()).contains(reason));
+    }
+    let named = account_edit(&key, 2, AccountField::PassEnv(vec!["CODEX_API_KEY".into()]));
+    assert!(named.verify().is_ok());
+    let wire = serde_json::to_string(&named).unwrap();
+    assert!(wire.contains(r#"["CODEX_API_KEY"]"#));
+    assert!(!wire.contains("API_KEY="));
+}
+
+#[test]
+fn latest_account_holder_claim_and_definition_compact_per_author() {
+    use so_core::Harness;
+
+    let a = SecretKey::generate();
+    let mut history = History::new(a.public());
+    history.append(&a, joined(&a, "a")).unwrap();
+    let old_claim = account_claim(&a, 2);
+    let old_definition = account_edit(&a, 3, account_initial(Harness::Codex, 8));
+    history.entries.extend([
+        old_claim.clone(),
+        old_definition.clone(),
+        account_removed(&a, 4),
+        account_claim(&a, 5),
+        account_edit(&a, 6, account_initial(Harness::Claude, 2)),
+    ]);
+    let view = assert_converges(&a, &history.entries, &[&old_claim, &old_definition])
+        .replay()
+        .unwrap();
+    assert_eq!(
+        view.accounts["shared-account"].harness(),
+        Some(Harness::Claude)
+    );
+    assert_eq!(view.accounts["shared-account"].holder(), Some(a.public()));
+}
+
+#[test]
+fn account_removal_reclaims_a_full_authors_budget_and_converges_after_churn() {
+    use so_core::Harness;
+
+    let key = SecretKey::generate();
+    let mut history = History::new(key.public());
+    history.append(&key, joined(&key, "a")).unwrap();
+    let mut raw = history.entries.clone();
+    let mut dropped = Vec::new();
+    let names = (0..164)
+        .map(|index| format!("codex-churn-{index}"))
+        .collect::<Vec<_>>();
+
+    let append = |history: &mut History, raw: &mut Vec<Signed>, body: Body| {
+        let signed = Signed::signed_by(&key, history.next_lamport(false), body.clone()).unwrap();
+        history.append(&key, body).unwrap();
+        raw.push(signed.clone());
+        signed
+    };
+    let create =
+        |history: &mut History, raw: &mut Vec<Signed>, dropped: &mut Vec<Signed>, name: &str| {
+            dropped.push(append(
+                history,
+                raw,
+                Body::Holder {
+                    account: name.into(),
+                    endpoint_id: key.public(),
+                    epoch: 1,
+                },
+            ));
+            dropped.push(append(
+                history,
+                raw,
+                Body::AccountSet {
+                    account: name.into(),
+                    field: account_initial(Harness::Codex, 2),
+                },
+            ));
+        };
+    let remove = |history: &mut History, raw: &mut Vec<Signed>, name: &str| {
+        append(
+            history,
+            raw,
+            Body::AccountRemoved {
+                account: name.into(),
+            },
+        );
+    };
+    for name in &names[..80] {
+        create(&mut history, &mut raw, &mut dropped, name);
+    }
+    for name in &names[..80] {
+        remove(&mut history, &mut raw, name);
+    }
+    let name = &names[80];
+    create(&mut history, &mut raw, &mut dropped, name);
+    dropped.push(append(
+        &mut history,
+        &mut raw,
+        Body::AccountSet {
+            account: name.into(),
+            field: AccountField::Enabled(false),
+        },
+    ));
+    remove(&mut history, &mut raw, name);
+    for name in &names[81..] {
+        create(&mut history, &mut raw, &mut dropped, name);
+        remove(&mut history, &mut raw, name);
+    }
+
+    let expected: BTreeSet<_> = raw
+        .iter()
+        .filter(|entry| entry.is_account_removal() || entry.data.lamport == 1)
+        .map(|entry| entry.id().unwrap())
+        .collect();
+    assert_eq!(expected, history.ids().unwrap());
+    assert_eq!(history.entries.len(), names.len() + 1);
+
+    // Resend representative older entries alongside the complete compacted history.
+    // Every delivery must retain all 164 tombstones and discard those old entries.
+    let resend = dropped.iter().step_by(40).collect::<Vec<_>>();
+    let mut sent = history.entries.clone();
+    sent.extend(resend.iter().map(|entry| (*entry).clone()));
+    let replica = assert_converges(&key, &sent, &resend);
+    assert_eq!(history.digest().unwrap(), replica.digest().unwrap());
+    assert!(
+        replica
+            .replay()
+            .unwrap()
+            .accounts
+            .values()
+            .all(|state| !state.active())
+    );
+}
+
+#[test]
+fn an_account_removal_can_replace_own_entries_at_the_shared_soft_limit() {
+    use so_core::Harness;
+    let key = SecretKey::generate();
+    let mut history = History::new(key.public());
+    history.append(&key, joined(&key, "a")).unwrap();
+    history.entries.extend([
+        account_claim(&key, 2),
+        account_edit(&key, 3, account_initial(Harness::Codex, 2)),
+    ]);
+    for index in 0..SOFT_ENTRIES - 3 {
+        history.entries.push(
+            Signed::signed_by(
+                &key,
+                4 + index as u64,
+                Body::AccountRemoved {
+                    account: format!("removed-{index}"),
+                },
+            )
+            .unwrap(),
+        );
+    }
+    assert!(history.soft_full().unwrap());
+    history
+        .append(
+            &key,
+            Body::AccountRemoved {
+                account: "shared-account".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(history.entries.len(), SOFT_ENTRIES - 1);
+    assert!(!history.replay().unwrap().accounts["shared-account"].active());
+}
+
+#[test]
+fn account_startup_compacts_old_tombstoned_definitions_before_adoption() {
+    use so_core::{AccountFile, Config, Harness, Paths};
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::from_dir(dir.path().to_owned());
+    let mut config = Config::default();
+    config.accounts.wrapper_dir = dir.path().join("bin").display().to_string();
+    config.save(&paths).unwrap();
+    AccountFile::new(
+        "codex-pending",
+        Harness::Codex,
+        dir.path().join("credential-home").to_str().unwrap(),
+        "codex",
+    )
+    .unwrap()
+    .save(&paths)
+    .unwrap();
+
+    let key = SecretKey::generate();
+    let mut old = History::new(key.public());
+    old.append(&key, joined(&key, "a")).unwrap();
+    old.entries.extend([
+        account_claim(&key, 2),
+        account_edit(&key, 3, account_initial(Harness::Codex, 2)),
+        account_removed(&key, 4),
+    ]);
+    for index in 0..SOFT_ENTRIES - 4 {
+        old.entries.push(
+            Signed::signed_by(
+                &key,
+                5 + index as u64,
+                Body::AccountRemoved {
+                    account: format!("removed-{index}"),
+                },
+            )
+            .unwrap(),
+        );
+    }
+    assert!(old.soft_full().unwrap());
+    let store = so_store::Store::open(paths.state_db()).unwrap();
+    store
+        .write_mesh_history(&serde_json::to_string(&old).unwrap(), None)
+        .unwrap();
+
+    let _members =
+        super::super::members::Members::load(&paths.config_dir, None, [0; 32], key, store.clone())
+            .unwrap();
+    let stored: History = serde_json::from_str(&store.mesh_history().unwrap().unwrap()).unwrap();
+    assert!(stored.replay().unwrap().accounts["codex-pending"].active());
 }

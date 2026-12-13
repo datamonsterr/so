@@ -5,9 +5,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use chrono::{Duration, Utc};
 use serde::Deserialize;
-use so_core::proto::{AccountView, AckResult, SignInState};
+use so_core::proto::{AccountRemoveResult, AccountView, MeshAccountMutation, SignInState};
 use so_supervisor::harnesses_view;
-use so_supervisor::services::accounts::{self as svc, AccountPatch, FlagAction};
+use so_supervisor::services::accounts as svc;
 
 use crate::error::{ApiError, ApiResult};
 use crate::extract::{ApiJson, ApiQuery, OptionalJson};
@@ -40,24 +40,36 @@ pub async fn add(
     State(st): State<AppState>,
     ApiJson(b): ApiJson<AddAccountRequest>,
 ) -> ApiResult<(StatusCode, Json<AccountView>)> {
-    let s = st.clone();
-    s.blocking(move || {
-        let view = svc::add(&st.sup, b.harness, &b.name, b.home.as_deref())?;
-        Ok((StatusCode::CREATED, Json(publish(&st, view))))
-    })
-    .await
+    let view = svc::edit_view(
+        &st.sup,
+        MeshAccountMutation::Add {
+            harness: b.harness,
+            name: Some(b.name),
+            count: 1,
+            home: b.home,
+            cap: None,
+            priority: None,
+            pools: None,
+        },
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(publish(&st, view))))
 }
 
 pub async fn import(
     State(st): State<AppState>,
     ApiJson(b): ApiJson<ImportAccountRequest>,
 ) -> ApiResult<(StatusCode, Json<AccountView>)> {
-    let s = st.clone();
-    s.blocking(move || {
-        let view = svc::import(&st.sup, b.harness, &b.name, &b.home)?;
-        Ok((StatusCode::CREATED, Json(publish(&st, view))))
-    })
-    .await
+    let view = svc::edit_view(
+        &st.sup,
+        MeshAccountMutation::Import {
+            harness: b.harness,
+            name: b.name,
+            home: b.home,
+        },
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(publish(&st, view))))
 }
 
 pub async fn scan(State(st): State<AppState>) -> ApiResult<Json<Vec<ImportCandidate>>> {
@@ -83,21 +95,18 @@ pub async fn patch(
     Path(name): Path<String>,
     ApiJson(b): ApiJson<PatchAccountRequest>,
 ) -> ApiResult<Json<AccountView>> {
-    let s = st.clone();
-    s.blocking(move || {
-        let view = svc::patch(
-            &st.sup,
-            &name,
-            AccountPatch {
-                cap: b.cap,
-                priority: b.priority,
-                enabled: b.enabled,
-                pools: b.pools,
-            },
-        )?;
-        Ok(Json(publish(&st, view)))
-    })
-    .await
+    let view = svc::edit_view(
+        &st.sup,
+        MeshAccountMutation::Patch {
+            name,
+            cap: b.cap,
+            priority: b.priority,
+            enabled: b.enabled,
+            pools: b.pools,
+        },
+    )
+    .await?;
+    Ok(Json(publish(&st, view)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,13 +119,19 @@ pub async fn remove(
     State(st): State<AppState>,
     Path(name): Path<String>,
     ApiQuery(q): ApiQuery<RemoveQuery>,
-) -> ApiResult<Json<AckResult>> {
-    let s = st.clone();
-    s.blocking(move || {
-        svc::remove(&st.sup, &name, q.purge)?;
-        Ok(Json(AckResult { ok: true }))
-    })
-    .await
+) -> ApiResult<Json<AccountRemoveResult>> {
+    let (_, warnings) = svc::edit_with_warnings(
+        &st.sup,
+        MeshAccountMutation::Remove {
+            name,
+            purge: q.purge,
+        },
+    )
+    .await?;
+    Ok(Json(AccountRemoveResult {
+        removed: true,
+        warnings,
+    }))
 }
 
 pub async fn flag(
@@ -124,33 +139,32 @@ pub async fn flag(
     Path(name): Path<String>,
     ApiJson(b): ApiJson<FlagRequest>,
 ) -> ApiResult<Json<AccountView>> {
-    let s = st.clone();
-    s.blocking(move || {
-        let action = if b.clear {
-            FlagAction::Clear
-        } else {
-            match (b.until, b.hours) {
-                (Some(t), _) => FlagAction::Until(t),
-                (None, Some(h)) if h.is_finite() && h > 0.0 && h <= 24.0 * 365.0 => {
-                    FlagAction::Until(Utc::now() + Duration::seconds((h * 3600.0) as i64))
-                }
-                _ => {
-                    return Err(ApiError::invalid(
-                        "give `until`, a positive `hours`, or `clear`",
-                    ));
-                }
+    let until = if b.clear {
+        None
+    } else {
+        match (b.until, b.hours) {
+            (Some(t), _) => Some(t),
+            (None, Some(h)) if h.is_finite() && h > 0.0 && h <= 24.0 * 365.0 => {
+                Some(Utc::now() + Duration::seconds((h * 3600.0) as i64))
             }
-        };
-        let view = svc::flag(
-            &st.sup,
-            &name,
-            b.pool.as_deref(),
-            action,
-            b.reason.as_deref(),
-        )?;
-        Ok(Json(publish(&st, view)))
-    })
-    .await
+            _ => {
+                return Err(ApiError::invalid(
+                    "give `until`, a positive `hours`, or `clear`",
+                ));
+            }
+        }
+    };
+    let view = svc::edit_view(
+        &st.sup,
+        MeshAccountMutation::Flag {
+            name,
+            pool: b.pool,
+            until,
+            reason: b.reason,
+        },
+    )
+    .await?;
+    Ok(Json(publish(&st, view)))
 }
 
 /// `POST /accounts/:name/login`: the command to run in a terminal. Every harness uses the

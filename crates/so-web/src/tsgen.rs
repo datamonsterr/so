@@ -32,6 +32,7 @@ fn roots(g: &mut SchemaGenerator) {
     add::<so_core::proto::MessageView>(g);
     add::<so_core::proto::SendMessageParams>(g);
     add::<so_core::proto::AckResult>(g);
+    add::<so_core::proto::AccountRemoveResult>(g);
     add::<so_core::proto::StatusResult>(g);
     add::<so_core::proto::AgentsView>(g);
     add::<so_supervisor::doctor::DoctorReport>(g);

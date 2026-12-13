@@ -16,7 +16,7 @@ use crate::output::write_table;
 
 use super::runs::{self, connect, rpc, runtime};
 
-async fn operator(ctx: &Ctx) -> Result<SupervisorClient> {
+pub(super) async fn operator(ctx: &Ctx) -> Result<SupervisorClient> {
     linux()?;
     let exe = std::env::current_exe().context("could not find this executable")?;
     let socket = Paths::client_socket_path()?;
@@ -88,7 +88,18 @@ pub(crate) fn join(ctx: &Ctx, args: JoinArgs) -> Result<ExitCode> {
             w,
             "Joined the Mesh of {}",
             result["name"].as_str().unwrap_or("the inviting Machine")
-        )
+        )?;
+        if let Some(skipped) = result["skipped_accounts"].as_object() {
+            for (account, reason) in skipped {
+                if let Some(reason) = reason.as_str() {
+                    writeln!(
+                        w,
+                        "Account {account} stays local. Mesh did not share it because {reason}."
+                    )?;
+                }
+            }
+        }
+        Ok(())
     })?;
     Ok(ExitCode::SUCCESS)
 }

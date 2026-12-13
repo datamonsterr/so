@@ -1,5 +1,6 @@
 import { request } from './client'
 import type {
+  AccountRemoveResult,
   AckResult,
   AccountView,
   AgentDetail,
@@ -106,7 +107,7 @@ export const endpoints = {
     body: { cap?: number; priority?: number; enabled?: boolean; pools?: string[] },
   ) => request<AccountView>(`/accounts/${enc(name)}`, { method: 'PATCH', body }),
   removeAccount: (name: string, purge = false) =>
-    request<AckResult>(`/accounts/${enc(name)}`, { method: 'DELETE', query: { purge: purge || undefined } }),
+    request<AccountRemoveResult>(`/accounts/${enc(name)}`, { method: 'DELETE', query: { purge: purge || undefined } }),
   flagAccount: (
     name: string,
     body: { pool?: string; until?: string; hours?: number; clear?: boolean; reason?: string },

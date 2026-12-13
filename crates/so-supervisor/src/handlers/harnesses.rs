@@ -305,12 +305,16 @@ fn account_view(
     account: &AccountFile,
 ) -> AccountView {
     let mut errors = Vec::new();
-    let signed_in = match sign_in_state(account, host) {
-        Ok(s) => sign_in_state_of(s),
-        Err(e) => {
-            errors.push(format!("sign-in check failed: {e}"));
-            SignInState::Unknown
+    let signed_in = if account.held_locally() {
+        match sign_in_state(account, host) {
+            Ok(s) => sign_in_state_of(s),
+            Err(e) => {
+                errors.push(format!("sign-in check failed: {e}"));
+                SignInState::Unknown
+            }
         }
+    } else {
+        account.mesh_signed_in.unwrap_or(SignInState::Unknown)
     };
     let mut count = |what: &str, r: so_store::Result<i64>| match r {
         Ok(n) => n,
@@ -347,6 +351,8 @@ fn account_view(
         })
         .collect();
     AccountView {
+        holder: account.holder.clone(),
+        holder_epoch: account.holder_epoch,
         name: account.name.clone(),
         harness: account.harness,
         signed_in,
@@ -399,6 +405,8 @@ fn broken_account(state: &SupervisorState, path: &std::path::Path, error: &str) 
         priority: None,
         pools: None,
         flags: None,
+        holder: None,
+        holder_epoch: None,
     }
 }
 

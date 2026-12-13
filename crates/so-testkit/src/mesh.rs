@@ -236,6 +236,10 @@ impl MeshMachine {
             .env("SO_MESH_TEST_DISCOVERY", self.discovery_dir())
             .env("SO_LOG", "debug")
             .env("TOKIO_WORKER_THREADS", "2");
+        let capture = self.dir.join("peer-account-history.jsonl");
+        if capture.is_file() {
+            cmd.env("SO_MESH_TEST_ACCOUNT_HISTORY", capture);
+        }
         cmd
     }
 

@@ -28,12 +28,15 @@ pub const UNAVAILABLE: i64 = -32004;
 pub const TIMEOUT: i64 = -32005;
 /// A configured routing decider could not be reached (after its fallback model).
 pub const DECIDER_UNREACHABLE: i64 = -32006;
+/// A signed account entry would exceed the Mesh account or log budget.
+pub const ACCOUNT_BUDGET: i64 = -32007;
 
 // Method names.
 pub const METHOD_HELLO: &str = "hello";
 pub const METHOD_MESH_INVITE: &str = "mesh_invite";
 pub const METHOD_MESH_JOIN: &str = "mesh_join";
 pub const METHOD_MESH_MACHINES: &str = "mesh_machines";
+pub const METHOD_MESH_ACCOUNT: &str = "mesh_account";
 pub const METHOD_MESH_DISCONNECT: &str = "mesh_disconnect";
 pub const METHOD_STATUS: &str = "status";
 pub const METHOD_ROUTE: &str = "route";
@@ -112,13 +115,73 @@ impl std::fmt::Debug for Request {
             .field("jsonrpc", &self.jsonrpc)
             .field("id", &self.id)
             .field("method", &self.method);
-        if matches!(self.method.as_str(), METHOD_HELLO | METHOD_MESH_JOIN) {
+        if matches!(
+            self.method.as_str(),
+            METHOD_HELLO | METHOD_MESH_JOIN | METHOD_MESH_ACCOUNT
+        ) {
             debug.field("params", &"[REDACTED]");
         } else {
             debug.field("params", &self.params);
         }
         debug.finish()
     }
+}
+
+/// Local Operator requests. Only the resulting typed, portable fields enter the Peer log.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MeshAccountMutation {
+    Add {
+        harness: Harness,
+        name: Option<String>,
+        count: u32,
+        home: Option<String>,
+        cap: Option<u32>,
+        priority: Option<i32>,
+        pools: Option<Vec<String>>,
+    },
+    Import {
+        harness: Harness,
+        name: String,
+        home: String,
+    },
+    Patch {
+        name: String,
+        cap: Option<u32>,
+        priority: Option<i32>,
+        enabled: Option<bool>,
+        pools: Option<Vec<String>>,
+    },
+    Flag {
+        name: String,
+        pool: Option<String>,
+        until: Option<chrono::DateTime<chrono::Utc>>,
+        reason: Option<String>,
+    },
+    Remove {
+        name: String,
+        purge: bool,
+    },
+}
+
+impl MeshAccountMutation {
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Add { name, .. } => name.as_deref(),
+            Self::Import { name, .. }
+            | Self::Patch { name, .. }
+            | Self::Flag { name, .. }
+            | Self::Remove { name, .. } => Some(name),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct MeshAccountResult {
+    pub created: Vec<crate::AccountFile>,
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Returns whether `target` has the syntax of a Mesh Invite code (`<digit>-<word>-<word>`).
@@ -854,6 +917,10 @@ pub struct AccountView {
     /// Active manual or automatic cooldowns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flags: Option<Vec<AccountFlag>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -916,6 +983,8 @@ pub struct AccountRemoveParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AccountRemoveResult {
     pub removed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

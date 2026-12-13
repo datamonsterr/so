@@ -19,6 +19,7 @@ pub struct AccountView {
     pub active_runs: Option<i64>,
     pub headroom: Vec<(String, String)>,
     pub pool_headroom: Vec<PoolHeadroom>,
+    pub mesh_not_shared: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -117,14 +118,64 @@ pub fn collect_views_at(
     now: DateTime<Utc>,
 ) -> Result<Vec<AccountView>> {
     let store = open_existing_store(&ctx.paths);
-    let low_pct = ctx
-        .config()
-        .map_or(so_usage::headroom::DEFAULT_LOW_PCT, |c| {
-            f64::from(c.usage.low_pct)
+    let config = ctx.config().ok();
+    let low_pct = config
+        .as_ref()
+        .map_or(so_usage::headroom::DEFAULT_LOW_PCT, |cfg| {
+            f64::from(cfg.usage.low_pct)
         });
+    let skipped = if config.is_some_and(|cfg| cfg.mesh.enabled) {
+        so_core::account::mesh_account_skips(&ctx.paths)
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    let accounts = if skipped.is_empty() {
+        AccountFile::list(&ctx.paths)?
+    } else {
+        let mut accounts = Vec::new();
+        for file in AccountFile::files(&ctx.paths)? {
+            let name = file
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or_default();
+            let reason = skipped.get(name);
+            if let Some(reason) = reason
+                && !std::fs::metadata(&file).is_ok_and(|metadata| metadata.is_file())
+            {
+                eprintln!("warning: {name} stays local. Mesh did not share it because {reason}.");
+                continue;
+            }
+            match AccountFile::load(&file) {
+                Ok(account) => accounts.push(account),
+                Err(error) => {
+                    if let Some(reason) = reason {
+                        eprintln!(
+                            "warning: {name} stays local. Mesh did not share it because {reason}."
+                        );
+                    } else {
+                        return Err(error.into());
+                    }
+                }
+            }
+        }
+        accounts
+    };
     let mut out = Vec::new();
-    for account in AccountFile::list(&ctx.paths)? {
-        let signed_in = so_accounts::sign_in_state(&account, host)?;
+    for account in accounts {
+        let mesh_not_shared = account
+            .holder
+            .is_none()
+            .then(|| skipped.get(&account.name).cloned())
+            .flatten();
+        let signed_in = if account.held_here == Some(false) {
+            match account.mesh_signed_in {
+                Some(so_core::proto::SignInState::SignedIn) => SignIn::SignedIn,
+                Some(so_core::proto::SignInState::SignedOut) => SignIn::SignedOut,
+                _ => SignIn::Unknown,
+            }
+        } else {
+            so_accounts::sign_in_state(&account, host)?
+        };
         let active_runs = store
             .as_ref()
             .and_then(|s| s.count_active_runs_by_account(&account.name).ok());
@@ -161,6 +212,7 @@ pub fn collect_views_at(
             active_runs,
             headroom,
             pool_headroom,
+            mesh_not_shared,
         });
     }
     Ok(out)
@@ -171,7 +223,7 @@ pub fn views_json(views: &[AccountView]) -> Value {
         views
             .iter()
             .map(|v| {
-                json!({
+                let mut row = json!({
                     "name": v.account.name,
                     "harness": v.account.harness.as_str(),
                     "signed_in": sign_in_text(v.signed_in),
@@ -181,20 +233,39 @@ pub fn views_json(views: &[AccountView]) -> Value {
                     "headroom": v.headroom.iter()
                         .map(|(p, t)| (p.clone(), Value::String(t.clone())))
                         .collect::<serde_json::Map<_, _>>(),
-                })
+                });
+                if let Some(holder) = &v.account.holder {
+                    row["holder"] = json!(holder);
+                    row["holder_epoch"] = json!(v.account.holder_epoch);
+                }
+                if let Some(conflict) = &v.account.mesh_conflict {
+                    row["mesh_conflict"] = json!(conflict);
+                    row["mesh_conflict_note"] = json!(MESH_CONFLICT_NOTE);
+                }
+                if let Some(reason) = &v.mesh_not_shared {
+                    row["mesh_not_shared"] = json!(reason);
+                }
+                row
             })
             .collect(),
     )
 }
 
+const MESH_CONFLICT_NOTE: &str = "If this Machine becomes Holder, it uses the default home. The original is under mesh/conflicts/.";
+
 pub fn write_views_table(w: &mut dyn Write, views: &[AccountView]) -> io::Result<()> {
     if views.is_empty() {
         return writeln!(w, "no accounts; add one with `so account add`");
     }
+    let has_holders = views.iter().any(|view| view.account.holder.is_some());
+    let has_conflicts = views
+        .iter()
+        .any(|view| view.account.mesh_conflict.is_some());
+    let has_skips = views.iter().any(|view| view.mesh_not_shared.is_some());
     let rows: Vec<Vec<String>> = views
         .iter()
         .map(|v| {
-            vec![
+            let mut row = vec![
                 v.account.name.clone(),
                 v.account.harness.as_str().to_string(),
                 sign_in_text(v.signed_in).to_string(),
@@ -206,22 +277,47 @@ pub fn write_views_table(w: &mut dyn Write, views: &[AccountView]) -> io::Result
                     .map(|(p, t)| format!("{p}: {t}"))
                     .collect::<Vec<_>>()
                     .join(", "),
-            ]
+            ];
+            if has_holders {
+                row.push(v.account.holder.clone().unwrap_or_default());
+            }
+            if has_conflicts {
+                row.push(
+                    v.account
+                        .mesh_conflict
+                        .as_ref()
+                        .map_or_else(String::new, |path| format!("{path}. {MESH_CONFLICT_NOTE}")),
+                );
+            }
+            if has_skips {
+                row.push(
+                    v.mesh_not_shared
+                        .as_ref()
+                        .map_or_else(String::new, |reason| format!("Not shared: {reason}")),
+                );
+            }
+            row
         })
         .collect();
-    write_table(
-        w,
-        &[
-            "NAME",
-            "HARNESS",
-            "SIGNED IN",
-            "ENABLED",
-            "CAP",
-            "ACTIVE",
-            "HEADROOM",
-        ],
-        &rows,
-    )
+    let mut headers = vec![
+        "NAME",
+        "HARNESS",
+        "SIGNED IN",
+        "ENABLED",
+        "CAP",
+        "ACTIVE",
+        "HEADROOM",
+    ];
+    if has_holders {
+        headers.push("HOLDER");
+    }
+    if has_conflicts {
+        headers.push("LOCAL CONFLICT");
+    }
+    if has_skips {
+        headers.push("MESH");
+    }
+    write_table(w, &headers, &rows)
 }
 
 #[cfg(test)]
