@@ -59,12 +59,17 @@ impl RunManager {
 
     /// Records a run the Machine started. It is `starting` (never `queued`, so the queue
     /// leaves it alone) until the Machine says more.
-    pub(crate) async fn insert_mirror(&self, row: RunRow, remote: RemoteRunRow) -> R<()> {
+    pub(crate) async fn insert_mirror(
+        &self,
+        row: RunRow,
+        remote: RemoteRunRow,
+        policy: Option<String>,
+    ) -> R<()> {
         debug_assert_eq!(row.state, RunState::Starting);
         lock(&self.inner.runs).insert(row.id.clone(), RunRt::default());
         let id = row.id.clone();
         let result = self
-            .db(move |s| s.insert_run_with_remote(&row, &remote))
+            .db(move |s| s.insert_remote_with_policy(&row, &remote, policy.as_deref()))
             .await;
         if result.is_err() {
             lock(&self.inner.runs).remove(&id);
@@ -345,7 +350,7 @@ impl RunManager {
         if let Some(existing) = self.mirror_of(&root.machine_id, &remote_id).await? {
             return Ok(Some(existing));
         }
-        self.insert_mirror(row, remote.clone()).await?;
+        self.insert_mirror(row, remote.clone(), None).await?;
         Ok(Some(remote))
     }
 

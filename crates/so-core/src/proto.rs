@@ -872,7 +872,15 @@ pub struct UsageTotals {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MachineAttempt {
+    pub machine: String,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RunView {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machine_attempts: Vec<MachineAttempt>,
     pub run_id: String,
     /// Session the run belongs to.
     #[serde(default)]

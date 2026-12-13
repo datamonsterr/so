@@ -288,12 +288,25 @@ async fn upload(
 /// Tells `machine_id` to drop the run `origin_run` it may have started for this origin. It
 /// goes on in the background, a few times with backoff, if the first try fails.
 fn cancel_orphan(state: &Arc<SupervisorState>, machine_id: EndpointId, origin_run: String) {
-    const TRIES: u32 = 5;
+    schedule_cancel(state, machine_id, origin_run, false);
+}
+
+fn cancel_superseded(state: &Arc<SupervisorState>, machine_id: EndpointId, origin_run: String) {
+    schedule_cancel(state, machine_id, origin_run, true);
+}
+
+fn schedule_cancel(
+    state: &Arc<SupervisorState>,
+    machine_id: EndpointId,
+    origin_run: String,
+    durable: bool,
+) {
+    let tries = if durable { u32::MAX } else { 5 };
     let (task_state, mut stop) = (Arc::clone(state), Stop::new(state));
     state.mesh.spawn_task(async move {
         let (first, max) = backoff_bounds();
         let mut pause = first;
-        for _ in 0..TRIES {
+        for _ in 0..tries {
             let sent = async {
                 let mesh = task_state
                     .mesh
@@ -313,7 +326,13 @@ fn cancel_orphan(state: &Arc<SupervisorState>, machine_id: EndpointId, origin_ru
             };
             tokio::select! {
                 () = stop.wait() => return,
-                result = sent => if result.is_ok() { return },
+                result = sent => if result.is_ok() {
+                    if durable{
+                        let key=origin_run.clone();
+                        let _=task_state.runs.db(move |s|s.mark_remote_cancelled(&key,&machine_id.to_string())).await;
+                    }
+                    return
+                },
             }
             tokio::select! {
                 () = stop.wait() => return,
@@ -489,7 +508,10 @@ pub(crate) async fn spawn_remote(
         join_command: None,
         join_cwd: None,
     };
-    runs.insert_mirror(row, remote).await?;
+    let mut policy = p.clone();
+    policy.prompt = None;
+    runs.insert_mirror(row, remote, Some(json!({"mesh_spawn":policy}).to_string()))
+        .await?;
     runs.emit(
         &session_id,
         Some(&run_id),
@@ -546,6 +568,13 @@ pub(crate) fn follow(state: &Arc<SupervisorState>, run_id: &str) {
 
 /// Follows every mirrored run that has not finished: after a restart, and once the Mesh is up.
 pub(crate) async fn resume_followers(state: &Arc<SupervisorState>) {
+    if let Ok(pending) = state.runs.db(|s| s.pending_remote_cancellations()).await {
+        for (id, host) in pending {
+            if let Ok(machine) = host.parse() {
+                cancel_superseded(state, machine, id);
+            }
+        }
+    }
     let open = state.runs.db(|s| s.list_open_remote_roots()).await;
     for root in open.unwrap_or_default() {
         follow(state, &root.run_id);
@@ -598,10 +627,13 @@ struct Follow {
     no_branch: bool,
 }
 
+mod recover;
+
 async fn follower(state: &Arc<SupervisorState>, run_id: &str, mut stop: Stop) {
     let (first, max) = backoff_bounds();
     let mut backoff = first;
     let mut follow = Follow::default();
+    let mut recovery = recover::Recovery::default();
     loop {
         if stop.stopped() {
             return;
@@ -614,9 +646,15 @@ async fn follower(state: &Arc<SupervisorState>, run_id: &str, mut stop: Stop) {
             Ok(Step::Done) => return,
             Ok(Step::Continue) => {
                 backoff = first;
+                recovery.connected();
                 continue;
             }
             Err(error) => {
+                if error.message == "machine_unavailable" && recovery.retry(state, run_id).await {
+                    follow = Follow::default();
+                    backoff = first;
+                    continue;
+                }
                 tracing::debug!(run_id, error = %error.message, "following a Remote run failed");
                 let pause = backoff;
                 backoff = (backoff * 2).min(max);

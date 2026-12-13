@@ -140,7 +140,25 @@ impl RunManager {
             .into_iter()
             .map(super::comm::message_view)
             .collect();
+        let mut machine_attempts = Vec::new();
+        if let Some(host) = remote.as_ref() {
+            let id = row.id.clone();
+            let prior = self
+                .db(move |store| store.prior_remote_attempts(&id))
+                .await?;
+            for (machine, _) in prior {
+                machine_attempts.push(so_core::proto::MachineAttempt {
+                    machine,
+                    outcome: "superseded".into(),
+                });
+            }
+            machine_attempts.push(so_core::proto::MachineAttempt {
+                machine: host.machine.clone(),
+                outcome: row.state.to_string(),
+            });
+        }
         Ok(RunView {
+            machine_attempts,
             run_id: row.id,
             session_id: row.session_id,
             state: row.state,

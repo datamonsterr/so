@@ -90,6 +90,64 @@ fn map_origin(r: &Row<'_>) -> rusqlite::Result<RemoteOriginRow> {
 }
 
 impl Store {
+    /// Switch the one authoritative cursor only if the old attempt is still current.
+    /// An intervening cancellation, result or review must win over a late spawn reply.
+    pub fn replace_remote_attempt(&self, old: &RemoteRunRow, new: &RemoteRunRow) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed=tx.execute(
+            "UPDATE remote_runs SET machine=?1,machine_id=?2,remote_run_id=?3,remote_seq=0,
+             remote_branch=NULL,join_cwd=NULL,join_command=NULL
+             WHERE run_id=?4 AND machine_id=?5 AND remote_run_id=?6 AND remote_seq=?7
+             AND result_acked=0 AND root_run_id IS NULL
+             AND EXISTS (SELECT 1 FROM runs WHERE id=?4 AND state IN ('starting','running','queued'))",
+            params![new.machine,new.machine_id,new.remote_run_id,old.run_id,old.machine_id,old.remote_run_id,old.remote_seq as i64])?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        tx.execute("INSERT INTO superseded_remote_attempts(run_id,machine,machine_id,remote_run_id) VALUES(?1,?2,?3,?4)",
+            params![old.run_id,old.machine,old.machine_id,old.remote_run_id])?;
+        tx.execute("UPDATE runs SET branch=NULL WHERE id=?1", [&old.run_id])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn remote_policy(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row(
+            "SELECT spawn_policy FROM remote_runs WHERE run_id=?1",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn prior_remote_attempts(&self, id: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT machine,machine_id FROM superseded_remote_attempts WHERE run_id=?1 ORDER BY id",
+        )?;
+        Ok(statement
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn pending_remote_cancellations(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT run_id,machine_id FROM superseded_remote_attempts WHERE cancelled=0",
+        )?;
+        Ok(statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn mark_remote_cancelled(&self, id: &str, host: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE superseded_remote_attempts SET cancelled=1 WHERE run_id=?1 AND machine_id=?2",
+            params![id, host],
+        )?;
+        Ok(())
+    }
+
     pub fn insert_remote_run(&self, row: &RemoteRunRow) -> Result<()> {
         self.conn().execute(
             &format!(
@@ -288,6 +346,14 @@ impl Store {
 
     /// Inserts a mirrored run and its remote row together.
     pub fn insert_run_with_remote(&self, run: &crate::RunRow, remote: &RemoteRunRow) -> Result<()> {
+        self.insert_remote_with_policy(run, remote, None)
+    }
+    pub fn insert_remote_with_policy(
+        &self,
+        run: &crate::RunRow,
+        remote: &RemoteRunRow,
+        policy: Option<&str>,
+    ) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::runs::insert_run_on(&tx, run)?;
@@ -309,6 +375,12 @@ impl Store {
                 remote.join_cwd
             ],
         )?;
+        if let Some(policy) = policy {
+            tx.execute(
+                "UPDATE remote_runs SET spawn_policy=?1 WHERE run_id=?2",
+                params![policy, remote.run_id],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -542,6 +614,35 @@ mod tests {
         assert_eq!(rest.len(), 2);
         assert!(rest.iter().all(|(seq, _)| *seq > all[1].0));
         assert_eq!(s.events_of_tree_after("root", 0, 2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn mesh_004_replacement_requires_current_attempt_and_resets_cursor() {
+        let s = Store::open_in_memory().unwrap();
+        s.insert_session(&crate::SessionRow {
+            id: "s".into(),
+            kind: so_core::SessionKind::Orchestrator,
+            client: "a".into(),
+            cwd: None,
+            account: None,
+            pid: None,
+            started_at: Utc::now(),
+            ended_at: None,
+            status: "active".into(),
+        })
+        .unwrap();
+        let mut row = test_run("m");
+        row.state = so_core::RunState::Running;
+        s.insert_run(&row).unwrap();
+        mirror(&s, "m");
+        let prior = s.get_remote_run("m").unwrap().unwrap();
+        let mut next = prior.clone();
+        next.machine = "c".into();
+        next.machine_id = "id-c".into();
+        next.remote_run_id = "remote-c".into();
+        assert!(s.replace_remote_attempt(&prior, &next).unwrap());
+        assert!(!s.replace_remote_attempt(&prior, &next).unwrap());
+        assert_eq!(s.get_remote_run("m").unwrap(), Some(next));
     }
 
     #[test]

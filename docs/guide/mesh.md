@@ -60,8 +60,11 @@ of diagnostics and backups.
 
 During a partition, wait for reconnection and inspect the original run and
 its review state before retrying. Work may have partially completed. The
-integration build can recover delivery after reconnect. Automatic redispatch
-from a checkpoint and arbitration between attempts are still pending.
+integration build can recover delivery after reconnect. In redispatch mode,
+a disconnected worker can be replaced after the configured timeout. The new
+worker starts from the latest fetched commit or the original base. Local edits
+that never reached the origin may be lost. Named accounts stay pinned.
+Cancellation of the previous attempt retries when connectivity returns.
 
 ## Reproducible smoke checks
 
@@ -70,5 +73,5 @@ tests using temporary profiles and fake harnesses. For a physical smoke
 test, repeat the join steps with fresh profiles on a LAN and across networks.
 Confirm a pinned and an automatically routed task, a reviewed change and an
 idle login move. Interrupt connectivity and verify delivery on reconnect.
-Record machine status and result counts only. A separate multi-attempt
-failover check is required when redispatch is implemented.
+Record machine status and result counts only. Repeat the multi-attempt
+failover check with a third peer and verify one terminal result.

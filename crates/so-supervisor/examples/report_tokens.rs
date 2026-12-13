@@ -64,6 +64,7 @@ fn build_raw_run_view(
         .collect();
 
     let view = RunView {
+        machine_attempts: vec![],
         run_id: row.id.clone(),
         session_id: row.session_id.clone(),
         state: row.state,

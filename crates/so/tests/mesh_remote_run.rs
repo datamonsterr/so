@@ -107,7 +107,38 @@ impl Rig {
     }
 
     async fn new(make: impl FnOnce(&Path) -> String) -> Self {
-        let mut harness = MeshHarness::new(&mesh_bin(), &["a", "b"]).unwrap();
+        Self::with_members(make, false).await
+    }
+    async fn with_members(make: impl FnOnce(&Path) -> String, failover: bool) -> Self {
+        let names: &[&str] = if failover {
+            &["a", "b", "c"]
+        } else {
+            &["a", "b"]
+        };
+        let mut harness = MeshHarness::new(&mesh_bin(), names).unwrap();
+        if failover {
+            so_core::Config::set_in_file(
+                &harness.machines[0].paths(),
+                "mesh.failover.unreachable_after",
+                "2s",
+            )
+            .unwrap();
+            let c = &harness.machines[2];
+            let mut steps =
+                vec![json!({"shell":"test -f work.txt && touch recovered.txt || exit 1"})];
+            steps.extend(stdout_steps(&first_turn()));
+            write_fake_account_in(
+                &root(c),
+                &c.paths(),
+                &home(c),
+                "fake-c",
+                "claude",
+                Some(2),
+                &script(&steps),
+                None,
+                None,
+            );
+        }
         let (a_home, b_home) = (home(&harness.machines[0]), home(&harness.machines[1]));
         let repo = a_home.join("repo");
         fs::create_dir_all(&repo).unwrap();
@@ -143,6 +174,19 @@ impl Rig {
                 "--json",
             ],
         );
+        if failover {
+            let invite = cli(&harness.machines[0], &["invite", "--json"]);
+            cli(
+                &harness.machines[2],
+                &[
+                    "join",
+                    invite["link"].as_str().unwrap(),
+                    "--name",
+                    "c",
+                    "--json",
+                ],
+            );
+        }
         Self { harness, repo }
     }
 
@@ -1005,5 +1049,63 @@ async fn mesh_004_auto_uses_priority_and_remote_review() {
         view(&client, id, true).await["diff"]
             .to_string()
             .contains("work.txt")
+    );
+}
+
+#[tokio::test]
+async fn mesh_004_redispatch_continues_from_commit_and_delivers_once() {
+    let mut rig = Rig::with_members(
+        |dir| gated_script(&dir.join("gate"), &[json!({"shell":COMMIT})]),
+        true,
+    )
+    .await;
+    let client = rig.client(rig.a(), &rig.repo).await;
+    let start = call(
+        &client,
+        METHOD_SPAWN_AGENT,
+        json!({"prompt":"do the task","machine":"b","harness":"claude"}),
+    )
+    .await;
+    let id = start["run_id"].as_str().unwrap();
+    tokio::time::timeout(
+        T,
+        poll_until(
+            Duration::from_millis(80),
+            || async {
+                view(&client, id, true).await["diff"]
+                    .to_string()
+                    .contains("work.txt")
+                    .then_some(())
+            },
+            || "checkpoint missing".to_owned(),
+        ),
+    )
+    .await
+    .unwrap();
+    rig.harness.machines[1].stop();
+    wait_run(&client, id).await;
+    let result = view(&client, id, false).await;
+    assert_eq!(result["machine"], "c", "{result}");
+    assert_eq!(
+        result["machine_attempts"],
+        json!([{"machine":"b","outcome":"superseded"},{"machine":"c","outcome":"succeeded"}])
+    );
+    assert_eq!(result["state"], "succeeded");
+    let events = open_store(&rig.a().paths())
+        .list_events_by_run(id, 1000)
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.data["reason"] == "machine_unreachable")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type == so_core::EventType::RunFinished)
+            .count(),
+        1
     );
 }

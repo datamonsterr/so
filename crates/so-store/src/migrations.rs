@@ -241,9 +241,23 @@ CREATE TABLE remote_origin (
 );
 ";
 
+const V17: &str = "
+ALTER TABLE remote_runs ADD COLUMN spawn_policy TEXT;
+CREATE TABLE superseded_remote_attempts(
+    id INTEGER PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    machine TEXT NOT NULL,
+    machine_id TEXT NOT NULL,
+    remote_run_id TEXT NOT NULL,
+    outcome TEXT NOT NULL DEFAULT 'superseded',
+    cancelled INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(run_id,machine_id)
+);
+";
+
 /// Ordered migrations; entry `i` brings the database to version `i + 1`.
 const MIGRATIONS: &[&str] = &[
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16,
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17,
 ];
 
 /// Latest schema version known to this build.

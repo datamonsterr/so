@@ -75,6 +75,7 @@ impl From<RunView> for RunViewPublic {
         // Destructured without `..`, so a new `RunView` field fails to compile here until
         // it is deliberately mapped or dropped.
         let RunView {
+            machine_attempts: _,
             run_id,
             session_id,
             state,
