@@ -14,13 +14,15 @@ use so_core::proto::{
     RejectParams, RunRef, RunView, StatusResult,
 };
 use so_core::{AccountFile, Harness, Paths};
-use so_store::Store;
 use so_supervisor::SupervisorClient;
-use so_supervisor::services::accounts::{FlagAction, apply_flag, flag_pools};
+use so_supervisor::services::accounts::{FlagAction, flag_pools};
 
 use super::app::{Effect, Launch, SetupStep, StepState, Update};
 use super::data::{SupInfo, load_detail, load_insights, load_session_runs, load_snapshot};
-use crate::cmd::account::{login_json, write_login_hint};
+use crate::cmd::account::{
+    add_configured, enable_configured, flag_configured, import_configured, login_json,
+    remove_configured, verify_launch, write_login_hint,
+};
 use crate::cmd::{install, runs, setup};
 use crate::ctx::Ctx;
 
@@ -332,12 +334,10 @@ fn perform(
         }
         Effect::AddAccounts { harness, count } => {
             let cfg = ctx.config()?;
-            let batch = manage::add_numbered(&ctx.paths, &cfg, host, harness, count);
-            let names: Vec<_> = batch.created.iter().map(|a| a.name.as_str()).collect();
+            let (created, error) = add_configured(ctx, &cfg, host, harness, None, None, count)?;
+            let names: Vec<_> = created.iter().map(|a| a.name.as_str()).collect();
             if names.is_empty() {
-                return Err(batch
-                    .error
-                    .map_or_else(|| anyhow!("no account was created"), Into::into));
+                return Err(error.unwrap_or_else(|| anyhow!("no account was created")));
             }
             let text = skill_warnings(format!("added {}; press l to sign in", names.join(", ")));
             if harness == Harness::Claude {
@@ -349,13 +349,14 @@ fn perform(
                     },
                 );
             }
-            if let Some(e) = batch.error {
+            if let Some(e) = error {
                 return Err(anyhow!("{text}; then: {e}"));
             }
             text
         }
         Effect::Login(name) => {
             let account = load_account(&ctx.paths, &name)?;
+            verify_launch(ctx, &account)?;
             // Fails early when the harness binary is missing.
             let plan = manage::login_command(&account, host, true)?;
             let (program, args) = plan.argv.split_first().context("empty login command")?;
@@ -403,7 +404,7 @@ fn perform(
             return Ok(None);
         }
         Effect::SetEnabled { name, enabled } => {
-            manage::set_enabled(&ctx.paths, host, &name, enabled)?;
+            enable_configured(ctx, host, &name, enabled)?;
             skill_warnings(format!(
                 "{} {name}",
                 if enabled { "enabled" } else { "disabled" }
@@ -412,22 +413,21 @@ fn perform(
         Effect::Cooldown { name, hours } => {
             let account = load_account(&ctx.paths, &name)?;
             let pools = flag_pools(&account, None);
-            let store = Store::open(ctx.paths.state_db()).context("could not open state.db")?;
             match hours {
                 None => {
-                    apply_flag(&store, &name, &pools, FlagAction::Clear, None)?;
+                    flag_configured(ctx, &name, None, &pools, FlagAction::Clear)?;
                     format!("cleared the cooldown on {name}")
                 }
                 Some(h) => {
                     let until = Utc::now() + Duration::seconds((h * 3600.0) as i64);
-                    apply_flag(&store, &name, &pools, FlagAction::Until(until), None)?;
+                    flag_configured(ctx, &name, None, &pools, FlagAction::Until(until))?;
                     format!("{name} in cooldown for {h} h")
                 }
             }
         }
         Effect::Remove(name) => {
             let cfg = ctx.config()?;
-            manage::remove(&ctx.paths, &cfg, host, &name, false)?;
+            remove_configured(ctx, &cfg, host, &name, false)?;
             skill_warnings(format!("removed account {name}"))
         }
         Effect::ScanImport => {
@@ -564,7 +564,7 @@ fn import_all(
     let (mut names, mut failed) = (Vec::new(), Vec::new());
     for c in found {
         let home = host.tildify(&c.home);
-        match manage::import(&ctx.paths, cfg, host, &c.name, c.harness, &home) {
+        match import_configured(ctx, cfg, host, &c.name, c.harness, &home) {
             Ok(a) => names.push(a.name),
             Err(e) => failed.push(format!("{}: {e}", c.name)),
         }
@@ -699,9 +699,10 @@ fn step_body(ctx: &Ctx, host: &HostEnv, step: SetupStep) -> Result<(StepState, V
                 if want == 0 {
                     continue;
                 }
-                let batch = manage::add_numbered(&ctx.paths, &cfg, host, i.harness, want);
-                lines.extend(batch.created.iter().map(|a| format!("added {}", a.name)));
-                if let Some(e) = batch.error {
+                let (accounts, error) =
+                    add_configured(ctx, &cfg, host, i.harness, None, None, want)?;
+                lines.extend(accounts.iter().map(|a| format!("added {}", a.name)));
+                if let Some(e) = error {
                     lines.push(format!("could not add every {} account: {e}", i.harness));
                     failed = true;
                 }

@@ -10,12 +10,14 @@ use std::process::ExitCode;
 use anyhow::Result;
 use dialoguer::{Confirm, Input};
 use serde_json::{Value, json};
-use so_accounts::{HostEnv, ImportCandidate, SignIn, manage, resolve_binary, sign_in_state};
+use so_accounts::{HostEnv, ImportCandidate, SignIn, resolve_binary, sign_in_state};
 use so_core::{AccountFile, Harness};
 use so_supervisor::doctor::{Status, run_checks};
 
 use crate::cli::{OrchestratorHarness, SetupArgs};
-use crate::cmd::account::{ask_and_import, login_json, run_login, write_login_hint};
+use crate::cmd::account::{
+    add_configured, ask_and_import, login_json, run_login, write_login_hint,
+};
 use crate::cmd::init;
 use crate::ctx::{Ctx, interactive};
 use crate::exit::CliError;
@@ -412,18 +414,18 @@ fn run_steps(ctx: &Ctx, args: SetupArgs) -> Result<ExitCode> {
         }
         // On macOS a second enabled agy account is refused by `add_numbered`; that error
         // is reported below like any other.
-        let batch = manage::add_numbered(&ctx.paths, &cfg, &host, i.harness, want);
-        for a in &batch.created {
+        let (accounts, error) = add_configured(ctx, &cfg, &host, i.harness, None, None, want)?;
+        for a in &accounts {
             say!("added account {} ({}) at {}", a.name, a.harness, a.home);
         }
-        if !batch.created.is_empty() && i.harness == Harness::Claude {
+        if !accounts.is_empty() && i.harness == Harness::Claude {
             say!("{CLAUDE_NOTE}");
         }
-        if let Some(e) = batch.error {
+        if let Some(e) = error {
             eprintln!("could not add every {} account: {e}", i.harness);
             failed = true;
         }
-        created.extend(batch.created);
+        created.extend(accounts);
     }
     if created.is_empty() {
         let all = AccountFile::list(&ctx.paths)?;

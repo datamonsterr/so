@@ -38,11 +38,15 @@ use tokio::time::{Instant, interval, timeout};
 
 use crate::SupervisorState;
 
+pub(crate) use accounts::{AccountChanges, Cooldown, authorize_launch, mesh_managed};
 use discovery::LanDiscovery;
 #[cfg(test)]
 use discovery::MemoryLan;
 use identity::private_dir;
 pub(crate) use local::{Lifecycle, handle_local, start_background};
+pub(crate) use members::AccountLog;
+
+mod accounts;
 
 #[cfg(test)]
 use self::invite::CODE_DISCOVERY_TIMEOUT;
@@ -122,12 +126,14 @@ impl ActiveMesh {
             .flatten()
             .map(PathBuf::from);
         let store = state.store.clone();
+        let host = state.host.clone();
         let (key, name, members) = tokio::task::spawn_blocking(move || {
             let key = identity::load_key(&paths.config_dir)?;
             let seal_key = identity::invite_seal_key(&key);
             let name = identity::machine_name(name);
             let members = Arc::new(Members::load(
-                &paths.config_dir,
+                paths,
+                host,
                 clock_file,
                 seal_key,
                 key.clone(),
@@ -240,6 +246,12 @@ impl ActiveMesh {
             .bootstrap(mesh.local_member())
             .await
             .map_err(|err| io::Error::other(err.message))?;
+        if config.mesh.enabled {
+            mesh.members
+                .bootstrap_accounts(mesh.local_member())
+                .await
+                .map_err(|err| io::Error::other(err.message))?;
+        }
         mesh.refresh_discovery().await;
         let task = spawn_mesh_task(&mesh, state, established_rx, mdns_events);
         Ok(Self { mesh, task })

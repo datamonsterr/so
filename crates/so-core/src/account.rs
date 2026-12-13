@@ -58,6 +58,9 @@ struct RawAccount {
     pools: Option<Vec<String>>,
     #[serde(default)]
     pass_env: Vec<String>,
+    holder: Option<String>,
+    holder_epoch: Option<u64>,
+    mesh_signed_in: Option<crate::proto::SignInState>,
 }
 
 impl From<RawAccount> for AccountFile {
@@ -73,6 +76,9 @@ impl From<RawAccount> for AccountFile {
             enabled: r.enabled,
             pools,
             pass_env: r.pass_env,
+            holder: r.holder,
+            holder_epoch: r.holder_epoch,
+            mesh_signed_in: r.mesh_signed_in,
         }
     }
 }
@@ -101,6 +107,12 @@ pub struct AccountFile {
     pub pools: Vec<String>,
     /// Exact names of additional inherited variables; values are never stored here.
     pub pass_env: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_signed_in: Option<crate::proto::SignInState>,
 }
 
 impl AccountFile {
@@ -117,6 +129,9 @@ impl AccountFile {
             enabled: true,
             pools: default_pools(harness),
             pass_env: Vec::new(),
+            holder: None,
+            holder_epoch: None,
+            mesh_signed_in: None,
         })
     }
 

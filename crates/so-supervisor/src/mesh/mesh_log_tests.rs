@@ -1332,3 +1332,84 @@ fn chained_backdated_lefts_are_banned_together() {
     assert!(!raw_view.rejected.contains_key(&honest2.id().unwrap()));
     assert_converges(a, &entries, &[&backdated, &backdated2]);
 }
+
+#[test]
+fn account_fields_resolve_independently_of_delivery_and_reject_unfenced_epochs() {
+    let a = SecretKey::generate();
+    let b = SecretKey::generate();
+    let name = "codex-shared".to_owned();
+    let mut history = History::new(a.public());
+    history.append(&a, joined(&a, "a")).unwrap();
+    history.append(&a, joined(&b, "b")).unwrap();
+    let holder = |endpoint_id, epoch| Body::Holder {
+        name: name.clone(),
+        endpoint_id,
+        epoch,
+    };
+    history.append(&a, holder(a.public(), 1)).unwrap();
+    for (signer, endpoint, epoch) in [(&a, b.public(), 1), (&b, b.public(), 2)] {
+        let entry = Signed::new(signer, 4, holder(endpoint, epoch)).unwrap();
+        assert!(history.merge(vec![entry]).is_err());
+    }
+    let account =
+        so_core::AccountFile::new(&name, so_core::Harness::Codex, "~/.codex-shared", "codex")
+            .unwrap();
+    let store = so_store::Store::open_in_memory().unwrap();
+    history
+        .append(
+            &a,
+            Body::AccountSet {
+                name: name.clone(),
+                fields: AccountChanges::initial(&account, &store).unwrap(),
+            },
+        )
+        .unwrap();
+    let field = |key: &SecretKey, lamport, fields| {
+        Signed::new(
+            key,
+            lamport,
+            Body::AccountSet {
+                name: name.clone(),
+                fields,
+            },
+        )
+        .unwrap()
+    };
+    let left_cap = field(
+        &a,
+        5,
+        AccountChanges {
+            cap: Some(3),
+            ..Default::default()
+        },
+    );
+    let right_cap = field(
+        &b,
+        5,
+        AccountChanges {
+            cap: Some(4),
+            ..Default::default()
+        },
+    );
+    let priority = field(
+        &a,
+        6,
+        AccountChanges {
+            priority: Some(-2),
+            ..Default::default()
+        },
+    );
+    let mut reverse = history.clone();
+    history
+        .merge(vec![left_cap.clone(), right_cap.clone(), priority.clone()])
+        .unwrap();
+    reverse.merge(vec![priority, right_cap, left_cap]).unwrap();
+    for result in [history, reverse] {
+        let view = result.verified_view().unwrap();
+        let shared = &view.accounts[&name];
+        assert_eq!(shared.holder(), Some(a.public()));
+        let projected = shared.project(&view, b.public(), &name).unwrap();
+        assert_eq!(projected.cap, if a.public() > b.public() { 3 } else { 4 });
+        assert_eq!(projected.priority, -2);
+    }
+}

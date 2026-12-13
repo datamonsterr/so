@@ -16,7 +16,7 @@ use crate::output::write_table;
 
 use super::runs::{self, connect, rpc, runtime};
 
-async fn operator(ctx: &Ctx) -> Result<SupervisorClient> {
+pub(crate) async fn operator(ctx: &Ctx) -> Result<SupervisorClient> {
     linux()?;
     let exe = std::env::current_exe().context("could not find this executable")?;
     let socket = Paths::client_socket_path()?;

@@ -228,6 +228,16 @@ impl RunManager {
     /// The command to join a run, with its environment values. Records
     /// `join_command_issued`.
     pub async fn join_run(&self, row: RunRow) -> R<JoinResult> {
+        if let Some(name) = &row.account
+            && (self.config().mesh.enabled || self.inner.paths.config_dir.join("mesh").exists())
+        {
+            let account = self.load_account(name).await?;
+            crate::services::accounts::authorize_launch(
+                &self.inner.paths,
+                Some(&self.inner.store),
+                &account,
+            )?;
+        }
         let join = self
             .join_for(&row)
             .ok_or_else(|| rpc(UNAVAILABLE, "this run has no native session to join yet"))?;

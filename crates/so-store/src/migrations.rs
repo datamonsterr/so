@@ -178,8 +178,20 @@ CREATE TABLE mesh_status (
 );
 ";
 
+const V15: &str = "
+-- Retain observed lease claims after a revocation prunes their signed entries.
+CREATE TABLE mesh_account_claims (
+    slot INTEGER NOT NULL CHECK (slot IN (0, 1)),
+    account TEXT NOT NULL,
+    endpoint_id TEXT NOT NULL,
+    PRIMARY KEY (slot, account, endpoint_id)
+);
+";
+
 /// Ordered migrations; entry `i` brings the database to version `i + 1`.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14];
+const MIGRATIONS: &[&str] = &[
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15,
+];
 
 /// Latest schema version known to this build.
 pub fn latest_version() -> i64 {

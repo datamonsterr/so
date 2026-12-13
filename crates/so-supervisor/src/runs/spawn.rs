@@ -89,6 +89,11 @@ impl RunManager {
     }
 
     pub(crate) fn launch_for(&self, account: &AccountFile) -> R<so_accounts::Launch> {
+        crate::services::accounts::authorize_launch(
+            &self.inner.paths,
+            Some(&self.inner.store),
+            account,
+        )?;
         let host = self
             .host()
             .ok_or_else(|| rpc(UNAVAILABLE, "the host environment (HOME) is not available"))?;

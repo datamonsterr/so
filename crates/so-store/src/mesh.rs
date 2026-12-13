@@ -32,28 +32,60 @@ impl Store {
                 "INSERT OR REPLACE INTO mesh_log (slot, history) SELECT 0, history FROM mesh_log WHERE slot = 1",
                 [],
             )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO mesh_account_claims
+                 SELECT 0, account, endpoint_id FROM mesh_account_claims WHERE slot = 1",
+                [],
+            )?;
         }
         tx.execute("DELETE FROM mesh_log WHERE slot = 1", [])?;
+        tx.execute("DELETE FROM mesh_account_claims WHERE slot = 1", [])?;
         Ok(tx.commit()?)
     }
 
-    pub fn write_mesh_history(&self, history: &str, invite: Option<(&str, &str)>) -> Result<()> {
+    pub fn write_mesh_history(
+        &self,
+        history: &str,
+        invite: Option<(&str, &str)>,
+        claims: &[(String, String)],
+    ) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM mesh_account_claims WHERE slot = 1", [])?;
         if let Some((digest, endpoint)) = invite {
-            self.conn().execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO mesh_log VALUES (1, ?1, ?2, ?3)",
                 params![history, digest, endpoint],
             )?;
         } else {
-            let mut conn = self.conn();
-            let tx = conn.transaction()?;
             tx.execute(
                 "INSERT OR REPLACE INTO mesh_log (slot, history) VALUES (0, ?1)",
                 [history],
             )?;
             tx.execute("DELETE FROM mesh_log WHERE slot = 1", [])?;
-            tx.commit()?;
         }
-        Ok(())
+        {
+            let slot = i64::from(invite.is_some());
+            let mut insert =
+                tx.prepare_cached("INSERT OR IGNORE INTO mesh_account_claims VALUES (?1, ?2, ?3)")?;
+            for (account, endpoint) in claims {
+                insert.execute(params![slot, account, endpoint])?;
+            }
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// A previously observed claim can only deny a launch. The signed history must
+    /// separately establish a unique current lease.
+    pub fn mesh_other_account_claim(&self, account: &str, endpoint: Option<&str>) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM mesh_account_claims
+                 WHERE slot = 0 AND account = ?1 AND (?2 IS NULL OR endpoint_id != ?2)
+             )",
+            params![account, endpoint],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn mesh_statuses(&self) -> Result<Vec<(String, String, i64)>> {
@@ -83,4 +115,48 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn observed_account_claims_survive_pruning_but_discard_uncommitted_invites() {
+    let store = Store::open_in_memory().unwrap();
+    let claim = |endpoint: &str| ("codex-shared".to_owned(), endpoint.to_owned());
+    store
+        .write_mesh_history("first", None, &[claim("a")])
+        .unwrap();
+    store
+        .write_mesh_history("staged", Some(("invite", "b")), &[claim("b")])
+        .unwrap();
+    assert!(
+        !store
+            .mesh_other_account_claim("codex-shared", Some("a"))
+            .unwrap()
+    );
+
+    store.finish_mesh_promotion(false).unwrap();
+    assert!(
+        !store
+            .mesh_other_account_claim("codex-shared", Some("a"))
+            .unwrap()
+    );
+    store
+        .write_mesh_history("staged", Some(("invite", "b")), &[claim("b")])
+        .unwrap();
+    store.finish_mesh_promotion(true).unwrap();
+    store
+        .write_mesh_history("pruned", None, &[claim("b")])
+        .unwrap();
+
+    assert_eq!(store.mesh_history().unwrap().as_deref(), Some("pruned"));
+    assert!(
+        store
+            .mesh_other_account_claim("codex-shared", Some("b"))
+            .unwrap()
+    );
+    assert!(
+        store
+            .mesh_other_account_claim("codex-shared", Some("a"))
+            .unwrap()
+    );
 }

@@ -17,6 +17,32 @@ use crate::runs::display_argv;
 use crate::server::SupervisorState;
 use crate::services::agents::refresh_skill;
 
+/// Checks the signed lease and the local projection before a harness launch.
+pub fn authorize_launch(
+    paths: &so_core::Paths,
+    store: Option<&Store>,
+    account: &AccountFile,
+) -> Result<(), RpcError> {
+    #[cfg(target_os = "linux")]
+    return crate::mesh::authorize_launch(paths, store, account);
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (paths, store);
+        if account.holder.is_some() || account.holder_epoch.is_some() {
+            return Err(RpcError::new(
+                UNAVAILABLE,
+                "could not verify account holder",
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub fn may_probe(paths: &so_core::Paths, store: &Store, account: &AccountFile) -> bool {
+    authorize_launch(paths, Some(store), account).is_ok()
+}
+
 /// A candidate account discovered on disk for import.
 #[derive(Debug, Clone)]
 pub struct ScanCandidate {
@@ -150,6 +176,13 @@ pub(crate) fn add_with_options(
         validate_pool_names(pools)?;
     }
     let cfg = Config::load(&state.paths).map_err(core_err)?;
+    #[cfg(target_os = "linux")]
+    if cfg.mesh.enabled {
+        return mesh_create(state, name, || {
+            manage::prepare_add(&state.paths, &cfg, host(state)?, harness, name, options)
+                .map_err(account_err)
+        });
+    }
     manage::add_with_options(&state.paths, &cfg, host(state)?, harness, name, options)
         .map_err(account_err)?;
     refresh_skill(state);
@@ -166,7 +199,31 @@ pub fn import(
     valid_name(name)?;
     let cfg = Config::load(&state.paths).map_err(core_err)?;
     let host = host(state)?;
+    #[cfg(target_os = "linux")]
+    if cfg.mesh.enabled {
+        return mesh_create(state, name, || {
+            manage::prepare_import(&state.paths, &cfg, host, name, harness, home)
+                .map_err(account_err)
+        });
+    }
     manage::import(&state.paths, &cfg, host, name, harness, home).map_err(account_err)?;
+    refresh_skill(state);
+    view_of(state, name)
+}
+
+#[cfg(target_os = "linux")]
+fn mesh_create(
+    state: &SupervisorState,
+    name: &str,
+    prepare: impl FnOnce() -> Result<AccountFile, RpcError>,
+) -> Result<AccountView, RpcError> {
+    state.mesh.edit_accounts(|log| {
+        log.ensure_can_create(name)?;
+        let account = prepare()?;
+        let mut fields = crate::mesh::AccountChanges::initial(&account, &state.store)?;
+        fields.signed_in = Some(local_sign_in(state, &account)?);
+        log.create(name, fields)
+    })?;
     refresh_skill(state);
     view_of(state, name)
 }
@@ -205,9 +262,27 @@ pub fn patch(
         }
         a.enabled = e;
     }
-    if let Some(pools) = patch.pools {
-        validate_pool_names(&pools)?;
-        a.pools = pools;
+    if let Some(pools) = &patch.pools {
+        validate_pool_names(pools)?;
+        a.pools.clone_from(pools);
+    }
+    a.validate().map_err(core_err)?;
+    #[cfg(target_os = "linux")]
+    if crate::mesh::mesh_managed(&state.paths)? {
+        state.mesh.edit_accounts(|log| {
+            log.set(
+                name,
+                crate::mesh::AccountChanges {
+                    cap: patch.cap,
+                    priority: patch.priority,
+                    enabled: patch.enabled,
+                    pools: patch.pools,
+                    ..Default::default()
+                },
+            )
+        })?;
+        refresh_skill(state);
+        return view_of(state, name);
     }
     a.save(&state.paths).map_err(core_err)?;
     refresh_skill(state);
@@ -230,6 +305,17 @@ pub(crate) fn set_enabled(
     enabled: bool,
 ) -> Result<AccountView, RpcError> {
     valid_name(name)?;
+    #[cfg(target_os = "linux")]
+    if crate::mesh::mesh_managed(&state.paths)? {
+        return patch(
+            state,
+            name,
+            AccountPatch {
+                enabled: Some(enabled),
+                ..Default::default()
+            },
+        );
+    }
     manage::set_enabled(&state.paths, host(state)?, name, enabled).map_err(account_err)?;
     refresh_skill(state);
     view_of(state, name)
@@ -239,6 +325,21 @@ pub(crate) fn set_enabled(
 pub fn remove(state: &SupervisorState, name: &str, purge: bool) -> Result<(), RpcError> {
     valid_name(name)?;
     let cfg = Config::load(&state.paths).map_err(core_err)?;
+    #[cfg(target_os = "linux")]
+    if cfg.mesh.enabled {
+        state.mesh.edit_accounts(|log| {
+            log.remove(name)?;
+            if purge {
+                let account = load_account(state, name)?;
+                authorize_launch(&state.paths, Some(&state.store), &account)?;
+                manage::remove(&state.paths, &cfg, host(state)?, name, true)
+                    .map_err(account_err)?;
+            }
+            Ok(())
+        })?;
+        refresh_skill(state);
+        return Ok(());
+    }
     manage::remove(&state.paths, &cfg, host(state)?, name, purge).map_err(account_err)?;
     refresh_skill(state);
     Ok(())
@@ -262,6 +363,31 @@ pub fn flag(
         ));
     }
     let pools = flag_pools(&account, pool);
+    #[cfg(target_os = "linux")]
+    if crate::mesh::mesh_managed(&state.paths)? {
+        use crate::mesh::{AccountChanges, Cooldown};
+        let value = match action {
+            FlagAction::Clear => None,
+            FlagAction::Until(until) => Some(Cooldown {
+                until,
+                reason: reason.unwrap_or("manual").to_owned(),
+            }),
+        };
+        state.mesh.edit_accounts(|log| {
+            log.set(
+                name,
+                AccountChanges {
+                    flags: pools
+                        .into_iter()
+                        .map(|pool| (pool, value.clone()))
+                        .collect(),
+                    ..Default::default()
+                },
+            )
+        })?;
+        refresh_skill(state);
+        return view_of(state, name);
+    }
     apply_flag(&state.store, name, &pools, action, reason).map_err(store_err)?;
     refresh_skill(state);
     view_of(state, name)
@@ -281,8 +407,42 @@ pub(crate) fn login_plan(
     name: &str,
 ) -> Result<(AccountFile, manage::LoginPlan), RpcError> {
     let account = load_account(state, name)?;
+    authorize_launch(&state.paths, Some(&state.store), &account)?;
     let plan = manage::login_command(&account, host(state)?, false).map_err(account_err)?;
     Ok((account, plan))
+}
+
+#[cfg(target_os = "linux")]
+fn local_sign_in(
+    state: &SupervisorState,
+    account: &AccountFile,
+) -> Result<so_core::proto::SignInState, RpcError> {
+    let sign_in =
+        so_accounts::sign_in_state(account, host(state)?).unwrap_or(so_accounts::SignIn::Unknown);
+    Ok(crate::handlers::sign_in_state_of(sign_in))
+}
+
+pub(crate) fn record_sign_in(state: &SupervisorState, name: &str) -> Result<(), RpcError> {
+    #[cfg(target_os = "linux")]
+    if crate::mesh::mesh_managed(&state.paths)? {
+        let account = load_account(state, name)?;
+        authorize_launch(&state.paths, Some(&state.store), &account)?;
+        let signed_in = local_sign_in(state, &account)?;
+        if account.mesh_signed_in != Some(signed_in) {
+            state.mesh.edit_accounts(|log| {
+                log.set(
+                    name,
+                    crate::mesh::AccountChanges {
+                        signed_in: Some(signed_in),
+                        ..Default::default()
+                    },
+                )
+            })?;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (state, name);
+    Ok(())
 }
 
 pub(crate) fn login_display(plan: &manage::LoginPlan) -> String {

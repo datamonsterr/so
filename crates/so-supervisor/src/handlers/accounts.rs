@@ -7,11 +7,12 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use so_accounts::manage::AddOptions;
 use so_core::proto::{
-    AccountAddParams, AccountFlagParams, AccountFlagUntil, AccountLoginRef, AccountNameParams,
-    AccountRemoveParams, AccountRemoveResult, EmptyParams, INVALID_PARAMS, METHOD_ACCOUNT_ADD,
-    METHOD_ACCOUNT_DISABLE, METHOD_ACCOUNT_ENABLE, METHOD_ACCOUNT_FLAG, METHOD_ACCOUNT_LIST,
-    METHOD_ACCOUNT_LOGIN_CANCEL, METHOD_ACCOUNT_LOGIN_POLL, METHOD_ACCOUNT_LOGIN_START,
-    METHOD_ACCOUNT_REMOVE, METHOD_NOT_FOUND, RpcError,
+    AccountAddParams, AccountFlagParams, AccountFlagUntil, AccountImportParams, AccountLoginRef,
+    AccountNameParams, AccountRemoveParams, AccountRemoveResult, EmptyParams, INVALID_PARAMS,
+    METHOD_ACCOUNT_ADD, METHOD_ACCOUNT_DISABLE, METHOD_ACCOUNT_ENABLE, METHOD_ACCOUNT_FLAG,
+    METHOD_ACCOUNT_IMPORT, METHOD_ACCOUNT_LIST, METHOD_ACCOUNT_LOGIN_CANCEL,
+    METHOD_ACCOUNT_LOGIN_POLL, METHOD_ACCOUNT_LOGIN_START, METHOD_ACCOUNT_REMOVE,
+    METHOD_ACCOUNT_SIGN_IN_REFRESH, METHOD_NOT_FOUND, RpcError,
 };
 
 use crate::account_login;
@@ -21,6 +22,7 @@ use crate::services::{accounts, config_write_lock};
 
 pub(crate) const OPERATOR_METHODS: &[&str] = &[
     METHOD_ACCOUNT_ADD,
+    METHOD_ACCOUNT_IMPORT,
     METHOD_ACCOUNT_ENABLE,
     METHOD_ACCOUNT_DISABLE,
     METHOD_ACCOUNT_FLAG,
@@ -28,6 +30,7 @@ pub(crate) const OPERATOR_METHODS: &[&str] = &[
     METHOD_ACCOUNT_LOGIN_START,
     METHOD_ACCOUNT_LOGIN_POLL,
     METHOD_ACCOUNT_LOGIN_CANCEL,
+    METHOD_ACCOUNT_SIGN_IN_REFRESH,
 ];
 
 fn params<T: DeserializeOwned>(value: Value) -> Result<T, RpcError> {
@@ -89,6 +92,15 @@ fn edit(state: &SupervisorState, method: &str, value: Value) -> Result<Value, Rp
             json(accounts::add_with_options(
                 state, p.harness, &p.name, options,
             )?)
+        }
+        METHOD_ACCOUNT_IMPORT => {
+            let p: AccountImportParams = params(value)?;
+            json(accounts::import(state, p.harness, &p.name, &p.home)?)
+        }
+        METHOD_ACCOUNT_SIGN_IN_REFRESH => {
+            let p: AccountNameParams = params(value)?;
+            accounts::record_sign_in(state, &p.name)?;
+            json(accounts::view_of(state, &p.name)?)
         }
         METHOD_ACCOUNT_ENABLE | METHOD_ACCOUNT_DISABLE => {
             let p: AccountNameParams = params(value)?;

@@ -214,6 +214,9 @@ fn prepare(
         if result == AccountLoginState::Succeeded {
             let _ = tokio::task::spawn_blocking(move || {
                 let _lock = config_write_lock();
+                if let Err(err) = accounts::record_sign_in(&state, &account.name) {
+                    tracing::warn!(account = %account.name, reason = %err.message, "could not record sign-in state");
+                }
                 refresh_skill(&state);
             })
             .await;

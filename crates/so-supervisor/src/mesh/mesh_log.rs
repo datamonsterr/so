@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use so_core::config::valid_machine_name;
 use so_core::proto::RpcError;
+use so_core::validate_account_name;
 
+use super::accounts::{AccountChanges, AccountState};
 use super::{Address, invalid, unavailable};
 
 pub(super) const MAX_LOG_BYTES: usize = 512 * 1024;
@@ -74,6 +76,18 @@ pub(super) enum Body {
         endpoint_id: EndpointId,
         field: Field,
     },
+    AccountSet {
+        name: String,
+        fields: AccountChanges,
+    },
+    AccountRemoved {
+        name: String,
+    },
+    Holder {
+        name: String,
+        endpoint_id: EndpointId,
+        epoch: u64,
+    },
     Merge {
         entries: Vec<String>,
     },
@@ -112,6 +126,7 @@ pub(super) struct Machine {
 pub(super) struct View {
     pub members: BTreeMap<EndpointId, Machine>,
     pub fields: BTreeMap<(EndpointId, &'static str), Field>,
+    pub accounts: BTreeMap<String, AccountState>,
     pub name_clashes: Vec<(EndpointId, String)>,
     /// Rejected entries, with the reason replay gave. They stay in the log: every replica
     /// holds the union of the verified entries and derives the same view from it.
@@ -224,6 +239,20 @@ impl Signed {
                 field: Field::Description(description),
                 ..
             } => description.len() <= 1024,
+            Body::AccountSet { name, fields } => {
+                validate_account_name(name).is_ok() && fields.valid()
+            }
+            Body::AccountRemoved { name } => validate_account_name(name).is_ok(),
+            Body::Holder {
+                name,
+                endpoint_id,
+                epoch,
+            } => {
+                // US-04 only establishes the first lease. Reassignment needs a fenced handoff.
+                validate_account_name(name).is_ok()
+                    && *endpoint_id == self.data.author
+                    && *epoch == 1
+            }
             Body::Left { known, .. } => {
                 known.len() <= MAX_KNOWN && known.iter().all(|id| decode_id(id).is_some())
             }
@@ -238,6 +267,19 @@ impl Signed {
             return Err(reject("entry_body"));
         }
         Ok(())
+    }
+}
+
+impl Body {
+    fn vouched_kind(&self) -> bool {
+        matches!(
+            self,
+            Self::Joined { .. }
+                | Self::MachineSet { .. }
+                | Self::AccountSet { .. }
+                | Self::AccountRemoved { .. }
+                | Self::Holder { .. }
+        )
     }
 }
 
@@ -335,6 +377,17 @@ impl History {
             }
         };
         let entry = Signed::new(key, self.next_lamport(left), body)?;
+        if !left
+            && self.entries.iter().any(|old| {
+                old.data.lamport >= entry.data.lamport
+                    && matches!(
+                        entry.data.body,
+                        Body::AccountSet { .. } | Body::AccountRemoved { .. } | Body::Holder { .. }
+                    )
+            })
+        {
+            return Err(unavailable("mesh_log_full"));
+        }
         let id = entry.id()?;
         let mut staged = self.clone();
         let (_, view) = staged.merge_view(vec![entry])?;
@@ -368,8 +421,12 @@ impl History {
         for entry in &self.entries {
             let id = entry.id()?;
             if entry.data.author == author && !rejected.contains_key(&id) {
-                let set = matches!(entry.data.body, Body::MachineSet { .. });
-                mine.push((set, std::cmp::Reverse(entry.data.lamport), id));
+                let priority = match entry.data.body {
+                    Body::Joined { .. } | Body::Merge { .. } | Body::Left { .. } => 0,
+                    Body::Holder { .. } => 1,
+                    _ => 2,
+                };
+                mine.push((priority, std::cmp::Reverse(entry.data.lamport), id));
             }
         }
         mine.sort_unstable();
@@ -409,7 +466,7 @@ impl History {
             let current = match &entry.data.body {
                 Body::Joined { address, .. } => view.members.contains_key(&address.endpoint_id),
                 Body::MachineSet { endpoint_id, .. } => view.members.contains_key(endpoint_id),
-                _ => false,
+                body => body.vouched_kind(),
             };
             if current && !view.rejected.contains_key(&id) && !already_present.contains(&id) {
                 missing.insert(id, entry);
@@ -713,6 +770,16 @@ impl History {
         self.replay_set()
     }
 
+    /// Files on disk are projections. Verify every signed entry before using local storage
+    /// to authorize a launch, including after a supervisor restart.
+    pub fn verified_view(&self) -> Result<View, RpcError> {
+        self.check_budget()?;
+        for entry in &self.entries {
+            entry.verify()?;
+        }
+        self.replay_set()
+    }
+
     /// `replay` without the size check, for a candidate set that is trimmed afterwards.
     fn replay_set(&self) -> Result<View, RpcError> {
         let mut stamps: BTreeMap<Id, (u64, EndpointId, bool)> = BTreeMap::new();
@@ -843,9 +910,37 @@ impl History {
                 .copied()
                 .collect();
             if culprits.is_empty() {
+                let mut accounts = BTreeMap::<String, AccountState>::new();
+                for item in &items {
+                    let (_, _, author, id) = item.key;
+                    if reasons.contains_key(&id) {
+                        continue;
+                    }
+                    match item.body {
+                        Body::AccountSet { name, fields } => {
+                            accounts
+                                .entry(name.clone())
+                                .or_default()
+                                .set(author, fields);
+                        }
+                        Body::AccountRemoved { name } => {
+                            accounts.entry(name.clone()).or_default().remove();
+                        }
+                        Body::Holder {
+                            name, endpoint_id, ..
+                        } => {
+                            accounts
+                                .entry(name.clone())
+                                .or_default()
+                                .claim(*endpoint_id);
+                        }
+                        _ => {}
+                    }
+                }
                 return Ok(Self::finish(
                     active,
                     fields,
+                    accounts,
                     reasons,
                     barred,
                     #[cfg(test)]
@@ -859,6 +954,7 @@ impl History {
     fn finish(
         active: BTreeMap<EndpointId, ((u64, EndpointId, Id), Machine)>,
         fields: BTreeMap<(EndpointId, &'static str), Field>,
+        accounts: BTreeMap<String, AccountState>,
         rejected: BTreeMap<Id, &'static str>,
         barred: BTreeSet<Id>,
         #[cfg(test)] passes: usize,
@@ -893,6 +989,7 @@ impl History {
         View {
             members,
             fields,
+            accounts,
             name_clashes,
             rejected,
             barred,
@@ -987,7 +1084,7 @@ impl<'a> Run<'a> {
             if item.lamport > cap {
                 self.rejected.insert(id, "lamport");
             } else if !member && !self.vouched.contains(&id) {
-                if matches!(item.body, Body::Joined { .. } | Body::MachineSet { .. }) {
+                if item.body.vouched_kind() {
                     self.pending.insert(index);
                 } else {
                     self.rejected.insert(id, "non_member_author");
@@ -1055,6 +1152,8 @@ impl<'a> Run<'a> {
                         .insert((*endpoint_id, field.name()), field.clone());
                 }
             }
+            // Accounts replay after membership and revocation have established the accepted set.
+            Body::AccountSet { .. } | Body::AccountRemoved { .. } | Body::Holder { .. } => {}
             Body::Merge { .. } => {
                 // Only a member's `Merge` vouches, and only for what has not been applied.
                 self.vouched.extend(item.listed.iter().copied());

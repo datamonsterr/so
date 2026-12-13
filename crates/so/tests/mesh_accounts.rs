@@ -149,6 +149,7 @@ fn account_mutations_replicate_from_either_member_without_auth() {
     );
     within_two_seconds(|| row(b, name).is_some());
     let received = AccountFile::load(&b.paths().account_file(name)).unwrap();
+    assert_eq!(row(b, name).unwrap()["signed_in"], "yes");
     assert!(!received.home.contains(source.to_str().unwrap()));
     assert!(
         std::fs::read_dir(home(b).join(format!(".{name}")))
@@ -263,6 +264,13 @@ fn holder_wrapper_launches_and_nonholder_wrapper_exits_one() {
         String::from_utf8_lossy(&refused.stderr)
             .contains("account codex-acc3 is held by a; run: so account move codex-acc3 b")
     );
+    let mut forged = AccountFile::load(&b.paths().account_file(ACCOUNT)).unwrap();
+    forged.holder = Some("b".to_owned());
+    forged.save(&b.paths()).unwrap();
+    let refused = wrapper(b, ACCOUNT);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("is held by a"));
 }
 
 #[test]
