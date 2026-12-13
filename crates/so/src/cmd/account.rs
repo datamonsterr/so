@@ -569,10 +569,9 @@ fn flag(ctx: &Ctx, a: AccountFlag) -> Result<ExitCode> {
 /// What a person can do about a refused move, appended to its fixed error code.
 fn move_hint(message: &str) -> &'static str {
     match message {
-        "holder_unreachable" => {
-            "; the Machine that holds the account is not reachable. If it is gone for good, \
-             run again with --force (its login is discarded and you sign in again)"
-        }
+        "holder_unreachable" => "; reconnect the Holder and retry the move",
+        "holder_reachable" => "; use a normal move to ask the Holder to transfer the login",
+        "fencing_required" => "; moving this login requires a verified handoff from its Holder",
         "account_busy" => {
             "; a run, session or sign-in is using the account. Try again when it ends"
         }
@@ -602,6 +601,7 @@ fn move_account(ctx: &Ctx, a: AccountMove) -> Result<ExitCode> {
                         name: a.name.clone(),
                         machine: a.machine.clone(),
                         force: a.force,
+                        verified_fencing: a.force,
                     },
                 )
                 .await
@@ -617,24 +617,11 @@ fn move_account(ctx: &Ctx, a: AccountMove) -> Result<ExitCode> {
         })?;
     ctx.refresh_skill();
     ctx.emit(&result, |w| {
-        if result.forced {
-            writeln!(
-                w,
-                "{} now belongs to {} (epoch {}); its old login is discarded.",
-                result.name, result.machine, result.holder_epoch
-            )?;
-            writeln!(
-                w,
-                "to sign in, run on {}: so account login {}",
-                result.machine, result.name
-            )
-        } else {
-            writeln!(
-                w,
-                "moved {} to {} (epoch {})",
-                result.name, result.machine, result.holder_epoch
-            )
-        }
+        writeln!(
+            w,
+            "moved {} to {} (epoch {})",
+            result.name, result.machine, result.holder_epoch
+        )
     })?;
     Ok(ExitCode::SUCCESS)
 }

@@ -451,115 +451,72 @@ async fn two_concurrent_moves_of_one_account_leave_exactly_one_holder() {
 }
 
 #[tokio::test]
-async fn a_forced_move_never_promotes_a_copy_whose_acknowledgement_was_lost() {
-    let mut harness = mesh(&["a", "b"]).await;
-    let [a, b] = harness.machines.as_slice() else {
-        unreachable!()
-    };
-    // B keeps the delivered copy, but A never hears back and stays the Holder.
-    fs::write(b.move_fault(), "ack_lost").unwrap();
-    let out = move_to(b, "b", &[]);
-    assert!(!out.status.success());
-    fs::remove_file(b.move_fault()).unwrap();
-    assert_eq!(fs::read(auth(b)).unwrap(), SECRET);
-    assert_eq!(holder(a), ("a".to_owned(), 1));
-    // A goes on and rotates its token, then is cut off.
-    fs::write(auth(a), b"rotated-token-fixture").unwrap();
-    harness.machines[0].stop();
-    let [_, b] = harness.machines.as_slice() else {
-        unreachable!()
-    };
-    let out = move_to(b, "b", &["--force"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains(&format!("so account login {NAME}")),
-        "{}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    wait_for("holder", || {
-        (holder(b) == ("b".to_owned(), 2)).then_some(())
-    })
-    .await;
-    // The stale copy is gone: B holds the account with no login.
-    wait_for("copy deleted", || (!auth(b).exists()).then_some(())).await;
-    scan_machines(&[b], &[]);
-    assert!(
-        !root(b)
-            .join("config/so/mesh/moves/codex-acc3.incoming")
-            .exists()
-    );
-}
-
-#[tokio::test]
-async fn a_third_machines_forced_claim_naming_a_copy_holder_discards_the_copy() {
+async fn refused_force_keeps_a_copy_whose_acknowledgement_was_lost_inaccessible() {
     let mut harness = mesh(&["a", "b", "c"]).await;
     let [a, b, _] = harness.machines.as_slice() else {
         unreachable!()
     };
-    // B keeps the copy A delivered, but A never hears back and stays the Holder.
     fs::write(b.move_fault(), "ack_lost").unwrap();
     assert!(!move_to(b, "b", &[]).status.success());
     fs::remove_file(b.move_fault()).unwrap();
     assert_eq!(fs::read(auth(b)).unwrap(), SECRET);
     assert_eq!(holder(a), ("a".to_owned(), 1));
+    fs::write(auth(a), b"rotated-token-fixture").unwrap();
     harness.machines[0].stop();
-    // C, not the deliverer, forces a claim that names B: B never launches A's copy.
-    let [_, b, c] = harness.machines.as_slice() else {
+    let [a, b, c] = harness.machines.as_slice() else {
         unreachable!()
     };
-    let out = move_to(c, "b", &["--force"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    converged(&[b, c], "b", 2).await;
-    wait_for("copy deleted", || (!auth(b).exists()).then_some(())).await;
-    wait_for("marker deleted", || {
-        (!root(b)
-            .join("config/so/mesh/moves/codex-acc3.incoming")
-            .exists())
-        .then_some(())
-    })
-    .await;
-    scan_machines(&[b, c], &[]);
+    let marker = root(b).join("config/so/mesh/moves/codex-acc3.incoming");
+    let before_marker = fs::read(&marker).unwrap();
+    for machine in [b, c] {
+        assert_refused(&move_to(machine, "b", &["--force"]), "fencing_required");
+        assert_eq!(holder(machine), ("a".to_owned(), 1));
+    }
+    assert_access(b, false);
+    assert_eq!(fs::read(auth(a)).unwrap(), b"rotated-token-fixture");
+    assert_eq!(fs::read(auth(b)).unwrap(), SECRET);
+    assert_eq!(fs::read(marker).unwrap(), before_marker);
+    scan_machines(&[a, b, c], &[auth(b)]);
 }
 
 #[tokio::test]
 async fn a_failed_fence_stays_closed_across_restarts_and_completes_later() {
     let mut harness = mesh(&["a", "b"]).await;
-    harness.machines[0].stop();
-    let b = &harness.machines[1];
-    let out = move_to(b, "b", &["--force"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    // The old login's file cannot be removed: it has been replaced by a directory.
-    let a = &harness.machines[0];
-    fs::remove_file(auth(a)).unwrap();
-    fs::create_dir(auth(a)).unwrap();
-    fs::write(auth(a).join("inner"), "obstacle").unwrap();
+    let [a, b] = harness.machines.as_slice() else {
+        unreachable!()
+    };
+    fs::write(a.move_fault(), "hold_after_accept").unwrap();
+    let move_result = std::thread::scope(|scope| {
+        let moving = scope.spawn(|| move_to(b, "b", &[]));
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !auth(b).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "transfer never reached B"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // A has delivered its login. Keep its local copy from being deleted.
+        fs::remove_file(auth(a)).unwrap();
+        fs::create_dir(auth(a)).unwrap();
+        fs::write(auth(a).join("inner"), "obstacle").unwrap();
+        fs::remove_file(a.move_fault()).unwrap();
+        moving.join().unwrap()
+    });
+    assert!(move_result.status.success(), "{}", stderr(&move_result));
     for _ in 0..2 {
+        harness.machines[0].stop();
         harness.machines[0].start().unwrap();
         let a = &harness.machines[0];
-        wait_for("holder", || (holder(a).0 == "b").then_some(())).await;
-        let launch = run(a, &["exec", NAME, "--", "--version"]);
-        assert_eq!(launch.status.code(), Some(1));
-        assert!(
-            stderr(&launch).contains("is held by b"),
-            "{}",
-            stderr(&launch)
-        );
+        assert_eq!(holder(a), ("b".to_owned(), 2));
+        assert_refused(&run(a, &["exec", NAME, "--", "--version"]), "is held by b");
         assert!(auth(a).is_dir());
-        harness.machines[0].stop();
     }
-    // The obstacle goes, a login file is back, and the next retry deletes it.
     let a = &harness.machines[0];
     fs::remove_dir_all(auth(a)).unwrap();
     fs::write(auth(a), SECRET).unwrap();
-    harness.machines[0].start().unwrap();
-    let a = &harness.machines[0];
     wait_for("fence completes", || (!auth(a).exists()).then_some(())).await;
-    let launch = run(a, &["exec", NAME, "--", "--version"]);
-    assert!(
-        stderr(&launch).contains("is held by b"),
-        "{}",
-        stderr(&launch)
-    );
+    assert_refused(&run(a, &["exec", NAME, "--", "--version"]), "is held by b");
 }
 
 #[tokio::test]
@@ -580,73 +537,111 @@ async fn an_account_without_a_login_does_not_move() {
     );
 }
 
-#[tokio::test]
-async fn a_forced_move_without_the_holder_gives_no_login_and_the_old_holder_is_fenced() {
-    let mut harness = mesh(&["a", "b", "c"]).await;
-    // A reachable Holder is never bypassed.
-    {
-        let [_, b, _] = harness.machines.as_slice() else {
-            unreachable!()
-        };
-        let out = move_to(b, "b", &["--force"]);
-        assert!(!out.status.success());
-        assert!(
-            stderr(&out).contains("holder_reachable"),
-            "{}",
-            stderr(&out)
-        );
+fn assert_refused(out: &Output, message: &str) {
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(out));
+    assert!(stderr(out).contains(message), "{}", stderr(out));
+}
+
+fn assert_access(machine: &MeshMachine, allowed: bool) {
+    let bin = home_dir(machine).join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let fixture = bin.join("codex");
+    fs::write(&fixture, "#!/bin/sh\nprintf 'fixture codex\\n'\n").unwrap();
+    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
+    let launch = run(machine, &["exec", NAME, "--", "--version"]);
+    if allowed {
+        assert!(launch.status.success(), "{}", stderr(&launch));
+        assert_eq!(launch.stdout, b"fixture codex\n");
+    } else {
+        assert_refused(&launch, "is held by a");
+        assert_refused(&run(machine, &["account", "login", NAME]), "is held by a");
     }
+}
+
+#[tokio::test]
+async fn forced_move_without_a_running_holder_fails_closed() {
+    let mut harness = mesh(&["a", "b", "c"]).await;
+    let [a, b, c] = harness.machines.as_slice() else {
+        unreachable!()
+    };
+    converged(&[a, b, c], "a", 1).await;
+    // Stabilize the asynchronously sampled sign-in field before comparing account files.
+    for machine in [a, b, c] {
+        wait_for("signed in", || {
+            (listed(machine)["signed_in"] == "yes").then_some(())
+        })
+        .await;
+    }
+    let before = [a, b, c].map(|machine| fs::read(machine.paths().account_file(NAME)).unwrap());
+
     harness.machines[0].stop();
     let [a, b, c] = harness.machines.as_slice() else {
         unreachable!()
     };
-    let live = [b, c];
-
-    // Without --force the move says what to do.
-    let out = move_to(b, "b", &[]);
-    assert!(!out.status.success());
-    assert!(
-        stderr(&out).contains("holder_unreachable"),
-        "{}",
-        stderr(&out)
+    let normal = move_to(b, "b", &[]);
+    assert_refused(&normal, "holder_unreachable");
+    assert_refused(&move_to(b, "b", &["--force"]), "fencing_required");
+    assert!(!stderr(&normal).contains("run again with --force"));
+    assert_eq!(holder(b), ("a".to_owned(), 1));
+    assert_eq!(holder(c), ("a".to_owned(), 1));
+    assert_access(b, false);
+    assert_eq!(
+        [a, b, c].map(|machine| fs::read(machine.paths().account_file(NAME)).unwrap()),
+        before
     );
-    assert!(stderr(&out).contains("--force"));
-
-    let out = move_to(b, "b", &["--force"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains(&format!("so account login {NAME}")),
-        "{stdout}"
-    );
-    converged(&live, "b", 2).await;
-    assert!(!auth(b).exists());
-    assert!(!auth(c).exists());
-    scan_machines(&live, &[]);
-
-    // The old Holder is still carrying its login while it is cut off.
     assert_eq!(fs::read(auth(a)).unwrap(), SECRET);
+    assert!(!auth(b).exists() && !auth(c).exists());
 
-    // It comes back: it learns the higher epoch, refuses launches and deletes the login.
     harness.machines[0].start().unwrap();
     let [a, b, c] = harness.machines.as_slice() else {
         unreachable!()
     };
-    converged(&[a, b, c], "b", 2).await;
-    wait_for("stale login deleted", || (!auth(a).exists()).then_some(())).await;
-    let wrapper = home_dir(a).join(".local/bin").join(NAME);
-    let bin = home_dir(a).join(".local/bin");
-    std::os::unix::fs::symlink(a.command().get_program(), bin.join("so")).unwrap();
-    let launch = run(a, &["exec", NAME, "--", "--version"]);
-    assert_eq!(launch.status.code(), Some(1));
-    assert!(
-        stderr(&launch)
-            .contains("account codex-acc3 is held by b; run: so account move codex-acc3 a"),
-        "{}",
-        stderr(&launch)
+    assert_eq!(holder(a), ("a".to_owned(), 1));
+    assert_access(a, true);
+    scan_machines(&[a, b, c], &[auth(a)]);
+}
+
+#[tokio::test]
+async fn a_partitioned_live_holder_keeps_its_login_and_exclusive_access() {
+    let harness = mesh(&["a", "b"]).await;
+    let [a, b] = harness.machines.as_slice() else {
+        unreachable!()
+    };
+    converged(&[a, b], "a", 1).await;
+    assert_refused(&move_to(b, "b", &["--force"]), "holder_reachable");
+    for machine in [a, b] {
+        wait_for("signed in", || {
+            (listed(machine)["signed_in"] == "yes").then_some(())
+        })
+        .await;
+    }
+    let before = [a, b].map(|machine| fs::read(machine.paths().account_file(NAME)).unwrap());
+    for machine in [a, b] {
+        fs::write(machine.move_fault(), "partition").unwrap();
+    }
+    assert_refused(&move_to(b, "b", &[]), "holder_unreachable");
+    assert_access(a, true);
+    assert_refused(&move_to(b, "b", &["--force"]), "fencing_required");
+    for machine in [a, b] {
+        assert_eq!(holder(machine), ("a".to_owned(), 1));
+    }
+    assert_access(a, true);
+    assert_access(b, false);
+    assert_eq!(
+        [a, b].map(|machine| fs::read(machine.paths().account_file(NAME)).unwrap()),
+        before
     );
-    assert!(wrapper.exists());
-    scan_machines(&[a, b, c], &[]);
+    assert_eq!(fs::read(auth(a)).unwrap(), SECRET);
+    assert!(!auth(b).exists());
+    scan_machines(&[a, b], &[auth(a)]);
+
+    for machine in [a, b] {
+        fs::remove_file(machine.move_fault()).unwrap();
+    }
+    assert!(move_to(b, "b", &[]).status.success());
+    converged(&[a, b], "b", 2).await;
+    assert_eq!(fs::read(auth(b)).unwrap(), SECRET);
+    assert!(!auth(a).exists());
 }
 
 #[tokio::test]

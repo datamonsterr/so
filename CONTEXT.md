@@ -122,7 +122,7 @@ The single Machine that holds an account's login files and may launch it.
 _Avoid_: Owner, home machine, primary
 
 **Account move**:
-Moving a login from its Holder to another Machine. The target writes the files first, then the old Holder records the new Holder with a higher epoch and deletes its own copy. A forced move records the new Holder without the files.
+Moving a login from its Holder to another Machine. The target writes the files first, then the old Holder records the new Holder with a higher epoch and deletes its own copy. A move requires the current Holder to sign the next epoch. An unreachable Holder keeps the login until it can complete a verified handoff.
 _Avoid_: Credential sync, login copy
 
 **Remote run**:

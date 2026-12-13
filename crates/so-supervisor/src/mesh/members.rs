@@ -173,12 +173,14 @@ impl Members {
                 .finish_mesh_promotion(committed)
                 .map_err(io::Error::other)?;
         }
-        let history = store
-            .mesh_history()
-            .map_err(io::Error::other)?
-            .map(|data| serde_json::from_str::<History>(&data))
-            .transpose()
-            .map_err(io::Error::other)?;
+        let (history, upgraded) = match store.mesh_history().map_err(io::Error::other)? {
+            Some(data) => {
+                let (history, upgraded) = History::decode_stored(&data)
+                    .map_err(|error| io::Error::other(error.message))?;
+                (Some(history), upgraded)
+            }
+            None => (None, false),
+        };
         let mut entries = BTreeMap::new();
         for file in fs::read_dir(&dir)? {
             let path = file?.path();
@@ -259,8 +261,7 @@ impl Members {
             #[cfg(test)]
             remove_gate: Mutex::default(),
         };
-        // A restart ends any move that was in progress, before accounts are projected.
-        super::account_move::recover(&so_core::Paths::from_dir(config_dir.to_owned()));
+        let paths = so_core::Paths::from_dir(config_dir.to_owned());
         {
             let mut changes = members.changes();
             if let Some(mut history) = changes.history.clone() {
@@ -273,9 +274,19 @@ impl Members {
                 let view = history
                     .replay()
                     .map_err(|error| io::Error::other(error.message))?;
-                let adopted = view.members.contains_key(&members.key.public())
-                    && members.adopt_accounts(&mut history, &view);
-                if compacted || adopted {
+                let local = members.key.public();
+                let is_member = view.members.contains_key(&local);
+                super::account_move::recover(&paths, |account| {
+                    is_member
+                        && account.holder_epoch.is_some_and(|epoch| {
+                            view.accounts
+                                .get(&account.name)
+                                .and_then(|state| state.holder_claim())
+                                == Some((local, epoch))
+                        })
+                });
+                let adopted = is_member && members.adopt_accounts(&mut history, &view);
+                if upgraded || compacted || adopted {
                     members
                         .install(&mut changes, history)
                         .map_err(|error| io::Error::other(error.message))?;
@@ -284,6 +295,8 @@ impl Members {
                     members.refresh_accounts(&view);
                     members.apply_view(view);
                 }
+            } else {
+                super::account_move::recover(&paths, |_| false);
             }
         }
         for (id, status, received_at) in members.store.mesh_statuses().map_err(io::Error::other)? {
@@ -731,7 +744,7 @@ impl Members {
     }
 
     fn encode_history(&self, history: &History) -> Result<String, RpcError> {
-        serde_json::to_string(history).map_err(|_| unavailable("mesh_log_storage_failure"))
+        history.encode_stored()
     }
 
     fn install(&self, changes: &mut MembershipChanges, history: History) -> Result<(), RpcError> {
