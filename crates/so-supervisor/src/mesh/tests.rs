@@ -442,12 +442,7 @@ async fn peer_channel_disconnect_between_claim_and_promotion_prevents_later_prom
         async move { b_mesh.join(&b_state, ticket, None).await }
     });
     gate.wait_entered().await;
-    assert!(
-        a.mesh
-            .disconnect_self(&a_state.state().paths)
-            .await
-            .unwrap()
-    );
+    assert!(a.mesh.disconnect_self(a_state.state()).await.unwrap());
     gate.release();
     assert!(join_task.await.unwrap().is_err());
     assert!(!a.mesh.members.is_member(b.mesh.endpoint.id()));
@@ -1078,6 +1073,209 @@ async fn peer_machines_waits_for_startup_before_authorizing() {
     timeout(so_testkit::WAIT_TIMEOUT, sup.shutdown())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn local_disconnect_self_with_unreachable_members_completes_under_3s() {
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (a_state, a) = machine(root.path(), "a", 1, "1.0.0").await;
+    for name in ["b", "c"] {
+        a.mesh
+            .members
+            .add_member(
+                members::Member {
+                    name: name.into(),
+                    address: Address {
+                        endpoint_id: SecretKey::generate().public(),
+                        relay_url: None,
+                        direct_addrs: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 1))],
+                    },
+                    version: "1.0.0".into(),
+                    dial: true,
+                    accepted_invite: None,
+                },
+                "a".into(),
+            )
+            .await
+            .unwrap();
+    }
+    Config::set_in_file(&a_state.state().paths, "mesh.enabled", "true").unwrap();
+    a_state.state().mesh.set(a);
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let (_closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+    let mut operator_conn = ConnCtx::new(crate::dispatch::Notifier::new(tx), closed_rx);
+    operator_conn.make_test_operator();
+
+    let result = timeout(
+        Duration::from_secs(2),
+        local::handle_local(
+            a_state.state(),
+            &operator_conn,
+            METHOD_MESH_DISCONNECT,
+            &json!({"name": "a"}),
+        ),
+    )
+    .await
+    .expect("self-disconnect with unreachable members must finish well under 3s")
+    .unwrap()
+    .unwrap();
+    assert_eq!(result, json!({"name": "a", "remote_removed": false}));
+    assert!(!a_state.state().mesh.is_active());
+    assert!(
+        !a_state
+            .state()
+            .paths
+            .config_dir
+            .join("machines/b.toml")
+            .exists()
+    );
+    assert!(
+        !a_state
+            .state()
+            .paths
+            .config_dir
+            .join("machines/c.toml")
+            .exists()
+    );
+    assert!(!Config::load(&a_state.state().paths).unwrap().mesh.enabled);
+    timeout(so_testkit::WAIT_TIMEOUT, a_state.shutdown())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn local_disconnect_self_yields_on_shutdown_and_persists_local_state() {
+    let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let (a_state, a) = machine(root.path(), "a", 1, "1.0.0").await;
+    let (b_state, b) = machine(root.path(), "b", 1, "1.0.0").await;
+    let (c_state, c) = machine(root.path(), "c", 1, "1.0.0").await;
+
+    for peer in [&b, &c] {
+        let offer = a.mesh.invite().await.unwrap();
+        let peer_state = if peer.mesh.endpoint.id() == b.mesh.endpoint.id() {
+            b_state.state()
+        } else {
+            c_state.state()
+        };
+        peer.mesh
+            .join(peer_state, Ticket::parse(&offer.link).unwrap(), None)
+            .await
+            .unwrap();
+    }
+
+    Config::set_in_file(&a_state.state().paths, "mesh.enabled", "true").unwrap();
+    let b_gate = TestGate::new();
+    let c_gate = TestGate::new();
+    *b.mesh.disconnect_gate.lock().unwrap() = Some(Arc::clone(&b_gate));
+    *c.mesh.disconnect_gate.lock().unwrap() = Some(Arc::clone(&c_gate));
+    a_state.state().mesh.set(a);
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let (_closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+    let mut operator_conn = ConnCtx::new(crate::dispatch::Notifier::new(tx), closed_rx);
+    operator_conn.make_test_operator();
+
+    let paths = a_state.state().paths.clone();
+    let disconnect_task = tokio::spawn({
+        let state = Arc::clone(a_state.state());
+        async move {
+            local::handle_local(
+                &state,
+                &operator_conn,
+                METHOD_MESH_DISCONNECT,
+                &json!({"name": "a"}),
+            )
+            .await
+            .unwrap()
+        }
+    });
+
+    // Both peer disconnect RPCs must be in flight concurrently, after local durability.
+    timeout(Duration::from_secs(2), async {
+        b_gate.wait_entered().await;
+        c_gate.wait_entered().await;
+    })
+    .await
+    .expect("peer disconnect notifications must run concurrently");
+    assert!(!paths.config_dir.join("machines/b.toml").exists());
+    assert!(!paths.config_dir.join("machines/c.toml").exists());
+    assert!(!Config::load(&paths).unwrap().mesh.enabled);
+
+    timeout(Duration::from_secs(2), a_state.shutdown())
+        .await
+        .expect("shutdown must interrupt disconnect_self peer notifications promptly");
+    let res = timeout(Duration::from_secs(2), disconnect_task)
+        .await
+        .expect("disconnect_self task must finish on shutdown")
+        .unwrap()
+        .unwrap();
+    assert_eq!(res["name"], "a");
+    assert_eq!(res["remote_removed"], false);
+
+    b_gate.release();
+    c_gate.release();
+    b_state.shutdown().await;
+    c_state.shutdown().await;
+}
+
+async fn assert_fifo_startup_fails_cleanly(root: &Path, fifo_rel: &str) {
+    let dir = root.join("cfg");
+    let mesh_dir = dir.join("mesh");
+    let machines_dir = dir.join("machines");
+    fsutil::create_private_dirs(&dir).unwrap();
+    fsutil::create_private_dirs(&mesh_dir).unwrap();
+    fsutil::create_private_dirs(&machines_dir).unwrap();
+
+    let fifo_path = dir.join(fifo_rel);
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &fifo_path,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+
+    let paths = so_core::Paths::from_dir(dir);
+    let mut config = Config::default();
+    config.machine.name = Some("fifo-test".into());
+    config.mesh.enabled = true;
+    config.mesh.relay = "none".into();
+    config.save(&paths).unwrap();
+    let sock = root.join("run/so.sock");
+
+    let sup = timeout(
+        Duration::from_secs(2),
+        Supervisor::start(SupervisorOptions::new(paths, config, sock).with_setup(default_handlers)),
+    )
+    .await
+    .expect("Supervisor::start must not block on Mesh")
+    .unwrap();
+
+    let client = status_client(&sup).await;
+    let rows: Vec<Value> = timeout(
+        Duration::from_secs(2),
+        client.call(METHOD_MESH_MACHINES, Value::Null),
+    )
+    .await
+    .expect("FIFO in Mesh startup must fail cleanly rather than hang")
+    .unwrap();
+    assert!(rows.is_empty());
+    assert!(!sup.state().mesh.is_active());
+
+    timeout(Duration::from_secs(2), sup.shutdown())
+        .await
+        .expect("shutdown must complete cleanly after FIFO startup failure");
+}
+
+#[tokio::test]
+async fn mesh_startup_rejects_fifo_invites_and_machines_without_blocking() {
+    let invites_root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    assert_fifo_startup_fails_cleanly(invites_root.path(), "mesh/invites.toml").await;
+
+    let machines_root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    assert_fifo_startup_fails_cleanly(machines_root.path(), "machines/peer.toml").await;
 }
 
 #[derive(Clone, Default)]

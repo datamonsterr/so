@@ -103,7 +103,7 @@ pub(super) fn digest(secret: &[u8; 16]) -> String {
 
 impl Invites {
     pub fn load(file: PathBuf) -> io::Result<Self> {
-        let records = match std::fs::read_to_string(&file) {
+        let records = match super::identity::read_regular_file(&file) {
             Ok(text) => toml::from_str(&text).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid Invite records")
             })?,

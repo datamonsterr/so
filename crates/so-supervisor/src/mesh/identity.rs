@@ -30,6 +30,23 @@ pub(super) fn private_dir(dir: &Path) -> io::Result<File> {
     Ok(fd)
 }
 
+pub(super) fn read_regular_file(path: &Path) -> io::Result<String> {
+    let mut file = File::from(rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Mesh file must be a regular file",
+        ));
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
+}
+
 pub(super) fn load_key(config_dir: &Path) -> io::Result<SecretKey> {
     let dir = config_dir.join("mesh");
     let fd = private_dir(&dir)?;

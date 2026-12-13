@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use iroh::EndpointId;
 use serde_json::{Value, json};
@@ -261,7 +262,7 @@ async fn local_call(
                 .ok_or_else(|| invalid("Machine name required"))?;
             let mesh = active.ok_or_else(|| invalid("Mesh is disabled"))?;
             let remote_removed = if name == mesh.hello().name {
-                let result = mesh.disconnect_self(&state.paths).await;
+                let result = mesh.disconnect_self(state).await;
                 state.mesh.clear();
                 result?
             } else {
@@ -323,18 +324,64 @@ async fn machines(state: &Arc<SupervisorState>) -> Result<Value, RpcError> {
     serde_json::to_value(rows).map_err(|_| unavailable("could not encode Machines"))
 }
 
+const DISCONNECT_SELF_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
+
 impl Mesh {
-    pub(super) async fn disconnect_self(&self, paths: &Paths) -> Result<bool, RpcError> {
+    pub(super) async fn disconnect_self(&self, state: &SupervisorState) -> Result<bool, RpcError> {
         self.members.stop_pairing().await?;
+        let mut conns = Vec::new();
         let mut remote_removed = true;
         for (member, _) in self.members.list() {
-            remote_removed &= self.disconnect(&member).await?;
+            if let Some(conn) = self.members.remove(member.address.endpoint_id).await? {
+                conns.push(conn);
+            } else {
+                remote_removed = false;
+            }
         }
-        let paths = paths.clone();
-        tokio::task::spawn_blocking(move || Config::set_in_file(&paths, "mesh.enabled", "false"))
-            .await
-            .map_err(|_| unavailable("could not disable Mesh"))?
-            .map_err(|_| unavailable("could not disable Mesh"))?;
+        let paths = state.paths.clone();
+        let disabled = tokio::task::spawn_blocking(move || {
+            Config::set_in_file(&paths, "mesh.enabled", "false")
+        })
+        .await
+        .map_err(|_| unavailable("could not disable Mesh"))
+        .and_then(|res| res.map_err(|_| unavailable("could not disable Mesh")));
+        if let Err(err) = disabled {
+            for conn in conns {
+                conn.close(1u32.into(), b"Machine disconnected");
+            }
+            return Err(err);
+        }
+        if conns.is_empty() {
+            return Ok(remote_removed);
+        }
+        let mut shutdown = state.shutdown_signal();
+        if *shutdown.borrow() {
+            for conn in conns {
+                conn.close(1u32.into(), b"Machine disconnected");
+            }
+            return Ok(false);
+        }
+        let mut notify = JoinSet::new();
+        for conn in &conns {
+            let conn = conn.clone();
+            notify.spawn(async move { super::peer::notify_disconnect(&conn).await });
+        }
+        let notify_all = async {
+            while let Some(res) = notify.join_next().await {
+                remote_removed &= res.unwrap_or(false);
+            }
+        };
+        let completed = tokio::select! {
+            _ = wait_shutdown(&mut shutdown) => false,
+            res = tokio::time::timeout(DISCONNECT_SELF_NOTIFY_TIMEOUT, notify_all) => res.is_ok(),
+        };
+        if !completed {
+            remote_removed = false;
+            notify.abort_all();
+            for conn in conns {
+                conn.close(1u32.into(), b"Machine disconnected");
+            }
+        }
         Ok(remote_removed)
     }
 }

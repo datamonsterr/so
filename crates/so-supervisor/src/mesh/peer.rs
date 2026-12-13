@@ -321,6 +321,15 @@ impl Mesh {
     }
 }
 
+pub(super) async fn notify_disconnect(conn: &Connection) -> bool {
+    let removed = matches!(
+        call::<Value>(conn, DISCONNECT, Value::Null, MAX_LINE_BYTES).await,
+        Ok(reply) if reply["ok"] == true
+    );
+    conn.close(1u32.into(), b"Machine disconnected");
+    removed
+}
+
 pub(super) async fn call<T: DeserializeOwned>(
     conn: &Connection,
     method: &str,

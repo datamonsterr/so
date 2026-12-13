@@ -135,7 +135,7 @@ impl Members {
             let parse_error =
                 |_| io::Error::new(io::ErrorKind::InvalidData, "invalid Machine file");
             let data: toml::Table =
-                toml::from_str(&fs::read_to_string(&path)?).map_err(parse_error)?;
+                toml::from_str(&super::identity::read_regular_file(&path)?).map_err(parse_error)?;
             // A prepared row from the previous pairing protocol is not membership.
             if data.contains_key("pending_join") {
                 continue;
