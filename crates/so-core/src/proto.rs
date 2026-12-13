@@ -35,6 +35,7 @@ pub const ACCOUNT_BUDGET: i64 = -32007;
 pub const METHOD_HELLO: &str = "hello";
 pub const METHOD_MESH_INVITE: &str = "mesh_invite";
 pub const METHOD_MESH_JOIN: &str = "mesh_join";
+pub const METHOD_MACHINE_SET: &str = "machine_set";
 pub const METHOD_MESH_MACHINES: &str = "mesh_machines";
 pub const METHOD_MESH_ACCOUNT: &str = "mesh_account";
 /// Moves an account's login to another Machine (Operator connections only, SPEC 22.5).
@@ -357,6 +358,14 @@ impl std::fmt::Debug for MeshInviteResult {
 
 #[derive(Serialize, Deserialize)]
 pub struct MachineRow {
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default = "machine_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub queued: Option<u32>,
     pub name: String,
     pub endpoint_id: String,
     #[serde(rename = "self")]
@@ -367,6 +376,10 @@ pub struct MachineRow {
     pub held_accounts: Option<u32>,
     pub so_version: String,
     pub status_age_s: Option<u64>,
+}
+
+fn machine_enabled() -> bool {
+    true
 }
 
 impl Request {

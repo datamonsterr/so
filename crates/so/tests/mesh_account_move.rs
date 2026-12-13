@@ -738,3 +738,39 @@ async fn every_harness_moves_exactly_the_files_of_its_table() {
     }
     assert!(leftovers(&all).is_empty());
 }
+
+#[tokio::test]
+async fn mesh_002_machine_settings_replicate_and_survive_restart() {
+    let mut harness = mesh(&["a", "b"]).await;
+    let [a, b] = harness.machines.as_mut_slice() else {
+        unreachable!()
+    };
+    for (key, value) in [
+        ("cap", "2"),
+        ("priority", "5"),
+        ("enabled", "false"),
+        ("description", "builder"),
+    ] {
+        cli(a, &["machine", "set", "b", key, value, "--json"]);
+    }
+    let matches = |node: &MeshMachine| {
+        let rows = cli(node, &["machines", "--json"]);
+        rows.as_array().unwrap().iter().any(|r| {
+            r["name"] == "b"
+                && r["cap"] == 2
+                && r["priority"] == 5
+                && r["enabled"] == false
+                && r["description"] == "builder"
+        })
+    };
+    wait_for("settings on B", || matches(b).then_some(())).await;
+    b.stop();
+    b.start().unwrap();
+    assert!(matches(b));
+    assert!(
+        !run(a, &["machine", "set", "b", "cap", "-1"])
+            .status
+            .success()
+    );
+    assert!(matches(a));
+}

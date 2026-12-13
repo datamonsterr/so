@@ -496,26 +496,40 @@ impl RunManager {
     pub(crate) async fn spawn_routed(
         &self,
         ctx: &crate::dispatch::ConnCtx,
-        mut p: so_core::proto::SpawnParams,
+        p: so_core::proto::SpawnParams,
     ) -> R<(String, Vec<String>)> {
-        let Some(machine) = p.machine.take() else {
-            return self.spawn(ctx, p).await;
-        };
         #[cfg(target_os = "linux")]
-        {
-            let Some(state) = self.supervisor() else {
-                return Err(rpc(UNAVAILABLE, "machine_unavailable"));
-            };
-            if crate::mesh::origin::is_local_machine(&state, &machine) {
-                return self.spawn(ctx, p).await;
+        if let Some(state) = self.supervisor() {
+            use crate::mesh::{origin, routing};
+            if let Some(name) = &p.machine {
+                if !origin::is_local_machine(&state, name) {
+                    let name = name.clone();
+                    let mut params = p;
+                    params.machine = None;
+                    return origin::spawn_remote(&state, ctx, params, &name).await;
+                }
+            } else if p.isolation != Some(so_core::Isolation::None) {
+                let choices = routing::targets(&state, &p).await?;
+                for name in choices {
+                    if origin::is_local_machine(&state, &name) {
+                        break;
+                    }
+                    match origin::spawn_remote(&state, ctx, p.clone(), &name).await {
+                        Err(e) if e.message == "machine_full" && p.account.is_none() => continue,
+                        result => return result,
+                    }
+                }
             }
-            crate::mesh::origin::spawn_remote(&state, ctx, p, &machine).await
+        } else if p.machine.is_some() {
+            return Err(rpc(UNAVAILABLE, "machine_unavailable"));
         }
         #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (ctx, p, machine);
-            Err(rpc(UNAVAILABLE, "machine_unavailable"))
+        if p.machine.is_some() {
+            return Err(rpc(UNAVAILABLE, "machine_unavailable"));
         }
+        let mut params = p;
+        params.machine = None;
+        self.spawn(ctx, params).await
     }
 
     /// Cancels a mirrored run on its Machine and ends the mirror.

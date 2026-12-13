@@ -1,3 +1,5 @@
+use super::mesh_log::Field;
+use so_core::proto::METHOD_MACHINE_SET;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -179,6 +181,7 @@ pub(crate) async fn handle_local(
         METHOD_MESH_INVITE
             | METHOD_MESH_JOIN
             | METHOD_MESH_MACHINES
+            | METHOD_MACHINE_SET
             | METHOD_MESH_DISCONNECT
             | METHOD_MESH_ACCOUNT
             | METHOD_MESH_ACCOUNT_MOVE
@@ -191,13 +194,18 @@ pub(crate) async fn handle_local(
             "an Operator connection is required",
         )));
     }
-    if matches!(method, METHOD_MESH_ACCOUNT | METHOD_MESH_ACCOUNT_MOVE)
-        && ctx.peer_endpoint().is_some()
+    if matches!(
+        method,
+        METHOD_MESH_ACCOUNT | METHOD_MESH_ACCOUNT_MOVE | METHOD_MACHINE_SET
+    ) && ctx.peer_endpoint().is_some()
     {
         return Some(Err(RpcError::new(
             INVALID_REQUEST,
             "a local Operator connection is required",
         )));
+    }
+    if method == METHOD_MACHINE_SET {
+        return Some(set_machine(state, params).await);
     }
     if method == METHOD_MESH_MACHINES {
         let mut shutdown = state.shutdown_signal();
@@ -403,9 +411,30 @@ async fn local_call(
     }
 }
 
+async fn set_machine(state: &SupervisorState, params: &Value) -> Result<Value, RpcError> {
+    let mesh = state.mesh.current().ok_or_else(member_required)?;
+    let name = params["machine"]
+        .as_str()
+        .ok_or_else(|| invalid("missing machine"))?;
+    let field: Field =
+        serde_json::from_value(params.clone()).map_err(|_| invalid("invalid machine setting"))?;
+    if matches!(field, Field::Name(_) | Field::Cap(0)) {
+        return Err(invalid("invalid machine setting"));
+    }
+    mesh.members.set_machine(name.to_owned(), field).await?;
+    Ok(params.clone())
+}
+
 async fn machines(state: &Arc<SupervisorState>) -> Result<Value, RpcError> {
+    serde_json::to_value(machine_rows(state).await?)
+        .map_err(|_| unavailable("could not encode Machines"))
+}
+
+pub(super) async fn machine_rows(
+    state: &Arc<SupervisorState>,
+) -> Result<Vec<MachineRow>, RpcError> {
     let Some(mesh) = state.mesh.current() else {
-        return Ok(json!([]));
+        return Ok(Vec::new());
     };
     let local = mesh.hello();
     // A failed sample must not hide the listing: fall back to the last published one.
@@ -416,6 +445,10 @@ async fn machines(state: &Arc<SupervisorState>) -> Result<Value, RpcError> {
     let now = mesh.status_now().await;
     let stale_after = super::status::STALE_AFTER.as_secs() as i64;
     let mut rows = vec![MachineRow {
+        queued: local_status.as_ref().map(|s| s.runs_queued),
+        priority: 0,
+        enabled: true,
+        description: String::new(),
         name: local.name,
         endpoint_id: local.endpoint_id.to_string(),
         is_self: true,
@@ -432,6 +465,10 @@ async fn machines(state: &Arc<SupervisorState>) -> Result<Value, RpcError> {
             .as_ref()
             .map(|(_, received_at)| now.saturating_sub(*received_at).max(0));
         MachineRow {
+            queued: remote.as_ref().map(|(s, _)| s.runs_queued),
+            priority: 0,
+            enabled: true,
+            description: String::new(),
             name: member.name,
             endpoint_id: member.address.endpoint_id.to_string(),
             is_self: false,
@@ -457,7 +494,33 @@ async fn machines(state: &Arc<SupervisorState>) -> Result<Value, RpcError> {
         }
     }));
     rows.sort_by(|a, b| a.name.cmp(&b.name));
-    serde_json::to_value(rows).map_err(|_| unavailable("could not encode Machines"))
+    if let Some(history) = mesh.members.full_history().await? {
+        let view = history.replay()?;
+        for row in &mut rows {
+            let id: EndpointId = row
+                .endpoint_id
+                .parse()
+                .map_err(|_| invalid("invalid endpoint"))?;
+            row.held_accounts = Some(
+                view.accounts
+                    .values()
+                    .filter(|a| a.holder() == Some(id))
+                    .count() as u32,
+            );
+            for ((member, _), field) in &view.fields {
+                if *member == id {
+                    match field {
+                        Field::Cap(n) => row.cap = Some(*n),
+                        Field::Priority(n) => row.priority = *n,
+                        Field::Enabled(enabled) => row.enabled = *enabled,
+                        Field::Description(text) => row.description.clone_from(text),
+                        Field::Name(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(rows)
 }
 
 const DISCONNECT_SELF_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);

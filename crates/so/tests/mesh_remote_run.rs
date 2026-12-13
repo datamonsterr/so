@@ -968,3 +968,41 @@ async fn a_restart_sweeps_what_a_stopped_mesh_left_in_the_transfer_directories()
     .await
     .expect("the leftovers were not swept");
 }
+
+#[tokio::test]
+async fn mesh_004_auto_uses_priority_and_remote_review() {
+    let rig = Rig::new(|_| committing_script()).await;
+    cli(rig.a(), &["machine", "set", "b", "priority", "3", "--json"]);
+    tokio::time::timeout(
+        T,
+        poll_until(
+            Duration::from_millis(50),
+            || async {
+                let rows = cli(rig.a(), &["machines", "--json"]);
+                rows.as_array()?
+                    .iter()
+                    .any(|r| r["name"] == "b" && r["cap"].as_u64().is_some_and(|n| n > 0))
+                    .then_some(())
+            },
+            || "B status".to_owned(),
+        ),
+    )
+    .await
+    .expect("B status");
+    let client = rig.client(rig.a(), &rig.repo).await;
+    let r = call(
+        &client,
+        METHOD_SPAWN_AGENT,
+        json!({"prompt":"do the task","harness":"claude","review":true}),
+    )
+    .await;
+    let id = r["run_id"].as_str().unwrap();
+    wait_run(&client, id).await;
+    let v = wait_state(&client, id, "pending_review").await;
+    assert_eq!(v["machine"], "b");
+    assert!(
+        view(&client, id, true).await["diff"]
+            .to_string()
+            .contains("work.txt")
+    );
+}

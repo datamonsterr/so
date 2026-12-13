@@ -605,6 +605,23 @@ impl Host<'_> {
                 .map_err(|_| not_found())?;
             return encode(&spawn_reply(&row, Vec::new()));
         }
+        // Serialize admission on the target after the replay check, so retrying
+        // an acknowledged spawn does not consume another slot.
+        let _admission = self.mesh.admission.lock().await;
+        let local = super::local::machine_rows(self.state)
+            .await?
+            .into_iter()
+            .find(|r| r.is_self)
+            .ok_or_else(|| failed("machine_unavailable"))?;
+        if !local.enabled
+            || local
+                .runs
+                .unwrap_or(u32::MAX)
+                .saturating_add(local.queued.unwrap_or_default())
+                >= local.cap.unwrap_or_default()
+        {
+            return Err(failed("machine_full"));
+        }
         let origin_name = self
             .mesh
             .members

@@ -595,6 +595,28 @@ impl Members {
         Ok(history)
     }
 
+    pub(super) async fn set_machine(
+        self: &Arc<Self>,
+        name: String,
+        field: super::mesh_log::Field,
+    ) -> Result<(), RpcError> {
+        self.update(move |members, changes| {
+            let mut history = changes.history.clone().ok_or_else(member_required)?;
+            let view = history.replay()?;
+            if !view.members.contains_key(&members.key.public()) {
+                return Err(member_required());
+            }
+            let endpoint_id = view
+                .members
+                .iter()
+                .find_map(|(id, m)| (m.name == name).then_some(*id))
+                .ok_or_else(super::account_move::machine_not_found)?;
+            history.append(&members.key, Body::MachineSet { endpoint_id, field })?;
+            members.install(changes, history)
+        })
+        .await
+    }
+
     pub async fn bootstrap(self: &Arc<Self>, local: Member) -> Result<(), RpcError> {
         self.update(move |members, changes| {
             if changes.history.is_none() && !members.list().is_empty() {

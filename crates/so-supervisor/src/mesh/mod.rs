@@ -13,6 +13,7 @@ mod peer;
 mod remote;
 mod replication;
 mod repo;
+pub(crate) mod routing;
 mod status;
 #[cfg(test)]
 mod tests;
@@ -199,6 +200,8 @@ impl ActiveMesh {
         );
         let (established, established_rx) = mpsc::unbounded_channel();
         let mesh = Arc::new(Mesh {
+            last_pick: Default::default(),
+            admission: Default::default(),
             spawn_gates: Default::default(),
             hello: RwLock::new(Hello {
                 proto,
@@ -368,6 +371,8 @@ struct Mesh {
     endpoint: Endpoint,
     /// One `peer_spawn` (or cancel-by-origin) at a time per (Machine, origin run id).
     spawn_gates: SpawnGates,
+    last_pick: tokio::sync::Mutex<Option<String>>,
+    admission: tokio::sync::Mutex<()>,
     hello: RwLock<Hello>,
     loopback: bool,
     direct_only: bool,
