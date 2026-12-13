@@ -142,6 +142,7 @@ pub fn render_cli_skill() -> String {
     let mut out = String::from(CLI_FRONT_MATTER);
     let _ = writeln!(out, "{MARKER}\n");
     out.push_str(CLI_BODY);
+    out.push_str(PLUGIN_MESH);
     out
 }
 
