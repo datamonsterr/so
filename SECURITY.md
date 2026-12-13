@@ -16,6 +16,6 @@ For details on how SO handles credentials, process isolation, local sockets, and
 
 ## Mesh exposure
 
-Enabling Mesh makes the supervisor reachable over iroh. An Invite grants the other Machine membership. Every member has Operator rights on every other member, including control of runs and the ability to create Invites. Treat an Invite link like a password until it expires.
+Enabling Mesh makes the supervisor reachable over iroh. An Invite grants the other Machine membership. Membership is transitive. Every member has Operator rights on every other member, including control of runs and the ability to create Invites. Joining two Meshes grants those rights to the members of both Meshes. Treat an Invite link like a password until it expires.
 
-`so disconnect` revokes the member’s key immediately on the local Machine and removes the matching membership on the other Machine when reachable. Revocation in US-01 is bilateral. Mesh-wide revocation arrives in US-03.
+`so disconnect` revokes the member’s key immediately on the local Machine. A signed tombstone spreads through the Mesh. Each receiving Machine closes the revoked Machine’s Peer channel and refuses its key. During a partition, a Machine continues to trust its locally known members until it receives the tombstone. An old membership entry cannot undo a newer tombstone.

@@ -15,7 +15,7 @@ use crate::{
 };
 use tokio::io::AsyncReadExt;
 
-async fn machine(
+pub(super) async fn machine(
     root: &Path,
     name: &str,
     proto: u16,
@@ -580,8 +580,8 @@ async fn peer_channel_queued_mutation_behind_disconnect_is_refused() {
     });
 
     gate.wait_entered().await;
-    // A is holding the lifecycle permit while waiting on B's peer_disconnect reply.
-    // Queue both a direct Peer-context lifecycle call and a live Peer RPC behind it.
+    // A committed the tombstone before notifying B. A live RPC is rejected
+    // immediately and a queued Peer-context request is rechecked after the operation.
     let (ptx, _prx) = tokio::sync::mpsc::channel(1);
     let (_pclosed_tx, pclosed_rx) = tokio::sync::watch::channel(false);
     let peer_ctx = ConnCtx::peer(
@@ -603,7 +603,7 @@ async fn peer_channel_queued_mutation_behind_disconnect_is_refused() {
 
     timeout(
         so_testkit::WAIT_TIMEOUT,
-        peer_waiters.wait_for(|count| *count >= 2),
+        peer_waiters.wait_for(|count| *count >= 1),
     )
     .await
     .expect("timed out waiting for queued Peer mutations")
@@ -666,7 +666,7 @@ async fn peer_channel_join_awaits_persistence_beyond_network_timeout() {
     // At this point exchange_invite and add_member already succeeded and dial_peer_as timed out into remove().
     remove_gate.wait_entered().await;
     let member_file = b_state.state().paths.config_dir.join("machines/a.toml");
-    assert!(member_file.is_file());
+    assert!(!member_file.exists());
 
     // Network timeout has fired and cleanup persistence is running: permit stays held and task stays alive.
     assert!(b_state.state().mesh.is_operation_locked());
@@ -801,7 +801,7 @@ async fn join_with_name_is_refused_while_pending_joiner_exists() {
 }
 
 #[tokio::test]
-async fn accept_hello_refuses_promotion_when_local_name_collides_with_pending() {
+async fn accept_hello_resolves_a_name_clash_during_promotion() {
     let root = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     let (_a_state, a) = machine(root.path(), "a", 1, "1.0.0").await;
     let (_b_state, b) = machine(root.path(), "b", 1, "1.0.0").await;
@@ -829,13 +829,13 @@ async fn accept_hello_refuses_promotion_when_local_name_collides_with_pending() 
     a.mesh.hello.write().unwrap().name = "b".into();
     let secret: [u8; 16] =
         serde_json::from_value(decode_ticket(&offer.link)["secret"].clone()).unwrap();
-    let err = b
+    let _conn = b
         .mesh
         .dial_peer_as(&a.mesh.address().await, &b.mesh.hello(), &[&secret])
         .await
-        .unwrap_err();
-    assert_eq!(err.message, "Machine name is already in use");
-    assert!(!a.mesh.members.is_member(b.mesh.endpoint.id()));
+        .unwrap();
+    assert!(a.mesh.members.is_member(b.mesh.endpoint.id()));
+    assert_eq!(b.mesh.hello().name, "b-2");
 }
 
 async fn gated_startup(root: &Path, fail: bool) -> (SupervisorHandle, Arc<TestGate>) {
@@ -858,6 +858,10 @@ async fn gated_startup(root: &Path, fail: bool) -> (SupervisorHandle, Arc<TestGa
     let opts = SupervisorOptions::new(paths, config, sock).with_setup(move |state| {
         default_handlers(state);
         *state.mesh.startup_gate.lock().unwrap() = Some(gate_setup);
+        state
+            .mesh
+            .startup_loopback
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     });
 
     let sup = timeout(Duration::from_secs(2), Supervisor::start(opts))
@@ -1289,10 +1293,10 @@ async fn mesh_startup_rejects_fifo_invites_and_machines_without_blocking() {
 }
 
 #[derive(Clone, Default)]
-struct MeshLog(Arc<Mutex<Vec<u8>>>);
+pub(super) struct MeshLog(pub(super) Arc<Mutex<Vec<u8>>>);
 
 impl MeshLog {
-    fn capture(&self) -> tracing::dispatcher::DefaultGuard {
+    pub(super) fn capture(&self) -> tracing::dispatcher::DefaultGuard {
         let writer = self.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
@@ -1726,9 +1730,11 @@ async fn code_join_successful_exchange_confirms_before_identity_and_has_no_offli
 
     let code = "7-cobalt-otter";
     let b_id = b.mesh.endpoint.id();
+    let b_address = b.mesh.current_address();
     let transcript = Arc::new(Mutex::new(CapturedTranscript::default()));
     let transcript_bg = Arc::clone(&transcript);
     let inviter_bg = inviter.clone();
+    let (joined, join_done) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         // 1. Accept Invite connection and record all raw bytes exchanged.
         let conn = inviter_bg.accept().await.unwrap().await.unwrap();
@@ -1838,14 +1844,34 @@ async fn code_join_successful_exchange_confirms_before_identity_and_has_no_offli
         let mut peer_wire = peer::Wire::accept(&peer_conn).await.unwrap();
         let req: so_core::proto::Request = peer_wire.read(peer::HANDSHAKE_BYTES).await.unwrap();
         assert_eq!(req.method, "peer_hello");
+        let mut history = mesh_log::History::new(inviter_id);
+        for (address, name) in [(inviter_addr, "inviter"), (b_address, "b")] {
+            history
+                .append(
+                    inviter_bg.secret_key(),
+                    mesh_log::Body::Joined {
+                        address,
+                        name: name.into(),
+                        version: "1.0.0".into(),
+                        legacy: false,
+                    },
+                )
+                .unwrap();
+        }
         peer_wire
             .reply(
                 req.id,
-                Ok(json!({ "proto": 1, "so_version": "1.0.0", "endpoint_id": inviter_id, "name": "inviter" })),
+                Ok(json!({ "proto": 1, "so_version": "1.0.0", "endpoint_id": inviter_id, "name": "inviter", "history": history })),
             )
             .await
             .unwrap();
         peer_wire.finish().await;
+        // Keep the Peer channel alive while the joiner validates and commits history.
+        timeout(so_testkit::WAIT_TIMEOUT, join_done)
+            .await
+            .unwrap()
+            .unwrap();
+        peer_conn.close(0u32.into(), b"join completed");
     });
 
     let joined_name = b
@@ -1854,6 +1880,7 @@ async fn code_join_successful_exchange_confirms_before_identity_and_has_no_offli
         .await
         .unwrap();
     assert_eq!(joined_name, "inviter");
+    joined.send(()).unwrap();
     timeout(Duration::from_secs(2), server)
         .await
         .unwrap()

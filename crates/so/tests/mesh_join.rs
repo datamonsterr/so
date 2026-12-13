@@ -6,11 +6,11 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use data_encoding::BASE32_NOPAD;
-use serde_json::Value;
-use so_core::Config;
+use serde_json::{Value, json};
+use so_core::{Config, RunState};
 use so_testkit::{
     MeshHarness, MeshMachine, assert_mesh_secrets_private, assert_mesh_secrets_private_all,
-    mesh_bin, poll_until,
+    insert_mesh_run, mesh_bin, poll_until,
 };
 
 fn cli(machine: &MeshMachine, args: &[&str]) -> Value {
@@ -206,6 +206,16 @@ fn link_membership_and_invite_use_survive_inviter_restart() {
     );
     rejected(c, &replay, "invite_used");
 
+    // A restarted inviter reconnects on its own schedule, and a disconnect notice is only
+    // delivered over a live channel (`remote_removed` says whether it was), so wait for it.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !rows(a)
+        .iter()
+        .any(|row| row["name"] == "b" && row["status"] == "direct")
+    {
+        assert!(Instant::now() < deadline, "A did not reconnect to B");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     // The freshly dialed Peer channel must be usable while B's old channel may look alive.
     let disconnected = cli(a, &["disconnect", "b", "--yes", "--json"]);
     assert_eq!(disconnected["remote_removed"], true);
@@ -695,4 +705,258 @@ async fn code_join_cli_never_prints_secrets_echoed_by_malicious_inviter() {
     assert_mesh_secrets_private_all(&b.paths(), &output.stdout, None, Some(code), &[]);
     let log = std::fs::read(b.log_path()).unwrap();
     assert_mesh_secrets_private_all(&b.paths(), &log, None, Some(code), &[]);
+}
+
+fn join_machine(inviter: &MeshMachine, joiner: &MeshMachine, name: &str) {
+    let offer = cli(inviter, &["invite", "--json"]);
+    cli(
+        joiner,
+        &[
+            "join",
+            offer["link"].as_str().unwrap(),
+            "--name",
+            name,
+            "--json",
+        ],
+    );
+}
+
+async fn wait_for_mesh(machines: &[MeshMachine], names: &[&str], limit: Duration) {
+    tokio::time::timeout(
+        limit,
+        poll_until(
+            Duration::from_millis(50),
+            || async {
+                machines
+                    .iter()
+                    .all(|machine| {
+                        let listed = rows(machine);
+                        listed
+                            .iter()
+                            .map(|row| row["name"].as_str().unwrap())
+                            .eq(names.iter().copied())
+                            && listed.iter().all(|row| row["status"] == "direct")
+                    })
+                    .then_some(())
+            },
+            || format!("Machines did not converge on {names:?}"),
+        ),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn transitive_join_connects_three_and_resolves_duplicate_names() {
+    let mut harness = MeshHarness::new(&mesh_bin(), &["a", "b", "c"]).unwrap();
+    for machine in &mut harness.machines {
+        machine.start().unwrap();
+    }
+    let [a, b, c] = harness.machines.as_slice() else {
+        unreachable!()
+    };
+    join_machine(a, b, "box");
+    join_machine(b, c, "box");
+    wait_for_mesh(
+        &harness.machines,
+        &["a", "box", "box-2"],
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(
+        rows(c)
+            .iter()
+            .any(|row| row["name"] == "box-2" && row["self"] == true)
+    );
+    // A and C learned of each other through B: neither ever ran an Invite with the other.
+    let id_of = |machine: &MeshMachine| {
+        rows(machine)
+            .iter()
+            .find(|row| row["self"] == true)
+            .map(|row| row["endpoint_id"].as_str().unwrap().to_owned())
+            .unwrap()
+    };
+    let invites = |machine: &MeshMachine| {
+        // A Machine that never issued an Invite has no file.
+        std::fs::read_to_string(machine.paths().config_dir.join("mesh/invites.toml"))
+            .unwrap_or_default()
+    };
+    let (a_id, b_id, c_id) = (id_of(a), id_of(b), id_of(c));
+    assert!(invites(a).contains(&b_id), "A invited B");
+    assert!(invites(b).contains(&c_id), "B invited C");
+    assert!(!invites(a).contains(&c_id), "A never invited C");
+    assert!(!invites(c).contains(&a_id), "C never joined through A");
+}
+
+#[tokio::test]
+async fn transitive_merge_catches_up_restarted_member_and_spreads_disconnect() {
+    let mut harness = MeshHarness::new(&mesh_bin(), &["a", "b", "c", "d"]).unwrap();
+    for machine in &mut harness.machines {
+        machine.start().unwrap();
+    }
+    let [a, b, c, d] = harness.machines.as_mut_slice() else {
+        unreachable!()
+    };
+    join_machine(a, b, "b");
+    join_machine(c, d, "d");
+    d.stop();
+    join_machine(b, c, "c");
+    d.start().unwrap();
+    wait_for_mesh(
+        &harness.machines,
+        &["a", "b", "c", "d"],
+        Duration::from_secs(10),
+    )
+    .await;
+    let [a, b, c, d] = harness.machines.as_mut_slice() else {
+        unreachable!()
+    };
+    d.stop();
+    cli(a, &["disconnect", "b", "--yes", "--json"]);
+    d.start().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        poll_until(
+            Duration::from_millis(50),
+            || async {
+                ([&*a, &*c, &*d].iter().all(|machine| {
+                    rows(machine)
+                        .iter()
+                        .map(|row| row["name"].as_str().unwrap())
+                        .eq(["a", "c", "d"])
+                }) && rows(b).len() == 1)
+                    .then_some(())
+            },
+            || "left did not converge".into(),
+        ),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn transitive_status_updates_and_becomes_stale() {
+    let mut harness = MeshHarness::new(&mesh_bin(), &["a", "b", "c"]).unwrap();
+    for machine in &mut harness.machines {
+        machine.start().unwrap();
+    }
+    let [a, b, c] = harness.machines.as_mut_slice() else {
+        unreachable!()
+    };
+    join_machine(a, b, "b");
+    join_machine(b, c, "c");
+    Config::set_in_file(&b.paths(), "limits.global_cap", "17").unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        poll_until(
+            Duration::from_millis(25),
+            || async {
+                rows(a)
+                    .iter()
+                    .any(|row| row["name"] == "b" && row["cap"] == 17)
+                    .then_some(())
+            },
+            || "cap did not propagate".into(),
+        ),
+    )
+    .await
+    .unwrap();
+    b.stop();
+    std::fs::write(
+        a.clock_file(),
+        (chrono::Utc::now().timestamp() + 31).to_string(),
+    )
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        poll_until(
+            Duration::from_millis(25),
+            || async {
+                rows(a)
+                    .iter()
+                    .any(|row| row["name"] == "b" && row["status"] == "stale")
+                    .then_some(())
+            },
+            || "status did not become stale".into(),
+        ),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn transitive_status_shows_a_started_run_within_2s() {
+    let mut harness = MeshHarness::new(&mesh_bin(), &["a", "b"]).unwrap();
+    for machine in &mut harness.machines {
+        machine.start().unwrap();
+    }
+    let [a, b] = harness.machines.as_slice() else {
+        unreachable!()
+    };
+    join_machine(a, b, "b");
+    wait_for_mesh(&harness.machines, &["a", "b"], Duration::from_secs(10)).await;
+    let runs_of_b = || {
+        rows(a)
+            .iter()
+            .find(|row| row["name"] == "b")
+            .map(|row| row["runs"].clone())
+    };
+    // B's first Status sample reaches A a moment after the Mesh forms.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        poll_until(
+            Duration::from_millis(25),
+            || async { (runs_of_b() == Some(json!(0))).then_some(()) },
+            || "B's first Status did not reach A".into(),
+        ),
+    )
+    .await
+    .unwrap();
+    insert_mesh_run(&b.paths(), "run-started", RunState::Running);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        poll_until(
+            Duration::from_millis(25),
+            || async { (runs_of_b() == Some(json!(1))).then_some(()) },
+            || "a started run did not reach A".into(),
+        ),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn transitive_offline_member_lists_a_machine_that_joined_meanwhile() {
+    let mut harness = MeshHarness::new(&mesh_bin(), &["a", "b", "d", "e"]).unwrap();
+    for machine in &mut harness.machines {
+        machine.start().unwrap();
+    }
+    let [a, b, d, e] = harness.machines.as_mut_slice() else {
+        unreachable!()
+    };
+    join_machine(a, b, "b");
+    join_machine(a, d, "d");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        poll_until(
+            Duration::from_millis(50),
+            || async { (rows(d).len() == 3).then_some(()) },
+            || "D never joined".into(),
+        ),
+    )
+    .await
+    .unwrap();
+    d.stop();
+    join_machine(a, e, "e");
+    d.start().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        poll_until(
+            Duration::from_millis(100),
+            || async { rows(d).iter().any(|row| row["name"] == "e").then_some(()) },
+            || "D never listed E".into(),
+        ),
+    )
+    .await
+    .unwrap();
 }

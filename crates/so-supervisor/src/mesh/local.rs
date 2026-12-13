@@ -31,6 +31,9 @@ pub(crate) struct Lifecycle {
     pub(crate) local_waiters: watch::Sender<usize>,
     #[cfg(test)]
     pub(crate) startup_gate: Mutex<Option<Arc<super::TestGate>>>,
+    /// Starts this Machine's Mesh in loopback mode, like the `test-support` env hook.
+    #[cfg(test)]
+    pub(crate) startup_loopback: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Lifecycle {
@@ -46,6 +49,8 @@ impl Default for Lifecycle {
             local_waiters: watch::channel(0).0,
             #[cfg(test)]
             startup_gate: Mutex::default(),
+            #[cfg(test)]
+            startup_loopback: Default::default(),
         }
     }
 }
@@ -322,24 +327,35 @@ async fn machines(state: &Arc<SupervisorState>) -> Result<Value, RpcError> {
         return Ok(json!([]));
     };
     let local = mesh.hello();
-    let runs = state.db(|store| store.count_active_runs()).await?;
+    // A failed sample must not hide the listing: fall back to the last published one.
+    let local_status = match mesh.sample_status(state).await {
+        Ok(status) => Some(status),
+        Err(_) => mesh.status.borrow().clone(),
+    };
+    let now = mesh.status_now().await;
+    let stale_after = super::status::STALE_AFTER.as_secs() as i64;
     let mut rows = vec![MachineRow {
         name: local.name,
         endpoint_id: local.endpoint_id.to_string(),
         is_self: true,
         status: "direct".into(),
-        runs: Some(u32::try_from(runs).unwrap_or(u32::MAX)),
-        cap: Some(state.config.limits.global_cap),
+        runs: local_status.as_ref().map(|status| status.runs_active),
+        cap: local_status.as_ref().map(|status| status.cap),
         held_accounts: None,
         so_version: local.so_version,
         status_age_s: Some(0),
     }];
     rows.extend(mesh.members.list().into_iter().map(|(member, conn)| {
+        let remote = mesh.members.status(member.address.endpoint_id);
+        let age = remote
+            .as_ref()
+            .map(|(_, received_at)| now.saturating_sub(*received_at).max(0));
         MachineRow {
             name: member.name,
             endpoint_id: member.address.endpoint_id.to_string(),
             is_self: false,
             status: match conn {
+                _ if age.is_some_and(|age| age >= stale_after) => "stale",
                 Some(conn)
                     if conn
                         .paths()
@@ -352,11 +368,11 @@ async fn machines(state: &Arc<SupervisorState>) -> Result<Value, RpcError> {
                 None => "unreachable",
             }
             .into(),
-            runs: None,
-            cap: None,
+            runs: remote.as_ref().map(|(status, _)| status.runs_active),
+            cap: remote.as_ref().map(|(status, _)| status.cap),
             held_accounts: None,
-            so_version: member.version,
-            status_age_s: None,
+            so_version: remote.map_or(member.version, |(status, _)| status.so_version),
+            status_age_s: age.map(|age| age as u64),
         }
     }));
     rows.sort_by(|a, b| a.name.cmp(&b.name));
@@ -369,13 +385,16 @@ impl Mesh {
     pub(super) async fn disconnect_self(&self, state: &SupervisorState) -> Result<bool, RpcError> {
         self.members.stop_pairing().await?;
         self.refresh_discovery().await;
+        let listed = self.members.list();
+        let mut remote_removed = listed.iter().all(|(_, conn)| conn.is_some());
+        let history = self.members.leave(self.endpoint.id()).await?.map(Arc::new);
         let mut conns = Vec::new();
-        let mut remote_removed = true;
-        for (member, _) in self.members.list() {
-            if let Some(conn) = self.members.remove(member.address.endpoint_id).await? {
+        for (member, conn) in listed {
+            if history.is_none() {
+                self.members.remove(member.address.endpoint_id).await?;
+            }
+            if let Some(conn) = conn {
                 conns.push(conn);
-            } else {
-                remote_removed = false;
             }
         }
         let paths = state.paths.clone();
@@ -404,7 +423,15 @@ impl Mesh {
         let mut notify = JoinSet::new();
         for conn in &conns {
             let conn = conn.clone();
-            notify.spawn(async move { super::peer::notify_disconnect(&conn).await });
+            let history = history.clone();
+            notify.spawn(async move {
+                if let Some(history) = history {
+                    super::replication::notify_leave(&conn, &history).await
+                } else {
+                    conn.close(1u32.into(), b"Machine disconnected");
+                    false
+                }
+            });
         }
         let notify_all = async {
             while let Some(res) = notify.join_next().await {

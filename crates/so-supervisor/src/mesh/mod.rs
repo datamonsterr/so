@@ -1,16 +1,21 @@
-//! Machine identity, bilateral membership and the Mesh transport (SPEC 22).
+//! Machine identity, signed membership and the Mesh transport (SPEC 22).
 
 mod discovery;
 mod identity;
 mod invite;
 mod local;
 mod members;
+mod mesh_log;
 mod peer;
+mod replication;
+mod status;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transitive_tests;
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(any(test, feature = "test-support"))]
 use std::path::PathBuf;
 #[cfg(test)]
@@ -50,6 +55,8 @@ const SO_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_HANDSHAKES: usize = 32;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const DISCOVERY_REFRESH: Duration = Duration::from_secs(30);
+/// Peer dials in flight at once, so a large Mesh cannot open every channel together.
+const MAX_CONCURRENT_DIALS: usize = 8;
 
 type MdnsEvents = Option<discovery::MdnsReceiver>;
 
@@ -64,6 +71,12 @@ impl ActiveMesh {
         let loopback = so_core::env::get("MESH_LOOPBACK").as_deref() == Some("1");
         #[cfg(not(any(test, feature = "test-support")))]
         let loopback = false;
+        #[cfg(test)]
+        let loopback = loopback
+            || state
+                .mesh
+                .startup_loopback
+                .load(std::sync::atomic::Ordering::Relaxed);
         Self::start_with(state, config, loopback, PROTO, SO_VERSION).await
     }
 
@@ -108,11 +121,18 @@ impl ActiveMesh {
             .then(|| so_core::env::get("MESH_TEST_DISCOVERY"))
             .flatten()
             .map(PathBuf::from);
+        let store = state.store.clone();
         let (key, name, members) = tokio::task::spawn_blocking(move || {
             let key = identity::load_key(&paths.config_dir)?;
             let seal_key = identity::invite_seal_key(&key);
             let name = identity::machine_name(name);
-            let members = Arc::new(Members::load(&paths.config_dir, clock_file, seal_key)?);
+            let members = Arc::new(Members::load(
+                &paths.config_dir,
+                clock_file,
+                seal_key,
+                key.clone(),
+                store,
+            )?);
             Ok::<_, io::Error>((key, name, members))
         })
         .await
@@ -188,6 +208,16 @@ impl ActiveMesh {
             discovery_refresh: tokio::sync::Mutex::new(()),
             code_attempts: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             established,
+            status: watch::channel(None).0,
+            status_interval: RwLock::new(initial_status_interval(loopback)),
+            cap_cache: Arc::default(),
+            dials: Semaphore::new(MAX_CONCURRENT_DIALS),
+            #[cfg(test)]
+            cap_loads: Arc::default(),
+            #[cfg(test)]
+            dials_active: Default::default(),
+            #[cfg(test)]
+            dials_peak: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             peer_gate: loopback
                 .then(|| so_core::env::get("MESH_TEST_PEER_GATE"))
@@ -198,16 +228,31 @@ impl ActiveMesh {
             #[cfg(test)]
             disconnect_gate: Mutex::default(),
             #[cfg(test)]
+            silent_pings: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
             handshake_timeout: RwLock::new(HANDSHAKE_TIMEOUT),
             #[cfg(test)]
             dial_timeout: RwLock::new(HANDSHAKE_TIMEOUT),
             #[cfg(test)]
             discovery_timeout: RwLock::new(CODE_DISCOVERY_TIMEOUT),
         });
+        mesh.members
+            .bootstrap(mesh.local_member())
+            .await
+            .map_err(|err| io::Error::other(err.message))?;
         mesh.refresh_discovery().await;
         let task = spawn_mesh_task(&mesh, state, established_rx, mdns_events);
         Ok(Self { mesh, task })
     }
+}
+
+fn initial_status_interval(loopback: bool) -> Duration {
+    #[cfg(any(test, feature = "test-support"))]
+    if loopback && so_core::env::get("MESH_TEST_FAST_STATUS").as_deref() == Some("1") {
+        return Duration::from_millis(250);
+    }
+    let _ = loopback;
+    status::DEFAULT_INTERVAL
 }
 
 fn spawn_mesh_task(
@@ -232,8 +277,13 @@ impl Drop for ActiveMesh {
     }
 }
 
-#[derive(Debug)]
 struct MemberGate(Arc<Members>);
+
+impl std::fmt::Debug for MemberGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemberGate").finish_non_exhaustive()
+    }
+}
 
 impl EndpointHooks for MemberGate {
     async fn after_handshake(&self, conn: &Connection) -> AfterHandshakeOutcome {
@@ -303,12 +353,25 @@ struct Mesh {
     discovery_refresh: tokio::sync::Mutex<()>,
     code_attempts: [tokio::sync::Mutex<()>; 10],
     established: mpsc::UnboundedSender<Connection>,
+    status: watch::Sender<Option<status::Status>>,
+    status_interval: RwLock<Duration>,
+    cap_cache: status::CapCache,
+    dials: Semaphore,
+    #[cfg(test)]
+    cap_loads: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    dials_active: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    dials_peak: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
     peer_gate: Option<PathBuf>,
     #[cfg(test)]
     peer_hello_gate: Mutex<Option<Arc<TestGate>>>,
     #[cfg(test)]
     disconnect_gate: Mutex<Option<Arc<TestGate>>>,
+    /// Test hook: a Machine that does not answer pings, like one whose process is gone.
+    #[cfg(test)]
+    silent_pings: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     handshake_timeout: RwLock<Duration>,
     #[cfg(test)]
@@ -411,7 +474,22 @@ impl Mesh {
     }
 
     fn hello(&self) -> Hello {
-        self.hello.read().unwrap_or_else(|e| e.into_inner()).clone()
+        let mut hello = self.hello.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(name) = self.members.local_name() {
+            hello.name = name;
+        }
+        hello
+    }
+
+    fn local_member(&self) -> members::Member {
+        let local = self.hello();
+        members::Member {
+            name: local.name,
+            address: self.current_address(),
+            version: local.so_version,
+            dial: false,
+            accepted_invite: None,
+        }
     }
 
     async fn address(&self) -> Address {
@@ -435,12 +513,25 @@ impl Mesh {
         }
     }
 
+    /// Dials a member once a dial slot is free.
+    async fn dial_bounded(&self, address: &Address) -> Result<Connection, RpcError> {
+        let _permit = self.dials.acquire().await.map_err(|_| unreachable())?;
+        #[cfg(test)]
+        let _in_flight = {
+            use std::sync::atomic::Ordering;
+            let now = self.dials_active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.dials_peak.fetch_max(now, Ordering::SeqCst);
+            DialCount(&self.dials_active)
+        };
+        self.dial_peer(address).await
+    }
+
     fn dial_address(&self, address: &Address) -> EndpointAddr {
         let addrs = address
             .direct_addrs
             .iter()
             .copied()
-            .filter(|addr| !self.loopback || addr.ip().is_loopback())
+            .filter(|addr| dialable(addr.ip(), self.loopback))
             .map(TransportAddr::Ip);
         let mut addr = EndpointAddr::new(address.endpoint_id).with_addrs(addrs);
         if !self.direct_only
@@ -465,6 +556,24 @@ impl Mesh {
         let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
         let invites = Arc::new(Semaphore::new(16));
         let sweeping = Arc::new(AtomicBool::new(false));
+        let mesh = Arc::clone(&self);
+        let sample_state = Weak::clone(&state);
+        tasks.spawn(async move {
+            let mut tick = interval(Duration::from_millis(250));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if mesh.members.list().is_empty() {
+                    continue;
+                }
+                let Some(state) = sample_state.upgrade() else {
+                    break;
+                };
+                if let Ok(sample) = mesh.sample_status(&state).await {
+                    mesh.publish_status(sample);
+                }
+            }
+        });
         loop {
             tokio::select! {
                 _ = shutdown.wait_for(|stop| *stop) => break,
@@ -532,7 +641,7 @@ impl Mesh {
                         let mesh = Arc::clone(&self);
                         let state = Weak::clone(&state);
                         tasks.spawn(async move {
-                            let result = mesh.dial_peer(&address).await;
+                            let result = mesh.dial_bounded(&address).await;
                             mesh.members.finish_dial(address.endpoint_id);
                             if let Ok(conn) = result {
                                 mesh.serve_peer(conn, state).await;
@@ -546,6 +655,23 @@ impl Mesh {
         tasks.abort_all();
         self.discovery.clear();
         self.endpoint.close().await;
+    }
+}
+
+/// Whether a member-supplied address may be dialled. Members are authenticated but not
+/// trusted to point this Machine at arbitrary local services.
+fn dialable(ip: IpAddr, loopback: bool) -> bool {
+    // `::ffff:127.0.0.1` is the loopback address in disguise.
+    let ip = ip.to_canonical();
+    if loopback {
+        return ip.is_loopback();
+    }
+    if ip.is_unspecified() || ip.is_multicast() || ip.is_loopback() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(ip) => !ip.is_link_local() && !ip.is_broadcast(),
+        IpAddr::V6(ip) => !ip.is_unicast_link_local(),
     }
 }
 
@@ -563,4 +689,14 @@ fn unreachable() -> RpcError {
 
 fn member_required() -> RpcError {
     RpcError::new(INVALID_REQUEST, "membership required")
+}
+
+#[cfg(test)]
+struct DialCount<'a>(&'a std::sync::atomic::AtomicUsize);
+
+#[cfg(test)]
+impl Drop for DialCount<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
