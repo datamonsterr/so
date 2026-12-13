@@ -839,6 +839,15 @@ async fn levels_config_and_worktrees() {
     assert_eq!(names, ["low", "mid", "high"], "the default levels: {v}");
     assert_eq!(v["levels"][0]["tier"], "fast");
 
+    let (s, v) = post(
+        &f.app,
+        "/api/v1/accounts",
+        Some(json!({"harness": "codex", "name": "codex-acc1"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    std::fs::write(f.path("home/.codex-acc1/auth.json"), "{}").unwrap();
+
     let body = json!({
         "levels": [
             {"name": "easy", "min": 0, "max": 49, "models": ["codex/gpt-6.1-sol/low", "opencode/opencode/muse-spark-1.3"]},
@@ -851,14 +860,27 @@ async fn levels_config_and_worktrees() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["levels"], body["levels"]);
     assert_eq!(v["routing_instruction"], "be cheap");
-    assert_eq!(v["restart_required"], true);
+    assert_eq!(v["restart_required"], false);
     let text = std::fs::read_to_string(&config_toml).unwrap();
     assert!(
         text.contains(r#"models = ["codex/gpt-6.1-sol/low", "opencode/opencode/muse-spark-1.3"]"#),
         "{text}"
     );
-    let (_, v) = get(&f.app, "/api/v1/levels").await;
+    let (s, v) = get(&f.app, "/api/v1/levels").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["levels"], body["levels"]);
+    assert_eq!(v["routing_instruction"], body["routing_instruction"]);
+    assert_eq!(v["restart_required"], false);
+
+    let (s, v) = post(
+        &f.app,
+        "/api/v1/route",
+        Some(json!({"prompt": "Fix a typo"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["level"], "easy");
+    assert_eq!(v["choice_id"], body["levels"][0]["models"][0]);
 
     let before = std::fs::read_to_string(&config_toml).unwrap();
     let overlap = json!({
@@ -920,6 +942,14 @@ async fn levels_config_and_worktrees() {
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["config"]["limits"]["global_cap"], 4);
+    assert_eq!(v["restart_required"], true);
+    let (s, v) = send_json(&f.app, "PUT", "/api/v1/levels", body.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["restart_required"], true);
+    let (s, v) = get(&f.app, "/api/v1/levels").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["levels"], body["levels"]);
+    assert_eq!(v["restart_required"], true);
     let (s, _) = send_json(
         &f.app,
         "PATCH",
