@@ -3098,3 +3098,14 @@ async fn get_run_carries_level_when_route_present_and_omits_when_absent() {
         .unwrap();
     assert_eq!(dash_run["level"], "high");
 }
+
+#[tokio::test]
+async fn mesh_listing_without_members_is_public_metadata_only() {
+    let fixture = fx().await;
+    let (status, body) = get(&fixture.app, "/api/v1/machines").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["machines"], json!([]));
+    assert!(body["strategy"].is_string());
+    assert!(body["relay"].is_string());
+    assert_eq!(body.as_object().unwrap().len(), 3);
+}

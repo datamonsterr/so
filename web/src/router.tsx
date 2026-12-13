@@ -35,6 +35,7 @@ export const routes: RouteObject[] = [
       page('sessions/:sessionId', timeline, 'TimelinePage'),
       page('sessions/:sessionId/runs/:runId', timeline, 'TimelinePage'),
       page('accounts', () => import('@/features/accounts/AccountsPage'), 'AccountsPage'),
+      page('machines', () => import('@/features/machines/MachinesPage'), 'MachinesPage'),
       page('routing', () => import('@/features/routing/RoutingPage'), 'RoutingPage'),
       page('agents', () => import('@/features/agents/AgentsPage'), 'AgentsPage'),
       page('agents/:name', () => import('@/features/agents/AgentEditor'), 'AgentEditor'),

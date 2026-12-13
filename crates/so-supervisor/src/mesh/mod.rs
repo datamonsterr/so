@@ -6,6 +6,7 @@ mod discovery;
 mod identity;
 mod invite;
 mod local;
+pub use local::{operator_invite, operator_machines};
 mod members;
 mod mesh_log;
 pub(crate) mod origin;

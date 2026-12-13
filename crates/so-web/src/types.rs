@@ -24,6 +24,8 @@ pub struct Page<T> {
 /// adding it to `RunView`; the only route to a join command is `POST /runs/:id/join`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RunViewPublic {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
     pub run_id: String,
     pub session_id: String,
     pub state: RunState,
@@ -98,10 +100,10 @@ impl From<RunView> for RunViewPublic {
             created_at,
             finished_at,
             messages,
-            // The web UI shows Machines with US-09.
-            machine: _,
+            machine,
         } = v;
         Self {
+            machine,
             run_id,
             session_id,
             state,

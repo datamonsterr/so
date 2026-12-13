@@ -695,3 +695,14 @@ pub(super) async fn enable(paths: &Paths, name: Option<String>) -> Result<(), Rp
     .await
     .map_err(|_| unavailable("could not save Mesh config"))?
 }
+
+/// For authenticated local operator surfaces. No membership is created by reading status.
+pub async fn operator_machines(state: &Arc<SupervisorState>) -> Result<Vec<MachineRow>, RpcError> {
+    state.mesh.wait_startup().await;
+    machine_rows(state).await
+}
+
+/// Create a single-use invite from a local operator surface.
+pub async fn operator_invite(state: &Arc<SupervisorState>) -> Result<Value, RpcError> {
+    local_call(state, None, METHOD_MESH_INVITE, &Value::Null, None).await
+}

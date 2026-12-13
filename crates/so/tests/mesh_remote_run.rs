@@ -54,7 +54,8 @@ fn cli(machine: &MeshMachine, args: &[&str]) -> Value {
         .unwrap();
     assert!(
         output.status.success(),
-        "{args:?}: {}",
+        "{} failed: {}",
+        args.first().copied().unwrap_or("so"),
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).unwrap_or(Value::Null)

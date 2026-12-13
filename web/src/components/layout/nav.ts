@@ -1,4 +1,4 @@
-import { Activity, Bot, FolderTree, GitBranch, KeyRound, LayoutDashboard, Route, Settings, type LucideIcon } from 'lucide-react'
+import { Activity, Bot, Monitor, FolderTree, GitBranch, KeyRound, LayoutDashboard, Route, Settings, type LucideIcon } from 'lucide-react'
 
 export interface NavItem {
   to: string
@@ -12,6 +12,7 @@ export const NAV_ITEMS: NavItem[] = [
   { to: '/sessions', label: 'Sessions', icon: Activity },
   { to: '/runs', label: 'Runs', icon: FolderTree },
   { to: '/accounts', label: 'Accounts', icon: KeyRound },
+  { to: '/machines', label: 'Machines', icon: Monitor },
   { to: '/routing', label: 'Levels', icon: Route },
   { to: '/agents', label: 'Agents', icon: Bot },
   { to: '/workflows', label: 'Workflows', icon: GitBranch },

@@ -779,6 +779,7 @@ export interface RunViewPublic {
   finished_at?: string | null;
   harness?: Harness | null;
   level?: string | null;
+  machine?: string | null;
   /** Messages to and from the run, oldest first; bodies are redacted. */
   messages?: MessageView[];
   model?: string | null;
