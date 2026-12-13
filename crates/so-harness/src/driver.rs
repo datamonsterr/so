@@ -330,12 +330,37 @@ pub enum HarnessEvent {
     AssistantMessage {
         text: String,
     },
+    /// Full assistant text reconciliation for an incremental item.
+    AssistantMessageReconciled {
+        turn_id: Option<String>,
+        item_id: String,
+        text: String,
+    },
+    /// Incremental assistant text. `turn_id` and `item_id` remain stable through the turn.
+    AssistantDelta {
+        turn_id: Option<String>,
+        item_id: String,
+        text: String,
+    },
     ToolCallStarted {
         name: String,
+    },
+    ToolCallDelta {
+        turn_id: Option<String>,
+        item_id: String,
+        name: String,
+        content: serde_json::Value,
     },
     ToolCallFinished {
         name: String,
         ok: bool,
+    },
+    ToolCallFinishedIdentified {
+        turn_id: Option<String>,
+        item_id: String,
+        name: String,
+        ok: bool,
+        result: Option<serde_json::Value>,
     },
     /// Input tokens include cache reads and writes.
     Usage {

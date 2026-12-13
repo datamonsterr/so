@@ -48,6 +48,42 @@ fn script(steps: &[Value]) -> String {
     steps.iter().map(|s| format!("{s}\n")).collect()
 }
 
+#[test]
+fn claude_launch_enables_partial_stream_events() {
+    let spec = LaunchSpec {
+        run_id: "r".into(),
+        run_dir: PathBuf::from("/tmp/run"),
+        cwd: PathBuf::from("/tmp"),
+        account: AccountFile::new("a", Harness::Claude, "~/.claude", "claude").unwrap(),
+        launch: Launch {
+            pass_env: vec![],
+            program: PathBuf::from("claude"),
+            vars: vec![],
+            argv_prefix: vec![],
+            extra_args: vec![],
+        },
+        model: None,
+        effort: None,
+        resume: None,
+        fork: false,
+        prompt: "x".into(),
+        system_addendum: String::new(),
+        output_schema: None,
+        max_turns: None,
+        mcp: McpServerSpec {
+            command: "so".into(),
+            args: vec![],
+            env: Default::default(),
+        },
+        agent: Default::default(),
+    };
+    assert!(
+        so_harness::claude::build_args(&spec, "sid")
+            .iter()
+            .any(|arg| arg == "--include-partial-messages")
+    );
+}
+
 struct Rig {
     dir: tempfile::TempDir,
 }
