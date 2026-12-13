@@ -121,17 +121,63 @@ impl std::fmt::Debug for Request {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+/// Returns whether `target` has the syntax of a Mesh Invite code (`<digit>-<word>-<word>`).
+pub fn is_invite_code(target: &str) -> bool {
+    let mut segments = target.split('-');
+    let (Some(digit), Some(first), Some(second), None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return false;
+    };
+    matches!(digit.as_bytes(), [b'0'..=b'9'])
+        && [first, second].iter().all(|word| {
+            !word.is_empty() && word.len() <= 32 && word.bytes().all(|b| b.is_ascii_lowercase())
+        })
+}
+
+/// Returns whether `target` is a Mesh Invite link or code.
+pub fn is_mesh_invite_target(target: &str) -> bool {
+    target.starts_with("so://") || is_invite_code(target)
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeshJoinParams {
-    pub link: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+impl std::fmt::Debug for MeshJoinParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MeshJoinParams")
+            .field("link", &self.link.as_ref().map(|_| "[REDACTED]"))
+            .field("code", &self.code.as_ref().map(|_| "[REDACTED]"))
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeshInviteResult {
     pub link: String,
     pub code: String,
     pub expires: i64,
+}
+
+impl std::fmt::Debug for MeshInviteResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MeshInviteResult")
+            .field("link", &"[REDACTED]")
+            .field("code", &"[REDACTED]")
+            .field("expires", &self.expires)
+            .finish()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -208,13 +254,13 @@ impl std::fmt::Debug for Response {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut debug = f.debug_struct("Response");
         debug.field("jsonrpc", &self.jsonrpc).field("id", &self.id);
-        if self
-            .result
-            .as_ref()
-            .and_then(|result| result.get("link"))
-            .and_then(Value::as_str)
-            .is_some_and(|link| link.starts_with("so://join/"))
-        {
+        if self.result.as_ref().is_some_and(|result| {
+            result
+                .get("link")
+                .and_then(Value::as_str)
+                .is_some_and(|link| link.starts_with("so://join/"))
+                || result.get("code").and_then(Value::as_str).is_some()
+        }) {
             debug.field("result", &"[REDACTED]");
         } else {
             debug.field("result", &self.result);
@@ -1464,5 +1510,46 @@ mod tests {
             serde_json::from_str::<SubscriptionLagged>(&s).unwrap(),
             lagged
         );
+    }
+
+    #[test]
+    fn mesh_invite_and_join_debug_redacts_secrets() {
+        let invite = MeshInviteResult {
+            link: "so://join/SECRET_TICKET".into(),
+            code: "7-cobalt-otter".into(),
+            expires: 123,
+        };
+        let invite_dbg = format!("{invite:?}");
+        assert!(!invite_dbg.contains("SECRET_TICKET"));
+        assert!(!invite_dbg.contains("7-cobalt-otter"));
+        assert!(invite_dbg.contains("[REDACTED]"));
+
+        let join = MeshJoinParams {
+            link: None,
+            code: Some("7-cobalt-otter".into()),
+            name: Some("b".into()),
+        };
+        let join_dbg = format!("{join:?}");
+        assert!(!join_dbg.contains("7-cobalt-otter"));
+        assert!(join_dbg.contains("[REDACTED]"));
+
+        let resp = Response::ok(Value::from(1), &invite).unwrap();
+        let resp_dbg = format!("{resp:?}");
+        assert!(!resp_dbg.contains("SECRET_TICKET"));
+        assert!(!resp_dbg.contains("7-cobalt-otter"));
+
+        let code_only_resp = Response::ok(
+            Value::from(1),
+            serde_json::json!({"code": "7-cobalt-otter"}),
+        )
+        .unwrap();
+        assert!(!format!("{code_only_resp:?}").contains("7-cobalt-otter"));
+
+        assert!(is_invite_code("7-cobalt-otter"));
+        assert!(!is_invite_code("12-cobalt-otter"));
+        assert!(!is_invite_code("7-Cobalt-otter"));
+        assert!(!is_invite_code("0196abcd-1234-7000"));
+        assert!(is_mesh_invite_target("7-cobalt-otter"));
+        assert!(is_mesh_invite_target("so://join/abc"));
     }
 }

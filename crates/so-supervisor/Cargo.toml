@@ -41,8 +41,14 @@ jsonschema = { version = "0.63", default-features = false }
 [target.'cfg(target_os = "linux")'.dependencies]
 bip39 = { version = "3", default-features = false }
 data-encoding = "2"
+futures-util = { version = "0.3", default-features = false }
+hkdf = "0.12"
+hmac = "0.12"
 iroh = { version = "1.7", default-features = false, features = ["tls-aws-lc-rs"] }
 iroh-mdns-address-lookup = "0.6"
+sha2-0-10 = { package = "sha2", version = "0.10" }
+spake2 = { version = "0.5.0-pre.0", features = ["std", "getrandom"] }
+swarm-discovery = "0.6"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "fs", "process"] }

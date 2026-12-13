@@ -1,5 +1,6 @@
 //! Machine identity, bilateral membership and the Mesh transport (SPEC 22).
 
+mod discovery;
 mod identity;
 mod invite;
 mod local;
@@ -21,20 +22,25 @@ use std::time::Duration;
 use iroh::endpoint::{
     AfterHandshakeOutcome, Connection, EndpointHooks, QuicTransportConfig, presets,
 };
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, TransportAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, TransportAddr, Watcher};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use serde::{Deserialize, Serialize};
 use so_core::Config;
 use so_core::proto::{INVALID_PARAMS, INVALID_REQUEST, RpcError, UNAVAILABLE};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{interval, timeout};
+use tokio::time::{Instant, interval, timeout};
 
 use crate::SupervisorState;
 
+use discovery::LanDiscovery;
+#[cfg(test)]
+use discovery::MemoryLan;
 use identity::private_dir;
 pub(crate) use local::{Lifecycle, handle_local, start_background};
 
+#[cfg(test)]
+use self::invite::CODE_DISCOVERY_TIMEOUT;
 use self::invite::{INVITE_ALPN, Ticket};
 use self::members::Members;
 use self::peer::{Hello, PEER_ALPN};
@@ -43,6 +49,9 @@ const PROTO: u16 = 1;
 const SO_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_HANDSHAKES: usize = 32;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const DISCOVERY_REFRESH: Duration = Duration::from_secs(30);
+
+type MdnsEvents = Option<discovery::MdnsReceiver>;
 
 pub(crate) struct ActiveMesh {
     mesh: Arc<Mesh>,
@@ -65,6 +74,26 @@ impl ActiveMesh {
         proto: u16,
         version: &str,
     ) -> io::Result<Self> {
+        Self::start_with_lan(
+            state,
+            config,
+            loopback,
+            proto,
+            version,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    async fn start_with_lan(
+        state: &Arc<SupervisorState>,
+        config: &Config,
+        loopback: bool,
+        proto: u16,
+        version: &str,
+        #[cfg(test)] memory_lan: Option<Arc<MemoryLan>>,
+    ) -> io::Result<Self> {
         let paths = state.paths.clone();
         let name = config.machine.name.clone();
         #[cfg(any(test, feature = "test-support"))]
@@ -74,10 +103,16 @@ impl ActiveMesh {
             .map(PathBuf::from);
         #[cfg(not(any(test, feature = "test-support")))]
         let clock_file = None;
+        #[cfg(any(test, feature = "test-support"))]
+        let discovery_dir = loopback
+            .then(|| so_core::env::get("MESH_TEST_DISCOVERY"))
+            .flatten()
+            .map(PathBuf::from);
         let (key, name, members) = tokio::task::spawn_blocking(move || {
             let key = identity::load_key(&paths.config_dir)?;
+            let seal_key = identity::invite_seal_key(&key);
             let name = identity::machine_name(name);
-            let members = Arc::new(Members::load(&paths.config_dir, clock_file)?);
+            let members = Arc::new(Members::load(&paths.config_dir, clock_file, seal_key)?);
             Ok::<_, io::Error>((key, name, members))
         })
         .await
@@ -122,6 +157,21 @@ impl ActiveMesh {
             .bind()
             .await
             .map_err(io::Error::other)?;
+        // Invite discovery stays independent of Peer resolution and relay publication.
+        let (invite_mdns, mdns_events) = if loopback {
+            (None, None)
+        } else {
+            let (mdns, events) = discovery::start_mdns(endpoint.id())?;
+            (Some(mdns), Some(events))
+        };
+        let discovery = LanDiscovery::new(
+            endpoint.id(),
+            invite_mdns,
+            #[cfg(any(test, feature = "test-support"))]
+            discovery_dir,
+            #[cfg(test)]
+            memory_lan,
+        );
         let (established, established_rx) = mpsc::unbounded_channel();
         let mesh = Arc::new(Mesh {
             hello: RwLock::new(Hello {
@@ -134,6 +184,9 @@ impl ActiveMesh {
             loopback,
             direct_only,
             members,
+            discovery,
+            discovery_refresh: tokio::sync::Mutex::new(()),
+            code_attempts: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             established,
             #[cfg(any(test, feature = "test-support"))]
             peer_gate: loopback
@@ -148,8 +201,11 @@ impl ActiveMesh {
             handshake_timeout: RwLock::new(HANDSHAKE_TIMEOUT),
             #[cfg(test)]
             dial_timeout: RwLock::new(HANDSHAKE_TIMEOUT),
+            #[cfg(test)]
+            discovery_timeout: RwLock::new(CODE_DISCOVERY_TIMEOUT),
         });
-        let task = spawn_mesh_task(&mesh, state, established_rx);
+        mesh.refresh_discovery().await;
+        let task = spawn_mesh_task(&mesh, state, established_rx, mdns_events);
         Ok(Self { mesh, task })
     }
 }
@@ -158,10 +214,16 @@ fn spawn_mesh_task(
     mesh: &Arc<Mesh>,
     state: &Arc<SupervisorState>,
     established: mpsc::UnboundedReceiver<Connection>,
+    mdns_events: MdnsEvents,
 ) -> JoinHandle<()> {
     // Peer dispatch can start a Mesh through an Operator RPC. Spawn at a synchronous
     // boundary so the two async futures do not have recursive Send bounds.
-    tokio::spawn(Arc::clone(mesh).run(Arc::downgrade(state), state.shutdown_signal(), established))
+    tokio::spawn(Arc::clone(mesh).run(
+        Arc::downgrade(state),
+        state.shutdown_signal(),
+        established,
+        mdns_events,
+    ))
 }
 
 impl Drop for ActiveMesh {
@@ -237,6 +299,9 @@ struct Mesh {
     loopback: bool,
     direct_only: bool,
     members: Arc<Members>,
+    discovery: LanDiscovery,
+    discovery_refresh: tokio::sync::Mutex<()>,
+    code_attempts: [tokio::sync::Mutex<()>; 10],
     established: mpsc::UnboundedSender<Connection>,
     #[cfg(any(test, feature = "test-support"))]
     peer_gate: Option<PathBuf>,
@@ -248,6 +313,14 @@ struct Mesh {
     handshake_timeout: RwLock<Duration>,
     #[cfg(test)]
     dial_timeout: RwLock<Duration>,
+    #[cfg(test)]
+    discovery_timeout: RwLock<Duration>,
+}
+
+impl Drop for Mesh {
+    fn drop(&mut self) {
+        self.discovery.clear();
+    }
 }
 
 impl Mesh {
@@ -274,6 +347,32 @@ impl Mesh {
         {
             HANDSHAKE_TIMEOUT
         }
+    }
+
+    fn discovery_timeout(&self) -> Duration {
+        #[cfg(test)]
+        {
+            *self
+                .discovery_timeout
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+        }
+        #[cfg(not(test))]
+        {
+            invite::CODE_DISCOVERY_TIMEOUT
+        }
+    }
+
+    async fn refresh_discovery(&self) {
+        let _refresh = self.discovery_refresh.lock().await;
+        let digits = if self.members.is_pairing() {
+            self.members.advertised_digits().await
+        } else {
+            Default::default()
+        };
+        self.discovery
+            .advertise(&self.current_address(), &digits)
+            .await;
     }
 
     async fn wait_peer_gate(&self) -> Result<(), RpcError> {
@@ -320,6 +419,10 @@ impl Mesh {
             // A ticket already carries the relay so the joiner can dial before DNS propagates.
             let _ = timeout(Duration::from_secs(4), self.endpoint.online()).await;
         }
+        self.current_address()
+    }
+
+    fn current_address(&self) -> Address {
         let addr = self.endpoint.addr();
         Address {
             endpoint_id: addr.id,
@@ -353,8 +456,11 @@ impl Mesh {
         state: Weak<SupervisorState>,
         mut shutdown: watch::Receiver<bool>,
         mut established: mpsc::UnboundedReceiver<Connection>,
+        mut mdns_events: MdnsEvents,
     ) {
         let mut tick = interval(Duration::from_millis(250));
+        let mut local_addresses = self.endpoint.watch_addr();
+        let mut refresh_at = Instant::now() + DISCOVERY_REFRESH;
         let mut tasks = JoinSet::new();
         let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
         let invites = Arc::new(Semaphore::new(16));
@@ -362,6 +468,17 @@ impl Mesh {
         loop {
             tokio::select! {
                 _ = shutdown.wait_for(|stop| *stop) => break,
+                Ok(_) = local_addresses.updated(), if !self.loopback => {
+                    refresh_at = Instant::now();
+                }
+                Some(event) = async {
+                    match &mut mdns_events {
+                        Some(events) => events.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.discovery.apply_mdns_event(event);
+                }
                 incoming = self.endpoint.accept() => {
                     let Some(incoming) = incoming else { break };
                     let Ok(handshake) = Arc::clone(&handshakes).try_acquire_owned() else {
@@ -397,11 +514,17 @@ impl Mesh {
                     });
                 }
                 _ = tick.tick() => {
-                    if self.members.has_pending() && !sweeping.swap(true, Ordering::AcqRel) {
-                        let members = Arc::clone(&self.members);
+                    let pending = self.members.has_pending();
+                    let now = Instant::now();
+                    if (pending || now >= refresh_at) && !sweeping.swap(true, Ordering::AcqRel) {
+                        refresh_at = now + DISCOVERY_REFRESH;
+                        let mesh = Arc::clone(&self);
                         let sweeping = Arc::clone(&sweeping);
                         tasks.spawn(async move {
-                            let _ = members.expire_pending().await;
+                            if pending {
+                                let _ = mesh.members.expire_pending().await;
+                            }
+                            mesh.refresh_discovery().await;
                             sweeping.store(false, Ordering::Release);
                         });
                     }
@@ -421,6 +544,7 @@ impl Mesh {
             }
         }
         tasks.abort_all();
+        self.discovery.clear();
         self.endpoint.close().await;
     }
 }

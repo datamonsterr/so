@@ -55,27 +55,28 @@ pub(crate) fn invite(ctx: &Ctx) -> Result<()> {
 }
 
 pub(crate) fn join(ctx: &Ctx, args: JoinArgs) -> Result<ExitCode> {
-    if !args.run.starts_with("so://") {
-        let segments = args.run.split('-').collect::<Vec<_>>();
-        if matches!(segments.as_slice(), [digit, first, second]
-            if matches!(digit.as_bytes(), [b'0'..=b'9'])
-                && [first, second].iter().all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase())))
-        {
-            bail!("joining with a code is unavailable in this version");
+    let params = if args.run.starts_with("so://") {
+        MeshJoinParams {
+            link: Some(args.run),
+            code: None,
+            name: args.name,
         }
+    } else if so_core::proto::is_invite_code(&args.run) {
+        MeshJoinParams {
+            link: None,
+            code: Some(args.run),
+            name: args.name,
+        }
+    } else {
         if args.name.is_some() {
-            bail!("--name requires a Mesh Invite link");
+            bail!("--name requires a Mesh Invite link or code");
         }
         return runs::join(ctx, &args.run, args.exec);
-    }
+    };
     if args.exec {
         bail!("--exec is for joining a run");
     }
     let result: Value = runtime()?.block_on(async {
-        let params = MeshJoinParams {
-            link: args.run,
-            name: args.name,
-        };
         operator(ctx)
             .await?
             .call(METHOD_MESH_JOIN, params)
