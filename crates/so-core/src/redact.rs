@@ -186,11 +186,19 @@ pub fn redact_json(v: &mut serde_json::Value) {
 /// A bounded incremental redactor. It releases only text before the trailing token run and
 /// retains a short suffix that can still become a supported credential prefix or Bearer value.
 /// Oversized suspicious runs are redacted rather than retained.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct StreamingRedactor {
     pending: String,
     max_pending: usize,
     discarding_overlong_token: bool,
+    bearer: bool,
+    separator: String,
+}
+
+impl Default for StreamingRedactor {
+    fn default() -> Self {
+        Self::new(4096)
+    }
 }
 
 impl StreamingRedactor {
@@ -199,114 +207,120 @@ impl StreamingRedactor {
             pending: String::new(),
             max_pending: max_pending.max(128),
             discarding_overlong_token: false,
+            bearer: false,
+            separator: String::new(),
         }
     }
 
     /// Feed one provider text delta and return the safe segment that can be published now.
     pub fn push(&mut self, text: &str) -> String {
-        let mut released = String::new();
-        let mut text = text;
-        if self.discarding_overlong_token {
-            let boundary = text.char_indices().find(|(_, c)| !is_token_char(*c));
-            match boundary {
-                None => return String::new(),
-                Some((i, _)) => {
-                    text = &text[i..];
-                    self.discarding_overlong_token = false;
+        let mut out = String::new();
+        for c in text.chars() {
+            if is_token_char(c) {
+                if !self.discarding_overlong_token && self.pending.len() >= self.max_pending {
+                    out.push_str(&self.separator);
+                    self.separator.clear();
+                    out.push_str(MARK);
+                    self.discarding_overlong_token = true;
                 }
+                if self.discarding_overlong_token {
+                    // Remember only enough ASCII context to recognize a trailing
+                    // Bearer and the character immediately preceding it.
+                    self.pending.drain(..self.pending.len() - 6);
+                }
+                self.pending.push(c);
+                continue;
+            }
+
+            // Keep the Bearer context independently of the amount of whitespace.
+            // An oversized word could itself end in a punctuated Bearer prefix.
+            if c.is_whitespace()
+                && ((self.bearer && self.pending.is_empty()) || ends_in_bearer(&self.pending))
+            {
+                if self.discarding_overlong_token {
+                    self.pending.clear();
+                } else if !self.pending.is_empty() {
+                    self.separator.push_str(&if self.bearer {
+                        MARK.into()
+                    } else {
+                        redact(&self.pending)
+                    });
+                    self.pending.clear();
+                }
+                self.bearer = true;
+                self.discarding_overlong_token = false;
+                self.separator.push(c);
+                if self.separator.len() >= self.max_pending {
+                    out.push_str(&self.separator);
+                    self.separator.clear();
+                }
+            } else {
+                self.flush(&mut out);
+                out.push(c);
             }
         }
-        self.pending.push_str(text);
-        let token_start = self
-            .pending
-            .char_indices()
-            .rev()
-            .find(|(_, c)| !is_token_char(*c))
-            .map(|(i, c)| i + c.len_utf8())
-            .unwrap_or(0);
-        if self.pending.len() - token_start > self.max_pending {
-            let head = self.pending[..token_start].to_owned();
+        out
+    }
+
+    fn flush(&mut self, out: &mut String) {
+        out.push_str(&self.separator);
+        self.separator.clear();
+        if self.discarding_overlong_token {
             self.pending.clear();
-            self.discarding_overlong_token = true;
-            released.push_str(&redact(&head));
-            released.push_str("[REDACTED]");
-            return released;
         }
-        if self.pending.len() > self.max_pending {
-            let overflow = self.pending.len() - self.max_pending;
-            let cut = self.pending.floor_char_boundary(overflow);
-            let head = self.pending[..cut].to_owned();
-            self.pending.replace_range(..cut, "");
-            released.push_str(&redact(&head));
-            return released;
+        if self.bearer && !self.pending.is_empty() {
+            out.push_str(MARK);
+        } else {
+            out.push_str(&redact(&self.pending));
         }
-        let retain_from = safe_suffix_start(&self.pending);
-        let safe = self.pending[..retain_from].to_owned();
-        self.pending.replace_range(..retain_from, "");
-        released.push_str(&redact(&safe));
-        released
+        self.pending.clear();
+        self.bearer = false;
+        self.discarding_overlong_token = false;
     }
 
     /// Flush at item completion, when no later chunk can extend the final token.
     pub fn finish(&mut self) -> String {
-        redact(&std::mem::take(&mut self.pending))
+        let mut out = String::new();
+        self.flush(&mut out);
+        out
     }
 }
 
-fn safe_suffix_start(s: &str) -> usize {
-    // Hold a final token-like run, plus whitespace and a possible preceding Bearer word.
-    let mut start = s.len();
-    let mut found_token = false;
-    for (i, c) in s.char_indices().rev() {
-        if is_token_char(c) {
-            start = i;
-            found_token = true;
-        } else {
-            break;
-        }
-    }
-    if !found_token {
-        let trimmed = s.trim_end_matches(char::is_whitespace).len();
-        let word_start = s[..trimmed].rfind(char::is_whitespace).map_or(0, |i| i + 1);
-        if s[word_start..trimmed].eq_ignore_ascii_case("bearer") {
-            return word_start;
-        }
-        // A partial credential prefix may be split before its token characters appear.
-        for prefix in PREFIXES.iter().copied().chain([
-            GOOGLE_PREFIX,
-            HF_PREFIX,
-            "xoxb-",
-            "AKIA",
-            "eyJ",
-            "ghp_",
-        ]) {
-            for n in 1..prefix.len().min(s.len()) {
-                if s[s.len() - n..].eq_ignore_ascii_case(&prefix[..n]) {
-                    start = s.len() - n;
-                }
-            }
-        }
-        return start;
-    }
-    let before = s[..start].trim_end_matches(char::is_whitespace);
-    let word_end = before.len();
-    let word_start = before.rfind(char::is_whitespace).map_or(0, |i| i + 1);
-    if before[word_start..word_end].eq_ignore_ascii_case("bearer") {
-        start = word_start;
-    } else if start > 0 && s[..start].ends_with(char::is_whitespace) {
-        // Keep trailing separator whitespace because it may follow a split Bearer word.
-        let trimmed = s[..start].trim_end_matches(char::is_whitespace).len();
-        let prior_start = s[..trimmed].rfind(char::is_whitespace).map_or(0, |i| i + 1);
-        if s[prior_start..trimmed].eq_ignore_ascii_case("bearer") {
-            start = prior_start;
-        }
-    }
-    start
+// Token runs contain ASCII only, and punctuation can introduce a credential.
+fn ends_in_bearer(token: &str) -> bool {
+    let start = token.len().saturating_sub("bearer".len());
+    token[start..].eq_ignore_ascii_case("bearer")
+        && !token[..start].ends_with(|c: char| c.is_ascii_alphanumeric())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_020_redaction_is_independent_of_utf8_chunk_boundaries() {
+        for input in [
+            "🙂　Bearer secret_value, done",
+            "(Bearer abc.def), followed by ghp_0123456789!",
+            "雪：bearer　secret_key；é",
+            &format!("sk-0123456789 {}", "ok ".repeat(40)),
+            &format!("Bearer{}secret!", " ".repeat(200)),
+        ] {
+            for split in input.char_indices().map(|(i, _)| i).chain([input.len()]) {
+                let mut r = StreamingRedactor::new(128);
+                let out = r.push(&input[..split]) + &r.push(&input[split..]) + &r.finish();
+                assert_eq!(out, redact(input), "split at {split}");
+            }
+        }
+    }
+
+    #[test]
+    fn chat_020_finish_resets_oversized_token_state() {
+        let mut r = StreamingRedactor::new(128);
+        assert_eq!(r.push(&"a".repeat(300)), MARK);
+        assert_eq!(r.finish(), "");
+        assert_eq!(r.push("next message "), "next message ");
+    }
 
     #[test]
     fn streaming_redactor_releases_safe_text_and_holds_split_credentials() {

@@ -1503,8 +1503,8 @@ fn account_holder_ties_use_the_lowest_author() {
     let a = SecretKey::generate();
     let b = SecretKey::generate();
     let mut state = AccountState::default();
-    state.claim((6, b.public(), [40; 32]), b.public(), 1);
-    state.claim((6, a.public(), [10; 32]), a.public(), 1);
+    state.claim((6, b.public(), [40; 32]), b.public(), 1, false);
+    state.claim((6, a.public(), [10; 32]), a.public(), 1, false);
     assert_eq!(state.holder(), Some(a.public().min(b.public())));
 }
 
