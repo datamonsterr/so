@@ -42,7 +42,7 @@ pub(crate) async fn targets(
             })
         })
         .collect();
-    let config = &state.config.mesh.router;
+    let config = router(state.paths.clone(), None).await?;
     let mut last = mesh.last_pick.lock().await;
     let choices = rank(
         &members,
@@ -57,4 +57,43 @@ pub(crate) async fn targets(
         *last = Some(name.clone());
     }
     Ok(choices)
+}
+
+/// The local operator owns this preference. Re-read it before dispatch so that
+/// changes take effect without a supervisor restart.
+pub(super) async fn router(
+    paths: so_core::Paths,
+    value: Option<String>,
+) -> Result<so_core::config::MeshRouter, RpcError> {
+    tokio::task::spawn_blocking(move || {
+        use so_core::Config;
+        match value {
+            Some(setting) => Config::set_in_file(&paths, "mesh.router.strategy", &setting),
+            None => Config::load(&paths),
+        }
+        .map(|cfg| cfg.mesh.router)
+        .map_err(|_| unavailable("could not read or update machine strategy"))
+    })
+    .await
+    .map_err(|_| unavailable("machine strategy unavailable"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn mesh_002_machine_strategy_round_trips_and_refuses_invalid_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = so_core::Paths::from_dir(dir.path().to_owned());
+        for value in ["agent", "decider", "round_robin", "fill_first"] {
+            router(paths.clone(), Some(value.to_owned())).await.unwrap();
+            let reloaded = router(paths.clone(), None).await.unwrap();
+            assert_eq!(serde_json::json!(reloaded.strategy), value);
+        }
+        assert!(router(paths.clone(), Some("invalid".into())).await.is_err());
+        assert_eq!(
+            serde_json::json!(router(paths, None).await.unwrap().strategy),
+            "fill_first"
+        );
+    }
 }

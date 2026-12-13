@@ -73,7 +73,7 @@ pub async fn run_daemon_with(
 #[cfg(not(target_os = "linux"))]
 pub async fn operator_machines(
     _: &std::sync::Arc<SupervisorState>,
-) -> Result<Vec<so_core::proto::MachineRow>, so_core::proto::RpcError> {
+) -> std::result::Result<Vec<so_core::proto::MachineRow>, so_core::proto::RpcError> {
     Ok(Vec::new())
 }
 
@@ -81,7 +81,7 @@ pub async fn operator_machines(
 #[cfg(not(target_os = "linux"))]
 pub async fn operator_invite(
     _: &std::sync::Arc<SupervisorState>,
-) -> Result<serde_json::Value, so_core::proto::RpcError> {
+) -> std::result::Result<serde_json::Value, so_core::proto::RpcError> {
     Err(so_core::proto::RpcError::new(
         so_core::proto::UNAVAILABLE,
         "mesh_unsupported",

@@ -412,6 +412,18 @@ async fn local_call(
 }
 
 async fn set_machine(state: &SupervisorState, params: &Value) -> Result<Value, RpcError> {
+    if params["field"] == "strategy" {
+        let value = params
+            .get("value")
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid("invalid machine strategy"))
+            })
+            .transpose()?;
+        let router = super::routing::router(state.paths.clone(), value).await?;
+        return Ok(json!({"strategy":router.strategy}));
+    }
     let mesh = state.mesh.current().ok_or_else(member_required)?;
     let name = params["machine"]
         .as_str()
