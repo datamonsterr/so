@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use so_accounts::{SignIn, sign_in_state};
 use so_core::{AccountFile, Harness, Paths};
+use so_store::Store;
 use tokio::sync::Mutex;
 
 use crate::UsageService;
@@ -21,6 +22,7 @@ struct Attempt {
 pub struct UsageRefresher {
     service: UsageService,
     attempts: Mutex<HashMap<String, Attempt>>,
+    may_probe: fn(&Paths, &Store, &AccountFile) -> bool,
 }
 
 impl UsageRefresher {
@@ -28,6 +30,7 @@ impl UsageRefresher {
         Self {
             service,
             attempts: Mutex::new(HashMap::new()),
+            may_probe: |_, _, _| true,
         }
     }
 
@@ -36,6 +39,8 @@ impl UsageRefresher {
     pub async fn refresh(&self, paths: &Paths) -> Vec<String> {
         let mut attempts = self.attempts.lock().await;
         let (paths, host) = (paths.clone(), self.service.host.clone());
+        let store = self.service.store.clone();
+        let may_probe = self.may_probe;
         let loaded = tokio::task::spawn_blocking(move || {
             let mut accounts = Vec::new();
             let mut errors = Vec::new();
@@ -65,7 +70,8 @@ impl UsageRefresher {
                 match AccountFile::load(&path) {
                     Ok(account)
                         if account.enabled
-                            && matches!(account.harness, Harness::Codex | Harness::Agy) =>
+                            && matches!(account.harness, Harness::Codex | Harness::Agy)
+                            && may_probe(&paths, &store, &account) =>
                     {
                         match sign_in_state(&account, &host) {
                             Ok(SignIn::SignedIn) => accounts.push(account),
@@ -134,13 +140,16 @@ pub fn active_refresher(
     store: so_store::Store,
     config: so_core::Config,
     host: so_accounts::HostEnv,
+    may_probe: fn(&Paths, &Store, &AccountFile) -> bool,
 ) -> Arc<UsageRefresher> {
-    Arc::new(UsageRefresher::new(UsageService::new(
+    let mut refresher = UsageRefresher::new(UsageService::new(
         store,
         config,
         host,
         Arc::new(crate::TokioProbeRunner),
-    )))
+    ));
+    refresher.may_probe = may_probe;
+    Arc::new(refresher)
 }
 
 #[cfg(test)]

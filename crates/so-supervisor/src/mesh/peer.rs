@@ -265,7 +265,9 @@ impl Mesh {
             hello: local.clone(),
             joining,
             history: if joining {
-                self.members.history().await?
+                let mut member = self.local_member();
+                member.name.clone_from(&local.name);
+                self.members.joining_history(member).await?
             } else {
                 None
             },

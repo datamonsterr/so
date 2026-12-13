@@ -11,7 +11,12 @@ pub(crate) async fn refresh_loop(state: Arc<SupervisorState>, mut shutdown: watc
     let Some(host) = state.host.clone() else {
         return;
     };
-    let refresher = so_usage::active_refresher(state.store.clone(), state.config.clone(), host);
+    let refresher = so_usage::active_refresher(
+        state.store.clone(),
+        state.config.clone(),
+        host,
+        super::accounts::may_probe,
+    );
     // Discover newly added accounts promptly; the refresher applies the per-account TTL.
     let period = state
         .config
@@ -35,6 +40,16 @@ pub(crate) async fn refresh_loop(state: Arc<SupervisorState>, mut shutdown: watc
                     tracing::warn!("{error}");
                 }
             }
+        }
+        #[cfg(target_os = "linux")]
+        if state.mesh.is_active() {
+            let state = Arc::clone(&state);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(err) = state.mesh.refresh_account_sign_ins() {
+                    tracing::warn!(reason = %err.message, "could not refresh Mesh account sign-ins");
+                }
+            })
+            .await;
         }
     }
 }

@@ -10,10 +10,16 @@ use dialoguer::{Confirm, Input};
 use serde_json::{Value, json};
 use so_accounts::tooling::{SystemExec, ToolState, check_account, prepare_account};
 use so_accounts::{HostEnv, ImportCandidate, ScanReport, manage, scan_new_report};
+use so_core::proto::{
+    AccountAddParams, AccountFlagParams, AccountFlagUntil, AccountImportParams, AccountNameParams,
+    AccountView, CAP_EXCEEDED, METHOD_ACCOUNT_IMPORT, METHOD_ACCOUNT_SIGN_IN_REFRESH,
+};
 use so_core::{AccountFile, Config, Harness, Paths};
 use so_store::Store;
+use so_supervisor::ClientError;
 use so_supervisor::services::accounts::{FlagAction, apply_flag, flag_pools};
 
+use super::{mesh, runs};
 use crate::cli::{AccountAdd, AccountCmd, AccountFlag, AccountImport, AccountRemove, AccountTools};
 use crate::ctx::{Ctx, interactive, stdin_is_tty};
 use crate::exit::CliError;
@@ -60,20 +66,17 @@ fn add(ctx: &Ctx, a: AccountAdd) -> Result<ExitCode> {
     }
     let cfg = ctx.config()?;
     let host = ctx.host()?;
-    let (created, error) = match &a.name {
-        Some(name) => {
-            match manage::add(&ctx.paths, &cfg, &host, harness, name, a.home.as_deref()) {
-                Ok(acc) => (vec![acc], None),
-                Err(e) => (Vec::new(), Some(e)),
-            }
-        }
-        None => {
-            let batch = manage::add_numbered(&ctx.paths, &cfg, &host, harness, a.count);
-            (batch.created, batch.error)
-        }
-    };
+    let (created, error) = add_configured(
+        ctx,
+        &cfg,
+        &host,
+        harness,
+        a.name.as_deref(),
+        a.home.as_deref(),
+        a.count,
+    )?;
     if created.is_empty() {
-        return Err(error.map_or_else(|| anyhow::anyhow!("no account was created"), Into::into));
+        return Err(error.unwrap_or_else(|| anyhow::anyhow!("no account was created")));
     }
     ctx.refresh_skill();
     let logins = created
@@ -144,6 +147,65 @@ fn add(ctx: &Ctx, a: AccountAdd) -> Result<ExitCode> {
     })
 }
 
+pub(crate) fn add_configured(
+    ctx: &Ctx,
+    cfg: &Config,
+    host: &HostEnv,
+    harness: Harness,
+    name: Option<&str>,
+    home: Option<&str>,
+    count: u32,
+) -> Result<(Vec<AccountFile>, Option<anyhow::Error>)> {
+    if !cfg.mesh.enabled {
+        return Ok(match name {
+            Some(name) => match manage::add(&ctx.paths, cfg, host, harness, name, home) {
+                Ok(account) => (vec![account], None),
+                Err(err) => (Vec::new(), Some(err.into())),
+            },
+            None => {
+                let batch = manage::add_numbered(&ctx.paths, cfg, host, harness, count);
+                (batch.created, batch.error.map(Into::into))
+            }
+        });
+    }
+    runs::runtime()?.block_on(async {
+        let client = mesh::operator(ctx).await?;
+        let mut created = Vec::new();
+        for n in 1..=999 {
+            let candidate = name.map_or_else(|| format!("{harness}-{n}"), str::to_owned);
+            let result = client
+                .account_add(AccountAddParams {
+                    name: candidate.clone(),
+                    harness,
+                    home: home.map(str::to_owned),
+                    cap: None,
+                    priority: None,
+                    pools: None,
+                })
+                .await;
+            match result {
+                Ok(_) => created.push(load_account(&ctx.paths, &candidate)?),
+                Err(ClientError::Rpc(err))
+                    if name.is_none()
+                        && (err.code == CAP_EXCEEDED || err.message.contains("would shadow")) =>
+                {
+                    continue;
+                }
+                Err(err) => return Ok((created, Some(runs::rpc(err)))),
+            }
+            if created.len() == count as usize {
+                return Ok((created, None));
+            }
+        }
+        Ok((
+            created,
+            Some(anyhow::anyhow!(
+                "no free {harness}-<n> name up to {harness}-999"
+            )),
+        ))
+    })
+}
+
 /// The login command for an account as `{ command, cli, note }`; `cli` is the
 /// `superorchestrator account login` form.
 pub(crate) fn login_json(account: &AccountFile, host: &HostEnv) -> Result<Value> {
@@ -185,14 +247,7 @@ fn import(ctx: &Ctx, a: AccountImport) -> Result<ExitCode> {
     let (Some(name), Some(harness), Some(home)) = (a.name, a.harness, a.home) else {
         bail!("`account import <name>` needs --harness and --home (or use --scan)");
     };
-    let acc = manage::import(
-        &ctx.paths,
-        &cfg,
-        &host,
-        &name,
-        parse_harness(&harness)?,
-        &home,
-    )?;
+    let acc = import_configured(ctx, &cfg, &host, &name, parse_harness(&harness)?, &home)?;
     ctx.refresh_skill();
     ctx.emit_ok(
         json!({ "name": acc.name, "harness": acc.harness.as_str(), "home": acc.home }),
@@ -202,6 +257,34 @@ fn import(ctx: &Ctx, a: AccountImport) -> Result<ExitCode> {
         ),
     )?;
     Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn import_configured(
+    ctx: &Ctx,
+    cfg: &Config,
+    host: &HostEnv,
+    name: &str,
+    harness: Harness,
+    home: &str,
+) -> Result<AccountFile> {
+    if !cfg.mesh.enabled {
+        return Ok(manage::import(&ctx.paths, cfg, host, name, harness, home)?);
+    }
+    runs::runtime()?.block_on(async {
+        mesh::operator(ctx)
+            .await?
+            .call::<_, AccountView>(
+                METHOD_ACCOUNT_IMPORT,
+                AccountImportParams {
+                    name: name.to_owned(),
+                    harness,
+                    home: home.to_owned(),
+                },
+            )
+            .await
+            .map_err(runs::rpc)
+    })?;
+    load_account(&ctx.paths, name)
 }
 
 fn describe(c: &ImportCandidate, host: &HostEnv) -> String {
@@ -236,7 +319,7 @@ pub(crate) fn ask_and_import(
             continue;
         }
         let home = host.tildify(&c.home);
-        match manage::import(&ctx.paths, cfg, host, &c.name, c.harness, &home) {
+        match import_configured(ctx, cfg, host, &c.name, c.harness, &home) {
             Ok(acc) => out.names.push(acc.name),
             Err(e) => {
                 eprintln!("could not import {}: {e}", c.name);
@@ -325,6 +408,7 @@ pub fn import_scan(ctx: &Ctx, cfg: &Config, host: &HostEnv) -> Result<ExitCode> 
 
 fn login(ctx: &Ctx, name: &str) -> Result<ExitCode> {
     let account = load_account(&ctx.paths, name)?;
+    verify_launch(ctx, &account)?;
     let host = ctx.host()?;
     let tty = stdin_is_tty();
     manage::login_command(&account, &host, tty)?; // fails early when the harness binary is missing
@@ -348,6 +432,7 @@ fn login(ctx: &Ctx, name: &str) -> Result<ExitCode> {
 
 /// Runs the account's login command on the terminal. `Ok(false)` when it exited non-zero.
 pub fn run_login(ctx: &Ctx, account: &AccountFile, host: &HostEnv) -> Result<bool> {
+    verify_launch(ctx, account)?;
     let plan = manage::login_command(account, host, stdin_is_tty())?;
     if let Some(note) = &plan.note
         && !ctx.json
@@ -364,7 +449,26 @@ pub fn run_login(ctx: &Ctx, account: &AccountFile, host: &HostEnv) -> Result<boo
     let status = cmd
         .status()
         .with_context(|| format!("could not run `{program}`"))?;
+    if status.success() && ctx.config()?.mesh.enabled {
+        runs::runtime()?.block_on(async {
+            mesh::operator(ctx)
+                .await?
+                .call::<_, AccountView>(
+                    METHOD_ACCOUNT_SIGN_IN_REFRESH,
+                    AccountNameParams {
+                        name: account.name.clone(),
+                    },
+                )
+                .await
+                .map_err(runs::rpc)
+        })?;
+    }
     Ok(status.success())
+}
+
+pub(crate) fn verify_launch(ctx: &Ctx, account: &AccountFile) -> Result<()> {
+    so_supervisor::services::accounts::authorize_launch(&ctx.paths, None, account)
+        .map_err(|err| anyhow::anyhow!("{}", err.message))
 }
 
 fn remove(ctx: &Ctx, a: AccountRemove) -> Result<ExitCode> {
@@ -385,7 +489,7 @@ fn remove(ctx: &Ctx, a: AccountRemove) -> Result<ExitCode> {
             bail!("name did not match; nothing removed");
         }
     }
-    manage::remove(&ctx.paths, &cfg, &host, &a.name, a.purge)?;
+    remove_configured(ctx, &cfg, &host, &a.name, a.purge)?;
     ctx.refresh_skill();
     ctx.emit_ok(
         json!({ "name": a.name, "purged": a.purge }),
@@ -394,8 +498,29 @@ fn remove(ctx: &Ctx, a: AccountRemove) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+pub(crate) fn remove_configured(
+    ctx: &Ctx,
+    cfg: &Config,
+    host: &HostEnv,
+    name: &str,
+    purge: bool,
+) -> Result<()> {
+    if cfg.mesh.enabled {
+        runs::runtime()?.block_on(async {
+            mesh::operator(ctx)
+                .await?
+                .account_remove(name, purge)
+                .await
+                .map_err(runs::rpc)
+        })?;
+    } else {
+        manage::remove(&ctx.paths, cfg, host, name, purge)?;
+    }
+    Ok(())
+}
+
 fn set_enabled(ctx: &Ctx, name: &str, enabled: bool) -> Result<ExitCode> {
-    manage::set_enabled(&ctx.paths, &ctx.host()?, name, enabled)?;
+    enable_configured(ctx, &ctx.host()?, name, enabled)?;
     ctx.refresh_skill();
     let word = if enabled { "enabled" } else { "disabled" };
     ctx.emit_ok(
@@ -405,12 +530,33 @@ fn set_enabled(ctx: &Ctx, name: &str, enabled: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+pub(crate) fn enable_configured(
+    ctx: &Ctx,
+    host: &HostEnv,
+    name: &str,
+    enabled: bool,
+) -> Result<()> {
+    if ctx.config()?.mesh.enabled {
+        runs::runtime()?.block_on(async {
+            let client = mesh::operator(ctx).await?;
+            if enabled {
+                client.account_enable(name).await
+            } else {
+                client.account_disable(name).await
+            }
+            .map_err(runs::rpc)
+        })?;
+    } else {
+        manage::set_enabled(&ctx.paths, host, name, enabled)?;
+    }
+    Ok(())
+}
+
 fn flag(ctx: &Ctx, a: AccountFlag) -> Result<ExitCode> {
     let account = load_account(&ctx.paths, &a.name)?;
     let pools = flag_pools(&account, a.pool.as_deref());
-    let store = Store::open(ctx.paths.state_db()).context("could not open state.db")?;
     if a.clear {
-        apply_flag(&store, &a.name, &pools, FlagAction::Clear, None)?;
+        flag_configured(ctx, &a.name, a.pool.as_deref(), &pools, FlagAction::Clear)?;
         ctx.emit_ok(
             json!({ "name": a.name, "pools": pools, "until": null }),
             &format!("cleared cooldown on {}", a.name),
@@ -426,12 +572,49 @@ fn flag(ctx: &Ctx, a: AccountFlag) -> Result<ExitCode> {
         }
         _ => bail!("--hours must be a positive number"),
     };
-    apply_flag(&store, &a.name, &pools, FlagAction::Until(until), None)?;
+    flag_configured(
+        ctx,
+        &a.name,
+        a.pool.as_deref(),
+        &pools,
+        FlagAction::Until(until),
+    )?;
     ctx.emit_ok(
         json!({ "name": a.name, "pools": pools, "until": until.to_rfc3339() }),
         &format!("{} in cooldown until {}", a.name, until.to_rfc3339()),
     )?;
     Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn flag_configured(
+    ctx: &Ctx,
+    name: &str,
+    pool: Option<&str>,
+    pools: &[String],
+    action: FlagAction,
+) -> Result<()> {
+    if ctx.config()?.mesh.enabled {
+        runs::runtime()?.block_on(async {
+            mesh::operator(ctx)
+                .await?
+                .account_flag(AccountFlagParams {
+                    name: name.to_owned(),
+                    pool: pool.map(str::to_owned),
+                    until: match action {
+                        FlagAction::Clear => None,
+                        FlagAction::Until(at) => Some(AccountFlagUntil::At(at)),
+                    },
+                    clear: matches!(action, FlagAction::Clear),
+                    reason: None,
+                })
+                .await
+                .map_err(runs::rpc)
+        })?;
+    } else {
+        let store = Store::open(ctx.paths.state_db()).context("could not open state.db")?;
+        apply_flag(&store, name, pools, action, None)?;
+    }
+    Ok(())
 }
 
 fn tools(ctx: &Ctx, a: AccountTools) -> Result<ExitCode> {

@@ -106,6 +106,23 @@ impl Lifecycle {
                 .is_some()
     }
 
+    pub(crate) fn edit_accounts<T>(
+        &self,
+        edit: impl FnOnce(&mut super::AccountLog<'_>) -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
+        let mesh = self
+            .current()
+            .ok_or_else(|| unavailable("Mesh account history is unavailable"))?;
+        mesh.members.edit_accounts(mesh.local_member(), edit)
+    }
+
+    pub(crate) fn refresh_account_sign_ins(&self) -> Result<(), RpcError> {
+        if let Some(mesh) = self.current() {
+            mesh.members.refresh_account_sign_ins()?;
+        }
+        Ok(())
+    }
+
     fn current(&self) -> Option<Arc<Mesh>> {
         self.active
             .lock()
@@ -239,11 +256,17 @@ async fn local_call(
         METHOD_MESH_INVITE => {
             let mesh = match active {
                 Some(mesh) => {
+                    mesh.members.bootstrap_accounts(mesh.local_member()).await?;
                     enable(&state.paths, None).await?;
                     mesh
                 }
                 None => {
                     let active = start_mesh(state).await?;
+                    active
+                        .mesh
+                        .members
+                        .bootstrap_accounts(active.mesh.local_member())
+                        .await?;
                     enable(&state.paths, None).await?;
                     let mesh = Arc::clone(&active.mesh);
                     state.mesh.set(active);

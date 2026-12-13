@@ -20,6 +20,8 @@ pub fn run(ctx: &Ctx, account: &str, args: &[String]) -> Result<std::convert::In
         return Err(CliError::not_found(format!("account `{account}` not found")).into());
     }
     let acc = AccountFile::load(&file).with_context(|| format!("account `{account}`"))?;
+    so_supervisor::services::accounts::authorize_launch(&ctx.paths, None, &acc)
+        .map_err(|err| anyhow::anyhow!("{}", err.message))?;
     let host = ctx.host()?;
     let launch =
         build_launch(&acc, &host).with_context(|| format!("cannot launch account `{account}`"))?;

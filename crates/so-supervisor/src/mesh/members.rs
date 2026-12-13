@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use iroh::endpoint::{Connection, WeakConnectionHandle};
 use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
+use so_accounts::HostEnv;
+use so_core::Paths;
 use so_core::config::valid_machine_name;
 use so_core::proto::RpcError;
 use tokio::sync::{Notify, watch};
@@ -20,7 +22,9 @@ use super::mesh_log::{Body, History, Signed, View};
 use super::status::{RateLimit, Status};
 use super::{Address, member_required, private_dir, unavailable};
 
+mod account_projection;
 mod projection;
+pub(crate) use account_projection::AccountLog;
 mod status_store;
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -80,6 +84,17 @@ struct MembershipChanges {
     history: Option<History>,
 }
 
+fn account_claims(view: &View) -> Vec<(String, String)> {
+    view.accounts
+        .iter()
+        .flat_map(|(name, account)| {
+            account
+                .claimants()
+                .map(move |id| (name.clone(), id.to_string()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 #[derive(Debug)]
 pub(super) struct BlockingGate {
@@ -125,10 +140,13 @@ pub(super) struct Members {
     dir: PathBuf,
     key: SecretKey,
     store: so_store::Store,
+    paths: Paths,
+    host: Option<HostEnv>,
     entries: Mutex<BTreeMap<EndpointId, Entry>>,
     /// Serializes durable admission, promotion and revocation on blocking workers.
     changes: Mutex<MembershipChanges>,
     pairing: AtomicBool,
+    accounts_need_projection: AtomicBool,
     changed: Notify,
     name: Mutex<Option<String>>,
     pub revision: watch::Sender<u64>,
@@ -144,7 +162,8 @@ pub(super) struct Members {
 
 impl Members {
     pub fn load(
-        config_dir: &Path,
+        paths: Paths,
+        host: Option<HostEnv>,
         clock_file: Option<PathBuf>,
         seal_key: [u8; 32],
         key: SecretKey,
@@ -152,6 +171,7 @@ impl Members {
     ) -> io::Result<Self> {
         #[cfg(not(any(test, feature = "test-support")))]
         let _ = clock_file;
+        let config_dir = &paths.config_dir;
         let dir = config_dir.join("machines");
         private_dir(&dir)?;
         let invites = Invites::load(config_dir.join("mesh/invites.toml"), seal_key)?;
@@ -224,6 +244,8 @@ impl Members {
             dir,
             key,
             store,
+            paths,
+            host,
             entries: Mutex::new(entries),
             changes: Mutex::new(MembershipChanges {
                 invites,
@@ -231,6 +253,7 @@ impl Members {
                 history,
             }),
             pairing: AtomicBool::new(true),
+            accounts_need_projection: AtomicBool::new(false),
             changed: Notify::new(),
             name: Mutex::new(None),
             revision: watch::channel(0).0,
@@ -245,9 +268,10 @@ impl Members {
         };
         if let Some(history) = members.changes().history.as_ref() {
             let view = history
-                .replay()
+                .verified_view()
                 .map_err(|err| io::Error::other(err.message))?;
             members.refresh_projection(&view);
+            members.refresh_accounts(&view);
             members.apply_view(view);
         }
         for (id, status, received_at) in members.store.mesh_statuses().map_err(io::Error::other)? {
@@ -506,7 +530,11 @@ impl Members {
             let encoded = members.encode_history(&history)?;
             members
                 .store
-                .write_mesh_history(&encoded, Some((&digest, &id.to_string())))
+                .write_mesh_history(
+                    &encoded,
+                    Some((&digest, &id.to_string())),
+                    &account_claims(&view),
+                )
                 .map_err(|_| unavailable("mesh_log_storage_failure"))?;
             if let Err(err) = changes.invites.confirm(&digest) {
                 let _ = members.store.finish_mesh_promotion(false);
@@ -517,6 +545,7 @@ impl Members {
                 tracing::warn!("could not finalize Mesh promotion journal");
             }
             members.refresh_projection(&view);
+            members.refresh_accounts(&view);
             members.apply_view(view);
             changes.history = Some(history);
             members.set_connection(&conn, "", true)?;
@@ -578,6 +607,7 @@ impl Members {
         .await
     }
 
+    #[cfg(test)]
     pub async fn history(self: &Arc<Self>) -> Result<Option<History>, RpcError> {
         self.update(|members, changes| members.shareable(changes))
             .await
@@ -696,9 +726,10 @@ impl Members {
         let view = history.replay()?;
         let encoded = self.encode_history(&history)?;
         self.store
-            .write_mesh_history(&encoded, None)
+            .write_mesh_history(&encoded, None, &account_claims(&view))
             .map_err(|_| unavailable("mesh_log_storage_failure"))?;
         self.refresh_projection(&view);
+        self.refresh_accounts(&view);
         self.apply_view(view);
         changes.history = Some(history);
         Ok(())

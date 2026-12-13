@@ -78,6 +78,8 @@ pub const METHOD_DECIDER_TEST: &str = "decider_test";
 /// Lists accounts with the same details as the full harnesses view.
 pub const METHOD_ACCOUNT_LIST: &str = "account_list";
 pub const METHOD_ACCOUNT_ADD: &str = "account_add";
+pub const METHOD_ACCOUNT_IMPORT: &str = "account_import";
+pub const METHOD_ACCOUNT_SIGN_IN_REFRESH: &str = "account_sign_in_refresh";
 pub const METHOD_ACCOUNT_ENABLE: &str = "account_enable";
 pub const METHOD_ACCOUNT_DISABLE: &str = "account_disable";
 pub const METHOD_ACCOUNT_FLAG: &str = "account_flag";
@@ -854,6 +856,10 @@ pub struct AccountView {
     /// Active manual or automatic cooldowns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flags: Option<Vec<AccountFlag>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -874,6 +880,14 @@ pub struct AccountAddParams {
     pub priority: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pools: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AccountImportParams {
+    pub name: String,
+    pub harness: Harness,
+    pub home: String,
 }
 
 /// Account name for enable, disable and login start.

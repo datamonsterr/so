@@ -75,6 +75,7 @@ pub fn usage_refresher(
         Store::open(ctx.paths.state_db())?,
         ctx.config()?,
         host.clone(),
+        so_supervisor::services::accounts::may_probe,
     ))
 }
 
@@ -124,7 +125,15 @@ pub fn collect_views_at(
         });
     let mut out = Vec::new();
     for account in AccountFile::list(&ctx.paths)? {
-        let signed_in = so_accounts::sign_in_state(&account, host)?;
+        let signed_in = if account.holder_epoch.is_some() {
+            match account.mesh_signed_in {
+                Some(so_core::proto::SignInState::SignedIn) => SignIn::SignedIn,
+                Some(so_core::proto::SignInState::SignedOut) => SignIn::SignedOut,
+                _ => SignIn::Unknown,
+            }
+        } else {
+            so_accounts::sign_in_state(&account, host)?
+        };
         let active_runs = store
             .as_ref()
             .and_then(|s| s.count_active_runs_by_account(&account.name).ok());
@@ -171,7 +180,7 @@ pub fn views_json(views: &[AccountView]) -> Value {
         views
             .iter()
             .map(|v| {
-                json!({
+                let mut row = json!({
                     "name": v.account.name,
                     "harness": v.account.harness.as_str(),
                     "signed_in": sign_in_text(v.signed_in),
@@ -181,7 +190,12 @@ pub fn views_json(views: &[AccountView]) -> Value {
                     "headroom": v.headroom.iter()
                         .map(|(p, t)| (p.clone(), Value::String(t.clone())))
                         .collect::<serde_json::Map<_, _>>(),
-                })
+                });
+                if let Some(epoch) = v.account.holder_epoch {
+                    row["holder"] = json!(v.account.holder);
+                    row["holder_epoch"] = json!(epoch);
+                }
+                row
             })
             .collect(),
     )
@@ -191,10 +205,11 @@ pub fn write_views_table(w: &mut dyn Write, views: &[AccountView]) -> io::Result
     if views.is_empty() {
         return writeln!(w, "no accounts; add one with `so account add`");
     }
+    let meshed = views.iter().any(|v| v.account.holder_epoch.is_some());
     let rows: Vec<Vec<String>> = views
         .iter()
         .map(|v| {
-            vec![
+            let mut row = vec![
                 v.account.name.clone(),
                 v.account.harness.as_str().to_string(),
                 sign_in_text(v.signed_in).to_string(),
@@ -206,22 +221,26 @@ pub fn write_views_table(w: &mut dyn Write, views: &[AccountView]) -> io::Result
                     .map(|(p, t)| format!("{p}: {t}"))
                     .collect::<Vec<_>>()
                     .join(", "),
-            ]
+            ];
+            if meshed {
+                row.push(v.account.holder.clone().unwrap_or_else(|| "-".to_owned()));
+            }
+            row
         })
         .collect();
-    write_table(
-        w,
-        &[
-            "NAME",
-            "HARNESS",
-            "SIGNED IN",
-            "ENABLED",
-            "CAP",
-            "ACTIVE",
-            "HEADROOM",
-        ],
-        &rows,
-    )
+    let mut headers = vec![
+        "NAME",
+        "HARNESS",
+        "SIGNED IN",
+        "ENABLED",
+        "CAP",
+        "ACTIVE",
+        "HEADROOM",
+    ];
+    if meshed {
+        headers.push("HOLDER");
+    }
+    write_table(w, &headers, &rows)
 }
 
 #[cfg(test)]

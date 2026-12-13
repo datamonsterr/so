@@ -81,6 +81,42 @@ fn finish(
     Ok(account.clone())
 }
 
+/// Materializes a signed Mesh definition. Credential files and existing directories stay
+/// local, and the wrapper is only written when it is missing or needs installation.
+pub fn project(paths: &Paths, cfg: &Config, host: &HostEnv, account: &AccountFile) -> Result<()> {
+    let home = host.expand(&account.home)?;
+    let credential_dir = if account.harness == Harness::Agy {
+        home.join(".gemini")
+    } else {
+        home
+    };
+    so_core::fsutil::create_private_dirs(&credential_dir)
+        .map_err(|e| AccountsError::io(&credential_dir, e))?;
+    let dir = wrapper_dir(cfg, host)?;
+    if !crate::wrapper::is_managed(&dir.join(&account.name)) {
+        write_wrapper(&dir, &paths.wrappers_bak_dir(), &account.name, SELF_EXE)?;
+    }
+    if AccountFile::load(&paths.account_file(&account.name))
+        .as_ref()
+        .ok()
+        != Some(account)
+    {
+        account.save(paths)?;
+    }
+    Ok(())
+}
+
+/// Removes Mesh projection files while retaining credentials on the Machine.
+pub fn unproject(paths: &Paths, cfg: &Config, host: &HostEnv, name: &str) -> Result<()> {
+    remove_wrapper(&wrapper_dir(cfg, host)?, name)?;
+    let path = paths.account_file(name);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(AccountsError::io(&path, err)),
+    }
+}
+
 /// On macOS only one agy account may be enabled (SPEC 6.4, ADR-0005): refuse making
 /// `name` an enabled agy account while another one is. The platform comes from the host,
 /// so tests can run this on Linux.
@@ -175,6 +211,19 @@ pub fn add_with_options(
     name: &str,
     options: AddOptions<'_>,
 ) -> Result<AccountFile> {
+    let account = prepare_add(paths, cfg, host, harness, name, options)?;
+    finish(paths, cfg, host, &account)
+}
+
+/// Validates a new account and prepares its local credential home.
+pub fn prepare_add(
+    paths: &Paths,
+    cfg: &Config,
+    host: &HostEnv,
+    harness: Harness,
+    name: &str,
+    options: AddOptions<'_>,
+) -> Result<AccountFile> {
     let home_spec = options
         .home
         .map_or_else(|| format!("~/.{name}"), str::to_string);
@@ -202,7 +251,7 @@ pub fn add_with_options(
     // Existing user-selected homes retain their permissions, including symlink targets.
     so_core::fsutil::create_private_dirs(&credential_dir)
         .map_err(|e| AccountsError::io(&credential_dir, e))?;
-    finish(paths, cfg, host, &account)
+    Ok(account)
 }
 
 /// Highest `n` tried by [`add_numbered`] before giving up.
@@ -263,6 +312,19 @@ pub fn import(
     harness: Harness,
     home: &str,
 ) -> Result<AccountFile> {
+    let account = prepare_import(paths, cfg, host, name, harness, home)?;
+    finish(paths, cfg, host, &account)
+}
+
+/// Checks an existing local home before adding it to an account definition.
+pub fn prepare_import(
+    paths: &Paths,
+    cfg: &Config,
+    host: &HostEnv,
+    name: &str,
+    harness: Harness,
+    home: &str,
+) -> Result<AccountFile> {
     let account = AccountFile::new(name, harness, home, harness.as_str())?;
     ensure_new(paths, name)?;
     ensure_no_shadow(cfg, host, name)?;
@@ -277,7 +339,7 @@ pub fn import(
     if !must_exist.is_dir() {
         return Err(AccountsError::HomeMissing(must_exist));
     }
-    finish(paths, cfg, host, &account)
+    Ok(account)
 }
 
 /// Homes of the harness defaults; never purged, nor anything inside or above.
@@ -1196,4 +1258,28 @@ mod tests {
         assert_eq!(p.argv, ["agy-acc2"]);
         assert!(p.note.is_some());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn holder_metadata_survives_account_file_round_trip() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::from_dir(root.path().to_owned());
+    std::fs::create_dir_all(paths.accounts_dir()).unwrap();
+    let file = paths.account_file("codex-mesh");
+    std::fs::write(
+        &file,
+        r#"name = "codex-mesh"
+harness = "codex"
+home = "~/.codex-mesh"
+binary = "codex"
+holder = "machine-a"
+holder_epoch = 1
+"#,
+    )
+    .unwrap();
+    AccountFile::load(&file).unwrap().save(&paths).unwrap();
+    let saved = std::fs::read_to_string(file).unwrap();
+    assert!(saved.contains("holder = \"machine-a\""));
+    assert!(saved.contains("holder_epoch = 1"));
 }
