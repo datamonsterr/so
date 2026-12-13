@@ -117,6 +117,132 @@ pub struct Jev {
     pub timeout: HumanDuration,
 }
 
+/// The API that receives the System One request and owns its bearer credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SystemOneProvider {
+    OpenRouter,
+    Cloudflare,
+    TypeSafe,
+}
+
+impl SystemOneProvider {
+    pub const OPENROUTER_ENDPOINT: &str = "https://openrouter.ai/api/alpha/decisions";
+    pub const TYPESAFE_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
+    pub const CLOUDFLARE_ENDPOINT: &str =
+        "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/cloudflare/{model}";
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "openrouter",
+            Self::Cloudflare => "cloudflare",
+            Self::TypeSafe => "typesafe",
+        }
+    }
+
+    pub fn key_env(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "OPENROUTER_API_KEY",
+            Self::Cloudflare => "CLOUDFLARE_API_TOKEN",
+            Self::TypeSafe => "TYPESAFE_API_KEY",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "typesafe/jev-1.14",
+            Self::Cloudflare => "clef-flash",
+            Self::TypeSafe => "jev-latest",
+        }
+    }
+
+    pub fn backend(self) -> Decider {
+        match self {
+            Self::Cloudflare => Decider::Clef,
+            Self::OpenRouter | Self::TypeSafe => Decider::Jev,
+        }
+    }
+}
+
+/// An explicit System One selection. An absent selection keeps legacy decider routing,
+/// including the legacy environment overrides and fallback chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SystemOne {
+    pub provider: SystemOneProvider,
+    pub model: String,
+    pub account_id: Option<String>,
+    /// Reference to a private, provider-scoped file containing the pasted credential.
+    pub key_file: Option<String>,
+}
+
+impl SystemOne {
+    pub fn validate(&self) -> std::result::Result<(), &'static str> {
+        use SystemOneProvider::*;
+        let valid_chars = !self.model.is_empty()
+            && self.model.len() <= 200
+            && self
+                .model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_./:~".contains(&b));
+        let valid_model = valid_chars
+            && match self.provider {
+                OpenRouter => self
+                    .model
+                    .split_once('/')
+                    .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty()),
+                Cloudflare => matches!(
+                    self.model.as_str(),
+                    "clef" | "clef-flash" | "clairic" | "clairic-flash"
+                ),
+                TypeSafe => {
+                    !self.model.contains('/')
+                        && (self.model == "jev" || self.model.starts_with("jev-"))
+                }
+            };
+        if !valid_model {
+            return Err("model: expected a model id for the selected System One provider");
+        }
+        if self.provider == Cloudflare {
+            if !self
+                .account_id
+                .as_ref()
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err("account_id: expected a 32-digit Cloudflare account ID");
+            }
+        } else if self.account_id.is_some() {
+            return Err("account_id: only Cloudflare accepts an account ID");
+        }
+        if let Some(file) = &self.key_file {
+            let prefix = format!("{}-", self.provider.as_str());
+            if !std::path::Path::new(file)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+            {
+                return Err(
+                    "key_file: expected a secret file for the selected System One provider",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn endpoint(&self) -> String {
+        match self.provider {
+            SystemOneProvider::OpenRouter => SystemOneProvider::OPENROUTER_ENDPOINT.into(),
+            SystemOneProvider::TypeSafe => SystemOneProvider::TYPESAFE_ENDPOINT.into(),
+            SystemOneProvider::Cloudflare => SystemOneProvider::CLOUDFLARE_ENDPOINT
+                .replace(
+                    "{account_id}",
+                    self.account_id.as_deref().unwrap_or_default(),
+                )
+                .replace("{model}", &self.model),
+        }
+    }
+}
+
 /// Behaviour when the decider is configured but cannot be reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -229,7 +355,7 @@ impl Default for Clef {
     fn default() -> Self {
         Self {
             key_file: "~/.config/so/cloudflare.env".into(),
-            endpoint: "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/cloudflare/{model}".into(),
+            endpoint: SystemOneProvider::CLOUDFLARE_ENDPOINT.into(),
             model: ClefModel::default(),
             escalate_model: Some(ClefModel::Clef.as_str().into()),
             timeout: HumanDuration::from_secs(10),
@@ -398,7 +524,7 @@ impl Jev {
 impl Default for Jev {
     fn default() -> Self {
         Self {
-            endpoint: "https://openrouter.ai/api/alpha/decisions".to_string(),
+            endpoint: SystemOneProvider::OPENROUTER_ENDPOINT.into(),
             model: "typesafe/jev-1.14".to_string(),
             fallback_model: Some("typesafe/jev-1.13".to_string()),
             on_unreachable: OnUnreachable::Error,
@@ -688,6 +814,7 @@ pub struct Router {
     pub decider: Decider,
     pub clef: Clef,
     pub jev: Jev,
+    pub system_one: Option<SystemOne>,
     pub policy: Policy,
     pub levels: Vec<Level>,
 }
@@ -732,6 +859,7 @@ impl Default for Router {
             decider: Decider::default(),
             clef: Clef::default(),
             jev: Jev::default(),
+            system_one: None,
             policy: Policy::default(),
             levels: default_levels(),
         }
@@ -1084,12 +1212,13 @@ pub struct Config {
 const OLD_CHOICES_HINT: &str = "list models on each [[router.levels]] entry as harness/model/effort, e.g. models = [\"codex/gpt-6.1-sol/high\"] (docs/guide/routing.md)";
 
 /// Optional keys are absent from the default value tree, so they are listed here.
-const OPTION_KEYS: [&str; 9] = [
+const OPTION_KEYS: [&str; 10] = [
     "machine.name",
     "mesh.router.instruction",
     "advisor.model",
     "ui.token",
     "router.jev.key_file",
+    "router.system_one",
     "defaults.harness",
     "defaults.model",
     "defaults.effort",
@@ -1148,6 +1277,9 @@ impl Config {
             || !(0.0..=1.0).contains(&self.report.min_confidence)
         {
             return Err("report.min_confidence must be between 0.0 and 1.0".into());
+        }
+        if let Some(system_one) = &self.router.system_one {
+            system_one.validate().map_err(str::to_string)?;
         }
         if Clef::parse_escalate_model(self.router.clef.escalate_model.as_deref()).is_err() {
             return Err("router.clef.escalate_model must be clef, clef-flash or none".into());
@@ -2032,7 +2164,8 @@ mod tests {
 
     fn leaf_paths(v: &toml::Value, prefix: &str, out: &mut Vec<String>) {
         match v {
-            toml::Value::Table(t) => {
+            // An optional table is one settable key even when its value has several fields.
+            toml::Value::Table(t) if !OPTION_KEYS.contains(&prefix) => {
                 for (k, v) in t {
                     let p = if prefix.is_empty() {
                         k.clone()
@@ -2053,6 +2186,12 @@ mod tests {
         full.mesh.router.instruction = Some("Prefer the GPU box".into());
         full.ui.token = Some("t".into());
         full.router.jev.key_file = Some("f".into());
+        full.router.system_one = Some(SystemOne {
+            provider: SystemOneProvider::OpenRouter,
+            model: "liquid/d1.2".into(),
+            account_id: None,
+            key_file: None,
+        });
         full.router.clef.min_confidence = Some(0.4);
         full.defaults = Defaults {
             harness: Some(Harness::Agy),

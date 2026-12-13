@@ -35,6 +35,7 @@ pub const ACCOUNT_BUDGET: i64 = -32007;
 pub const METHOD_HELLO: &str = "hello";
 pub const METHOD_MESH_INVITE: &str = "mesh_invite";
 pub const METHOD_MESH_JOIN: &str = "mesh_join";
+pub const METHOD_MACHINE_SET: &str = "machine_set";
 pub const METHOD_MESH_MACHINES: &str = "mesh_machines";
 pub const METHOD_MESH_ACCOUNT: &str = "mesh_account";
 /// Moves an account's login to another Machine (Operator connections only, SPEC 22.5).
@@ -46,6 +47,28 @@ pub const METHOD_PEER_ACCOUNT_ACCEPT: &str = "account_accept";
 /// Peer call: the Holder tells the target to drop a copy after a move failed.
 pub const METHOD_PEER_ACCOUNT_ABORT: &str = "account_abort";
 pub const METHOD_MESH_DISCONNECT: &str = "mesh_disconnect";
+/// Peer calls for Remote runs (SPEC 22.6). Only a Mesh member may call them.
+///
+/// The origin asks what the host's Repo cache already has.
+pub const METHOD_PEER_REPO_STATE: &str = "peer_repo_state";
+/// The origin sends one chunk of a git bundle into the host's Repo cache.
+pub const METHOD_PEER_REPO_PUT: &str = "peer_repo_put";
+/// The origin starts a run on the host.
+pub const METHOD_PEER_SPAWN: &str = "peer_spawn";
+/// The origin reads the events of a Remote run (and its children) after a sequence number.
+pub const METHOD_PEER_RUN_EVENTS: &str = "peer_run_events";
+/// The origin reads a finished Remote run's result.
+pub const METHOD_PEER_RUN_RESULT: &str = "peer_run_result";
+/// The origin tells the host which events and result it has applied.
+pub const METHOD_PEER_RUN_ACK: &str = "peer_ack";
+/// The origin cancels a Remote run.
+pub const METHOD_PEER_RUN_CANCEL: &str = "peer_run_cancel";
+/// The origin sends a message to a Remote run.
+pub const METHOD_PEER_RUN_MESSAGE: &str = "peer_run_message";
+/// The origin accepts or rejects a Remote run at the review gate.
+pub const METHOD_PEER_RUN_REVIEW: &str = "peer_run_review";
+/// The origin prepares and reads a bundle of a Remote run's branch.
+pub const METHOD_PEER_RUN_BUNDLE: &str = "peer_run_bundle";
 pub const METHOD_STATUS: &str = "status";
 pub const METHOD_ROUTE: &str = "route";
 pub const METHOD_SPAWN_AGENT: &str = "spawn_agent";
@@ -63,6 +86,22 @@ pub const NOTIFICATION_SUBSCRIPTION_EVENT: &str = "subscription/event";
 pub const NOTIFICATION_SUBSCRIPTION_LAGGED: &str = "subscription/lagged";
 pub const METHOD_SEND_MESSAGE: &str = "send_message";
 pub const METHOD_READ_MESSAGES: &str = "read_messages";
+pub const METHOD_NATIVE_CONTROL: &str = "native_control";
+
+/// A control targets the exact live run. Approval handles expire with their turn.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NativeControl {
+    Interrupt {
+        run: String,
+    },
+    Decide {
+        run: String,
+        request_id: String,
+        allow: bool,
+    },
+}
+
 pub const METHOD_CANCEL_AGENT: &str = "cancel_agent";
 pub const METHOD_ACCEPT_RUN: &str = "accept_run";
 pub const METHOD_REJECT_RUN: &str = "reject_run";
@@ -86,6 +125,43 @@ pub const METHOD_DECIDER_GET: &str = "decider_get";
 pub const METHOD_DECIDER_SET: &str = "decider_set";
 /// Sends one live request to the decider (inspect connections only).
 pub const METHOD_DECIDER_TEST: &str = "decider_test";
+pub const METHOD_LEVELS_GET: &str = "levels_get";
+pub const METHOD_LEVELS_PUT: &str = "levels_put";
+pub const METHOD_SYSTEM_ONE_GET: &str = "system_one_get";
+pub const METHOD_SYSTEM_ONE_SET: &str = "system_one_set";
+pub const METHOD_SYSTEM_ONE_OPENROUTER_MODELS: &str = "system_one_openrouter_models";
+
+/// Updates one provider selection. A present API key is written to SO's private storage.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SystemOnePatch {
+    pub provider: Option<crate::config::SystemOneProvider>,
+    pub model: Option<String>,
+    pub account_id: Option<String>,
+    pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for SystemOnePatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SystemOnePatch([REDACTED])")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemOneView {
+    pub provider: crate::config::SystemOneProvider,
+    pub model: String,
+    pub account_id: Option<String>,
+    pub key_configured: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutLevelsParams {
+    pub levels: Vec<crate::config::Level>,
+    pub routing_instruction: String,
+}
+
 /// Lists accounts with the same details as the full harnesses view.
 pub const METHOD_ACCOUNT_LIST: &str = "account_list";
 pub const METHOD_ACCOUNT_ADD: &str = "account_add";
@@ -125,7 +201,12 @@ impl std::fmt::Debug for Request {
             .field("method", &self.method);
         if matches!(
             self.method.as_str(),
-            METHOD_HELLO | METHOD_MESH_JOIN | METHOD_MESH_ACCOUNT | METHOD_PEER_ACCOUNT_ACCEPT
+            METHOD_HELLO
+                | METHOD_MESH_JOIN
+                | METHOD_MESH_ACCOUNT
+                | METHOD_PEER_ACCOUNT_ACCEPT
+                | METHOD_SYSTEM_ONE_SET
+                | METHOD_DECIDER_SET
         ) {
             debug.field("params", &"[REDACTED]");
         } else {
@@ -200,6 +281,9 @@ pub struct MeshAccountMove {
     pub machine: String,
     #[serde(default)]
     pub force: bool,
+    /// Old supervisors reject this field before acting on a force request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified_fencing: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -207,8 +291,9 @@ pub struct MeshAccountMoveResult {
     pub name: String,
     pub machine: String,
     pub holder_epoch: u64,
-    /// The Holder could not be asked: the target has no login and needs `so account login`.
+    /// Retained for clients of the previous protocol. Verified moves return false.
     pub forced: bool,
+    /// Verified moves transfer the login and return false.
     pub login_required: bool,
 }
 
@@ -273,6 +358,14 @@ impl std::fmt::Debug for MeshInviteResult {
 
 #[derive(Serialize, Deserialize)]
 pub struct MachineRow {
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default = "machine_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub queued: Option<u32>,
     pub name: String,
     pub endpoint_id: String,
     #[serde(rename = "self")]
@@ -283,6 +376,10 @@ pub struct MachineRow {
     pub held_accounts: Option<u32>,
     pub so_version: String,
     pub status_age_s: Option<u64>,
+}
+
+fn machine_enabled() -> bool {
+    true
 }
 
 impl Request {
@@ -489,6 +586,8 @@ pub struct RouteParams {
 pub enum RouteSource {
     Clef,
     Jev,
+    #[serde(rename = "openrouter")]
+    OpenRouter,
     Heuristic,
     Pinned,
 }
@@ -498,6 +597,7 @@ impl RouteSource {
         match self {
             Self::Clef => "clef",
             Self::Jev => "jev",
+            Self::OpenRouter => "openrouter",
             Self::Heuristic => "heuristic",
             Self::Pinned => "pinned",
         }
@@ -630,6 +730,9 @@ pub struct SpawnParams {
     /// Short label for the UI.
     #[serde(default)]
     pub name: Option<String>,
+    /// Mesh Machine to run on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -769,7 +872,15 @@ pub struct UsageTotals {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MachineAttempt {
+    pub machine: String,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RunView {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub machine_attempts: Vec<MachineAttempt>,
     pub run_id: String,
     /// Session the run belongs to.
     #[serde(default)]
@@ -823,6 +934,9 @@ pub struct RunView {
     /// Messages sent to or from the run, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<MessageView>,
+    /// The Mesh Machine that runs it, for a Remote run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 /// Result of `join_run`: the command a person runs to join a run. Secrets travel only in

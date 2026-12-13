@@ -87,6 +87,7 @@ impl Members {
                 account: account.name.clone(),
                 endpoint_id: self.key.public(),
                 epoch: 1,
+                proof: None,
             },
         )?;
         self.account_set(&mut staged, &account.name, definition)?;

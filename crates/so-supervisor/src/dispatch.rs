@@ -11,11 +11,12 @@ use so_core::SessionKind;
 use so_core::proto::{
     HelloParams, HelloResult, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_ACCEPT_RUN,
     METHOD_ACCOUNT_LIST, METHOD_CANCEL_AGENT, METHOD_CANCEL_WORKFLOW, METHOD_DECIDER_GET,
-    METHOD_DECIDER_SET, METHOD_DECIDER_TEST, METHOD_GET_RUN, METHOD_JOIN_RUN, METHOD_LIST_AGENTS,
-    METHOD_LIST_HARNESSES, METHOD_LIST_RUNS, METHOD_NOT_FOUND, METHOD_READ_MESSAGES,
-    METHOD_REJECT_RUN, METHOD_ROUTE, METHOD_SEND_MESSAGE, METHOD_STATUS, METHOD_SUBSCRIBE,
-    METHOD_UI_START, METHOD_UNSUBSCRIBE, METHOD_WAIT_AGENT, METHOD_WORKFLOW_STATUS, NOT_FOUND,
-    Notification, Request, Response, RpcError, StatusResult,
+    METHOD_DECIDER_SET, METHOD_DECIDER_TEST, METHOD_GET_RUN, METHOD_JOIN_RUN, METHOD_LEVELS_GET,
+    METHOD_LEVELS_PUT, METHOD_LIST_AGENTS, METHOD_LIST_HARNESSES, METHOD_LIST_RUNS,
+    METHOD_NOT_FOUND, METHOD_READ_MESSAGES, METHOD_REJECT_RUN, METHOD_ROUTE, METHOD_SEND_MESSAGE,
+    METHOD_STATUS, METHOD_SUBSCRIBE, METHOD_SYSTEM_ONE_GET, METHOD_SYSTEM_ONE_SET, METHOD_UI_START,
+    METHOD_UNSUBSCRIBE, METHOD_WAIT_AGENT, METHOD_WORKFLOW_STATUS, NOT_FOUND, Notification,
+    Request, Response, RpcError, StatusResult,
 };
 use so_store::SessionRow;
 use subtle::ConstantTimeEq;
@@ -422,7 +423,12 @@ const INSPECT_METHODS: &[&str] = &[
     METHOD_DECIDER_SET,
     METHOD_DECIDER_TEST,
 ];
-const OPERATOR_RUN_METHODS: &[&str] = &[METHOD_ACCEPT_RUN, METHOD_REJECT_RUN, METHOD_SEND_MESSAGE];
+const OPERATOR_RUN_METHODS: &[&str] = &[
+    so_core::proto::METHOD_NATIVE_CONTROL,
+    METHOD_ACCEPT_RUN,
+    METHOD_REJECT_RUN,
+    METHOD_SEND_MESSAGE,
+];
 
 /// Every other method, run on a clone of the context.
 pub(crate) async fn handle_other(
@@ -437,9 +443,17 @@ pub(crate) async fn handle_other(
         return into_response(req.id, result);
     }
     let account_operator_method = crate::handlers::accounts::OPERATOR_METHODS.contains(&method);
+    let models_method = method == so_core::proto::METHOD_SYSTEM_ONE_OPENROUTER_MODELS;
+    let settings_method = matches!(
+        method,
+        METHOD_LEVELS_GET | METHOD_LEVELS_PUT | METHOD_SYSTEM_ONE_GET | METHOD_SYSTEM_ONE_SET
+    );
     let inspect_allowed = INSPECT_METHODS.contains(&method)
         || (ctx.is_operator()
-            && (account_operator_method || OPERATOR_RUN_METHODS.contains(&method)));
+            && (account_operator_method
+                || settings_method
+                || models_method
+                || OPERATOR_RUN_METHODS.contains(&method)));
     let r = if !ctx.greeted {
         Err(RpcError::new(INVALID_REQUEST, "hello required"))
     } else if [
@@ -458,7 +472,7 @@ pub(crate) async fn handle_other(
                 req.method
             ),
         ))
-    } else if account_operator_method && !ctx.is_operator() {
+    } else if (account_operator_method || settings_method || models_method) && !ctx.is_operator() {
         Err(RpcError::new(
             INVALID_REQUEST,
             "an operator connection is required",
@@ -475,6 +489,19 @@ pub(crate) async fn handle_other(
         .contains(&req.method.as_str())
     {
         handle_decider(state, &req.method, req.params).await
+    } else if models_method {
+        so_router::system_one::openrouter_models(&state.http)
+            .await
+            .map_err(|message| RpcError::new(so_core::proto::UNAVAILABLE, message))
+            .and_then(|models| serde_json::to_value(models).map_err(internal))
+    } else if settings_method {
+        let state = Arc::clone(state);
+        tokio::task::spawn_blocking(move || {
+            handle_router_settings(&state, req.method.as_str(), req.params)
+        })
+        .await
+        .map_err(internal)
+        .and_then(|result| result)
     } else if req.method == METHOD_STATUS {
         status_result(state)
             .await
@@ -490,6 +517,34 @@ pub(crate) async fn handle_other(
         ))
     };
     into_response(req.id, r)
+}
+
+fn handle_router_settings(
+    state: &SupervisorState,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    use crate::services::{config, system_one};
+    match method {
+        METHOD_LEVELS_GET => serde_json::to_value(config::get_levels(state)?).map_err(internal),
+        METHOD_LEVELS_PUT => {
+            let params: so_core::proto::PutLevelsParams = serde_json::from_value(params)
+                .map_err(|e| RpcError::new(INVALID_PARAMS, format!("invalid params: {e}")))?;
+            serde_json::to_value(config::put_levels(
+                state,
+                params.levels,
+                params.routing_instruction,
+            )?)
+            .map_err(internal)
+        }
+        METHOD_SYSTEM_ONE_GET => serde_json::to_value(system_one::get(state)).map_err(internal),
+        METHOD_SYSTEM_ONE_SET => {
+            let patch = serde_json::from_value(params)
+                .map_err(|_| RpcError::new(INVALID_PARAMS, "invalid System One settings"))?;
+            serde_json::to_value(system_one::set(state, patch)?).map_err(internal)
+        }
+        _ => Err(RpcError::new(METHOD_NOT_FOUND, "unknown settings method")),
+    }
 }
 
 async fn hello(

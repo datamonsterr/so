@@ -188,9 +188,76 @@ CREATE TABLE mesh_account_flags (
 );
 ";
 
+const V16: &str = "
+-- A store-wide, strictly increasing sequence on events. A Remote run's events reach the
+-- origin by this number, so a replay after a reconnect is idempotent (SPEC 22.6).
+CREATE TABLE event_seq (id INTEGER PRIMARY KEY CHECK (id = 1), last INTEGER NOT NULL);
+ALTER TABLE events ADD COLUMN seq INTEGER;
+UPDATE events SET seq = rowid;
+INSERT INTO event_seq (id, last) SELECT 1, COALESCE(MAX(seq), 0) FROM events;
+CREATE UNIQUE INDEX idx_events_seq ON events(seq);
+-- Origin side: one row per mirrored run. `root_run_id` is NULL for the run that was
+-- dispatched and names it for the runs it spawned on the Machine. `remote_seq` is the
+-- durable cursor of the root's event stream.
+CREATE TABLE remote_runs (
+    run_id TEXT PRIMARY KEY,
+    machine TEXT NOT NULL,
+    machine_id TEXT NOT NULL,
+    remote_run_id TEXT NOT NULL,
+    root_run_id TEXT,
+    repo_id TEXT,
+    base_commit TEXT,
+    remote_branch TEXT,
+    remote_seq INTEGER NOT NULL DEFAULT 0,
+    -- What the Machine last said about joining the run, shown as `on <machine>: <command>`.
+    join_command TEXT,
+    join_cwd TEXT,
+    -- The Machine was told the result arrived (roots only); until then the follower resumes.
+    result_acked INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (machine_id, remote_run_id)
+);
+CREATE INDEX idx_remote_runs_root ON remote_runs(root_run_id);
+-- Host side: an origin cancelled a run before its spawn arrived (or while it was in flight and
+-- found nothing): a spawn with that id is refused.
+CREATE TABLE remote_cancelled (
+    origin_machine_id TEXT NOT NULL,
+    origin_run_id TEXT NOT NULL,
+    cancelled_at TEXT NOT NULL,
+    PRIMARY KEY (origin_machine_id, origin_run_id)
+);
+-- Host side: the run a Machine started for an origin. The result stays until acknowledged.
+CREATE TABLE remote_origin (
+    run_id TEXT PRIMARY KEY,
+    origin_machine_id TEXT NOT NULL,
+    origin_machine TEXT NOT NULL,
+    origin_session_id TEXT NOT NULL,
+    origin_run_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    repo_id TEXT NOT NULL,
+    base_commit TEXT NOT NULL,
+    acked_seq INTEGER NOT NULL DEFAULT 0,
+    result_acked INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (origin_machine_id, origin_run_id)
+);
+";
+
+const V17: &str = "
+ALTER TABLE remote_runs ADD COLUMN spawn_policy TEXT;
+CREATE TABLE superseded_remote_attempts(
+    id INTEGER PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    machine TEXT NOT NULL,
+    machine_id TEXT NOT NULL,
+    remote_run_id TEXT NOT NULL,
+    outcome TEXT NOT NULL DEFAULT 'superseded',
+    cancelled INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(run_id,machine_id)
+);
+";
+
 /// Ordered migrations; entry `i` brings the database to version `i + 1`.
 const MIGRATIONS: &[&str] = &[
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15,
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17,
 ];
 
 /// Latest schema version known to this build.
@@ -277,5 +344,48 @@ mod tests {
             )
             .unwrap();
         assert!(hash.is_none());
+    }
+
+    #[test]
+    fn event_sequence_migrates_from_v15_and_keeps_order() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in super::MIGRATIONS.iter().take(15) {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 15;
+             INSERT INTO events (id, session_id, run_id, ts, type, data_json)
+                 VALUES ('a', 's', 'r', '2026-01-01T00:00:00Z', 'progress', '{}'),
+                        ('b', 's', 'r', '2026-01-01T00:00:01Z', 'progress', '{}');",
+        )
+        .unwrap();
+        super::migrate(&mut conn).unwrap();
+        let seqs: Vec<i64> = conn
+            .prepare("SELECT seq FROM events ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(seqs, vec![1, 2]);
+        let last: i64 = conn
+            .query_row("SELECT last FROM event_seq WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(last, 2);
+        assert!(
+            conn.execute(
+                "INSERT INTO events (id, session_id, ts, type, data_json, seq)
+                 VALUES ('c', 's', 't', 'progress', '{}', 2)",
+                [],
+            )
+            .is_err(),
+            "a sequence number is never reused"
+        );
+        for table in ["remote_runs", "remote_origin"] {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap();
+        }
     }
 }

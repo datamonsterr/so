@@ -14,6 +14,8 @@ mod lines;
 pub mod lock;
 #[cfg(target_os = "linux")]
 mod mesh;
+#[cfg(target_os = "linux")]
+pub use mesh::{operator_invite, operator_machines};
 pub mod notify;
 mod operator_token;
 pub mod reconcile;
@@ -65,4 +67,23 @@ pub async fn run_daemon_with(
         });
     Supervisor::start(opts).await?.wait().await;
     Ok(())
+}
+
+/// No local Mesh transport is available on this platform.
+#[cfg(not(target_os = "linux"))]
+pub async fn operator_machines(
+    _: &std::sync::Arc<SupervisorState>,
+) -> std::result::Result<Vec<so_core::proto::MachineRow>, so_core::proto::RpcError> {
+    Ok(Vec::new())
+}
+
+/// A native non-Linux supervisor cannot issue a Linux Mesh invite.
+#[cfg(not(target_os = "linux"))]
+pub async fn operator_invite(
+    _: &std::sync::Arc<SupervisorState>,
+) -> std::result::Result<serde_json::Value, so_core::proto::RpcError> {
+    Err(so_core::proto::RpcError::new(
+        so_core::proto::UNAVAILABLE,
+        "mesh_unsupported",
+    ))
 }

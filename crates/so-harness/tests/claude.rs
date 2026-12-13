@@ -48,6 +48,42 @@ fn script(steps: &[Value]) -> String {
     steps.iter().map(|s| format!("{s}\n")).collect()
 }
 
+#[test]
+fn claude_launch_enables_partial_stream_events() {
+    let spec = LaunchSpec {
+        run_id: "r".into(),
+        run_dir: PathBuf::from("/tmp/run"),
+        cwd: PathBuf::from("/tmp"),
+        account: AccountFile::new("claude-a", Harness::Claude, "~/.claude", "claude").unwrap(),
+        launch: Launch {
+            pass_env: vec![],
+            program: PathBuf::from("claude"),
+            vars: vec![],
+            argv_prefix: vec![],
+            extra_args: vec![],
+        },
+        model: None,
+        effort: None,
+        resume: None,
+        fork: false,
+        prompt: "x".into(),
+        system_addendum: String::new(),
+        output_schema: None,
+        max_turns: None,
+        mcp: McpServerSpec {
+            command: "so".into(),
+            args: vec![],
+            env: Default::default(),
+        },
+        agent: Default::default(),
+    };
+    assert!(
+        so_harness::claude::build_args(&spec, "sid")
+            .iter()
+            .any(|arg| arg == "--include-partial-messages")
+    );
+}
+
 struct Rig {
     dir: tempfile::TempDir,
 }
@@ -236,27 +272,25 @@ async fn normal_run_two_turns_and_transcript() {
         [
             SessionStarted { .. },
             TurnStarted,
+            AssistantDelta { .. },
+            AssistantDelta { .. },
             ToolCallStarted { .. },
-            ToolCallFinished { .. },
-            AssistantMessage { .. },
+            ToolCallDelta { .. },
+            ToolCallFinishedIdentified { .. },
+            AssistantMessageReconciled { .. },
             Usage { .. },
             TurnFinished { .. }
         ]
     ));
     assert_eq!(
-        first[2],
+        first[4],
         ToolCallStarted {
             name: "Bash".into()
         }
     );
-    assert_eq!(
-        first[3],
-        ToolCallFinished {
-            name: "Bash".into(),
-            ok: true
-        }
-    );
-    assert!(matches!(&first[4], AssistantMessage { text } if text == "done"));
+    assert!(matches!(&first[5], ToolCallDelta { name, .. } if name=="Bash"));
+    assert!(matches!(&first[6], ToolCallFinishedIdentified { name, ok:true,.. } if name=="Bash"));
+    assert!(matches!(&first[7], AssistantMessageReconciled { text,.. } if text == "done"));
 
     h.control.send(SECOND).await.unwrap();
     let second = until(&mut h, is_turn).await;
@@ -264,7 +298,7 @@ async fn normal_run_two_turns_and_transcript() {
     assert!(
         second
             .iter()
-            .any(|e| matches!(e, AssistantMessage { text } if text == "PELICAN"))
+            .any(|e| matches!(e, AssistantMessageReconciled { text,.. } if text == "PELICAN"))
     );
     assert!(matches!(
         second.last(),
@@ -356,6 +390,7 @@ async fn argv_modes_and_run_files() {
         "stream-json",
         "--output-format",
         "stream-json",
+        "--include-partial-messages",
         "--dangerously-skip-permissions",
         "--session-id",
         &sid,
@@ -459,10 +494,9 @@ async fn interrupt_is_acknowledged_from_a_cloned_handle() {
         .unwrap()
         .unwrap();
     let rest = until(&mut h, is_turn).await;
-    assert!(rest.contains(&HarnessEvent::ToolCallFinished {
-        name: "Bash".into(),
-        ok: false
-    }));
+    assert!(rest.iter().any(
+        |e| matches!(e,HarnessEvent::ToolCallFinishedIdentified{name,ok:false,..} if name=="Bash")
+    ));
     let log = rig.log();
     let line: Value = serde_json::from_str(log[2]["stdin"].as_str().unwrap()).unwrap();
     assert_eq!(line["type"], "control_request");
@@ -622,11 +656,9 @@ async fn exited_is_terminal_even_if_an_escaped_process_holds_the_pipes() {
             .count(),
         1
     );
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, HarnessEvent::AssistantMessage { text } if text == "hi"))
-    );
+    assert!(events.iter().any(
+        |e| matches!(e, HarnessEvent::AssistantMessageReconciled { text,.. } if text == "hi")
+    ));
     // Clean up the escaped sleeper.
     let pid = rustix::process::Pid::from_raw(grandchild_pid(&rig) as i32).unwrap();
     let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
@@ -702,7 +734,7 @@ async fn undrained_events_never_block_shutdown() {
     let mut n = 0;
     loop {
         match next(&mut h).await {
-            HarnessEvent::AssistantMessage { .. } => n += 1,
+            HarnessEvent::AssistantMessageReconciled { .. } => n += 1,
             HarnessEvent::Exited { .. } => break,
             _ => {}
         }
@@ -738,7 +770,7 @@ async fn oversized_line_is_truncated_and_stream_continues() {
                 );
                 saw_truncated = true;
             }
-            HarnessEvent::AssistantMessage { text } => {
+            HarnessEvent::AssistantMessageReconciled { text, .. } => {
                 assert_eq!(text, "after");
                 break;
             }

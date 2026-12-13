@@ -277,6 +277,7 @@ async fn start(
             stream,
             cmd_rx: conn.cmd_rx,
             pending: HashMap::new(),
+            approvals: HashMap::new(),
             next_id: 0,
             parser: CodexParser::new(control.inner.shared.clone(), spec.output_schema.is_some()),
             transcript: conn.transcript,
@@ -402,6 +403,7 @@ async fn readyz(port: u16) -> bool {
 type Reply = oneshot::Sender<Result<Value, RpcError>>;
 
 enum Cmd {
+    Decision(String, bool, oneshot::Sender<Result<(), DriverError>>),
     Request {
         method: &'static str,
         params: Value,
@@ -435,6 +437,18 @@ pub struct CodexControl {
 }
 
 impl CodexControl {
+    pub async fn decide(&self, request_id: &str, allow: bool) -> Result<(), DriverError> {
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .cmd
+            .send(Cmd::Decision(request_id.to_owned(), allow, tx))
+            .map_err(|_| DriverError::Closed)?;
+        tokio::time::timeout(REQUEST_TIMEOUT, rx)
+            .await
+            .map_err(|_| DriverError::Other("approval timed out".into()))?
+            .map_err(|_| DriverError::Closed)?
+    }
+
     async fn request(
         &self,
         method: &'static str,
@@ -557,6 +571,8 @@ struct Conn {
     stream: futures_util::stream::SplitStream<WsStream>,
     cmd_rx: mpsc::UnboundedReceiver<Cmd>,
     pending: HashMap<u64, (Kind, Reply)>,
+    // A fresh handle prevents a delayed decision from matching a reused wire id.
+    approvals: HashMap<String, Value>,
     next_id: u64,
     parser: CodexParser,
     transcript: SharedTranscript,
@@ -580,6 +596,10 @@ impl Conn {
                         let _ = self.sink.close().await;
                         let _ = done.send(());
                         break;
+                    }
+                    Some(Cmd::Decision(key, allow, tx)) => {
+                        let result = self.decide(key, allow).await;
+                        let _ = tx.send(result);
                     }
                     Some(Cmd::Notify { method }) => {
                         self.write(json!({"method": method})).await;
@@ -623,7 +643,7 @@ impl Conn {
     }
 
     /// Sends one frame, recording it first (secrets redacted).
-    async fn write(&mut self, frame: Value) {
+    async fn write(&mut self, frame: Value) -> bool {
         let shown = redact_frame(&frame).to_string();
         let offset = record_with(&self.transcript, Dir::Out, Channel::Ws, &shown, &[], |e| {
             self.events.send(e);
@@ -642,7 +662,37 @@ impl Conn {
                 kind: ErrorKind::Other,
                 message: format!("codex websocket write failed: {e}"),
             });
+            return false;
         }
+        true
+    }
+
+    async fn decide(&mut self, request_id: String, allowed: bool) -> Result<(), DriverError> {
+        let id = self
+            .approvals
+            .remove(&request_id)
+            .ok_or_else(|| DriverError::Other("stale approval".into()))?;
+        let decision = if allowed { "accept" } else { "decline" };
+        if !self
+            .write(json!({"id":id,"result":{"decision":decision}}))
+            .await
+        {
+            return Err(DriverError::Closed);
+        }
+        self.events.send(HarnessEvent::ApprovalResolved {
+            request_id,
+            allowed,
+        });
+        Ok(())
+    }
+
+    fn current_turn(&self, params: &Value) -> bool {
+        let state = self.parser.shared();
+        state.active
+            && state.turn_id.is_some()
+            && state.thread_id.is_some()
+            && params["turnId"].as_str() == state.turn_id.as_deref()
+            && params["threadId"].as_str() == state.thread_id.as_deref()
     }
 
     async fn incoming(&mut self, text: &str) {
@@ -652,6 +702,32 @@ impl Conn {
         if let Some(v) = &v {
             let method = v["method"].as_str();
             match (method, v.get("id")) {
+                (
+                    Some(
+                        m @ ("item/commandExecution/requestApproval"
+                        | "item/fileChange/requestApproval"),
+                    ),
+                    Some(id),
+                ) if (id.is_string() || id.is_number()) && self.current_turn(&v["params"]) => {
+                    if self.approvals.values().any(|wire| wire == id) {
+                        return;
+                    }
+                    if self.approvals.len() >= 32 {
+                        reply = Some(json!({"id":id,"result":{"decision":"decline"}}));
+                    } else {
+                        let request_id = so_core::new_id();
+                        self.approvals.insert(request_id.clone(), id.clone());
+                        let details = v["params"]["command"]
+                            .as_str()
+                            .or_else(|| v["params"]["reason"].as_str())
+                            .unwrap_or("");
+                        let description = so_core::redact::redact(&format!("{m} {details}"));
+                        events.push(HarnessEvent::ApprovalRequested {
+                            request_id,
+                            description,
+                        });
+                    }
+                }
                 (Some(m), Some(id)) => {
                     events.push(HarnessEvent::Error {
                         kind: ErrorKind::Other,
@@ -680,6 +756,14 @@ impl Conn {
                 }
                 (None, None) => {}
             }
+        }
+        if events.iter().any(|e| {
+            matches!(
+                e,
+                HarnessEvent::TurnFinished { .. } | HarnessEvent::TurnStarted
+            )
+        }) {
+            self.approvals.clear();
         }
         let offset = record_with(&self.transcript, Dir::In, Channel::Ws, text, &events, |e| {
             self.events.send(e);

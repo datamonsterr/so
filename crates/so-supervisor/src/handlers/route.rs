@@ -160,9 +160,10 @@ pub async fn route_for(
     params: &RouteParams,
 ) -> Result<RouteOutcome, RpcError> {
     let agent = params.agent.clone().unwrap_or_else(|| "worker".into());
+    let routing = state.runs.routing_config();
     let env = RouteEnv {
         store: &state.store,
-        config: &state.config,
+        config: &routing.config,
         paths: &state.paths,
         http: &state.http,
         ignore_caps: false,

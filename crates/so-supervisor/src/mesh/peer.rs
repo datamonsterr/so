@@ -518,6 +518,10 @@ async fn serve_call(
     subs: Arc<ConnectionSubs>,
     mut wire: Wire,
 ) {
+    #[cfg(any(test, feature = "test-support"))]
+    if mesh.move_fault().as_deref() == Some("partition") {
+        return;
+    }
     let Ok(Ok(request)) = timeout(HANDSHAKE_TIMEOUT, wire.read::<Request>(MAX_LINE_BYTES)).await
     else {
         return;
@@ -536,6 +540,10 @@ async fn serve_call(
         METHOD_PEER_ACCOUNT_RELEASE | METHOD_PEER_ACCOUNT_ACCEPT | METHOD_PEER_ACCOUNT_ABORT
     ) {
         mesh.serve_account_move(state, conn, wire, request).await;
+        return;
+    }
+    if super::remote::is_remote_method(&request.method) {
+        mesh.serve_remote(state, conn, wire, request).await;
         return;
     }
     if matches!(request.method.as_str(), DIGEST | SYNC | MIGRATE) {

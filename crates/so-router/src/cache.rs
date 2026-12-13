@@ -127,7 +127,7 @@ mod tests {
             validated: Validated {
                 score: c,
                 complexity: c,
-                confidence: 0.9,
+                confidence: Some(0.9),
                 probabilities: BTreeMap::new(),
                 task_family: None,
                 task_family_confidence: None,

@@ -40,3 +40,13 @@ Inspect setup with CLI: `so status`, `levels list`, `agent list`. Use `agent: "<
 
 Orchestrator depth is 0; deepest run is depth 2. Spawn or start workflow steps only while depth < 2.
 Subagents use `report_progress(step, status)` each step and `ask_parent(question, options?)` for decisions; never wait for a person. Finish with the requested result schema.
+
+## Mesh
+
+Use `so machines --json` to check connectivity and loads. If the connected MCP
+server advertises `list_machines`, use it for discovery. Pass `machine` with
+a spawn only when the tool schema supports that pin. An operator can use
+`so invite`, `so join CODE`, `so machine set NAME cap 2` and
+`so account move ACCOUNT NAME`. Keep invite credentials private. Confirm
+membership and account moves with the owner. A partition cannot establish
+exclusive login custody. See docs/guide/mesh.md.

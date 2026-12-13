@@ -13,6 +13,8 @@ export const EVENT_GROUPS: { id: EventGroup; label: string }[] = [
   { id: 'stalls', label: 'Stalls' },
 ]
 const GROUP_OF: Record<EventType, EventGroup> = {
+  assistant_delta: 'activity', tool_call_delta: 'activity', turn_interrupted: 'lifecycle',
+  approval_requested: 'messages', approval_resolved: 'messages',
   run_queued: 'lifecycle', run_started: 'lifecycle', state_changed: 'lifecycle', run_finished: 'lifecycle',
   attempt_started: 'lifecycle', failover: 'lifecycle', worktree_created: 'lifecycle', worktree_removed: 'lifecycle',
   review_accepted: 'lifecycle', review_rejected: 'lifecycle',

@@ -1,6 +1,7 @@
 //! The per-run event pump: harness events in, store events, ledger rows and the run's
 //! outcome out (SPEC 12).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,6 +33,34 @@ const RESUME_AFTER_DEATH: &str =
 
 /// Stderr lines kept to classify an exit.
 const STDERR_TAIL_LINES: usize = 20;
+const TOOL_DATA_BYTES: usize = 16 * 1024;
+const ASSISTANT_TEXT_BYTES: usize = 256 * 1024;
+
+fn bounded_tool_data(value: Value) -> Value {
+    let mut value = value;
+    so_core::redact::redact_json(&mut value);
+    let mut encoded = value.to_string();
+    if encoded.len() <= TOOL_DATA_BYTES {
+        return value;
+    }
+    let mut end = TOOL_DATA_BYTES;
+    while !encoded.is_char_boundary(end) {
+        end -= 1;
+    }
+    encoded.truncate(end);
+    json!({"truncated": true, "preview": encoded})
+}
+
+fn bounded_assistant_text(text: String) -> (String, bool) {
+    if text.len() <= ASSISTANT_TEXT_BYTES {
+        return (text, false);
+    }
+    let mut end = ASSISTANT_TEXT_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_owned(), true)
+}
 
 pub(crate) struct PumpCtx {
     pub run_id: String,
@@ -61,6 +90,8 @@ struct State {
     reprompts: u32,
     /// Transcript offset of the latest raw line.
     offset: Option<u64>,
+    /// Uncommitted suffix for incremental text; retained only until secret boundaries are clear.
+    assistant_pending: HashMap<String, so_core::redact::StreamingRedactor>,
     /// An error event seen outside a turn, used if the harness then exits.
     pending_error: Option<(ErrorKind, String)>,
     /// The latest stderr lines: a harness that dies without a result often says why there.
@@ -156,6 +187,34 @@ impl RunManager {
             }
             // Earlier stderr is not why a later exit happens.
             HarnessEvent::TurnStarted => st.stderr_tail.clear(),
+            HarnessEvent::ApprovalRequested {
+                request_id,
+                description,
+            } => {
+                self.emit_run(
+                    pc,
+                    st,
+                    EventType::ApprovalRequested,
+                    json!({ "request_id":request_id,"description":description }),
+                )
+                .await
+            }
+            HarnessEvent::ApprovalResolved {
+                request_id,
+                allowed,
+            } => {
+                self.emit_run(
+                    pc,
+                    st,
+                    EventType::ApprovalResolved,
+                    json!({ "request_id":request_id,"allowed":allowed }),
+                )
+                .await
+            }
+            HarnessEvent::TurnInterrupted => {
+                self.emit_run(pc, st, EventType::TurnInterrupted, json!({}))
+                    .await
+            }
             HarnessEvent::AssistantMessage { text } => {
                 self.emit_run(
                     pc,
@@ -164,6 +223,45 @@ impl RunManager {
                     json!({"excerpt": excerpt(&text, EXCERPT_CHARS)}),
                 )
                 .await;
+            }
+            HarnessEvent::AssistantMessageReconciled {
+                turn_id,
+                item_id,
+                text,
+            } => {
+                let tail = st
+                    .assistant_pending
+                    .remove(&item_id)
+                    .map(|mut r| r.finish())
+                    .unwrap_or_default();
+                if !tail.is_empty() {
+                    self.emit_run(pc, st, EventType::AssistantDelta, json!({"turn_id": turn_id, "item_id": item_id, "text": tail, "operation": "append"})).await;
+                }
+                let native_text = so_core::redact::redact(&text);
+                let (text, truncated) = bounded_assistant_text(native_text);
+                self.emit_run(pc, st, EventType::AssistantMessage, json!({"turn_id": turn_id, "item_id": item_id, "excerpt": excerpt(&text, EXCERPT_CHARS), "text": text, "truncated": truncated, "operation": "replace"})).await;
+            }
+            HarnessEvent::AssistantDelta {
+                turn_id,
+                item_id,
+                text,
+            } => {
+                let redactor = st
+                    .assistant_pending
+                    .entry(item_id.clone())
+                    .or_insert_with(|| so_core::redact::StreamingRedactor::new(4096));
+                let safe = redactor.push(&text);
+                if !safe.is_empty() {
+                    self.emit_run(pc, st, EventType::AssistantDelta, json!({"turn_id": turn_id, "item_id": item_id, "text": safe, "operation": "append"})).await;
+                }
+            }
+            HarnessEvent::ToolCallDelta {
+                turn_id,
+                item_id,
+                name,
+                content,
+            } => {
+                self.emit_run(pc, st, EventType::ToolCallDelta, json!({"turn_id": turn_id, "item_id": item_id, "name": name, "content": bounded_tool_data(content), "operation": "replace"})).await;
             }
             HarnessEvent::ToolCallStarted { name } => {
                 self.emit_run(pc, st, EventType::ToolCallStarted, json!({"name": name}))
@@ -177,6 +275,15 @@ impl RunManager {
                     json!({"name": name, "ok": ok}),
                 )
                 .await;
+            }
+            HarnessEvent::ToolCallFinishedIdentified {
+                turn_id,
+                item_id,
+                name,
+                ok,
+                result,
+            } => {
+                self.emit_run(pc, st, EventType::ToolCallFinished, json!({"turn_id": turn_id, "item_id": item_id, "name": name, "ok": ok, "result": result.map(bounded_tool_data)})).await;
             }
             HarnessEvent::Usage {
                 input_tokens,

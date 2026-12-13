@@ -102,7 +102,7 @@ pub struct Validated {
     pub score: f64,
     /// `score` mapped to 0 to 100, one decimal.
     pub complexity: f64,
-    pub confidence: f64,
+    pub confidence: Option<f64>,
     /// Probability per anchor, keyed "0" to "n-1".
     pub probabilities: BTreeMap<String, f64>,
     /// Selected task family, if answered and valid.
@@ -224,7 +224,9 @@ pub fn validate(data: &Value) -> Result<Validated, String> {
         task_family = Some(fam);
         if let Some(map) = tf_answer.get("probabilities").and_then(Value::as_object) {
             for (k, v) in map {
-                if let Some(p) = unit(v) {
+                if let Some(p) = unit(v)
+                    && k.parse::<TaskFamily>().is_ok()
+                {
                     task_family_probabilities.insert(k.clone(), p);
                 }
             }
@@ -238,7 +240,7 @@ pub fn validate(data: &Value) -> Result<Validated, String> {
     Ok(Validated {
         score,
         complexity: complexity_of(score, n),
-        confidence,
+        confidence: Some(confidence),
         probabilities,
         task_family,
         task_family_confidence,
@@ -249,7 +251,9 @@ pub fn validate(data: &Value) -> Result<Validated, String> {
 /// Policy gate: checks complexity confidence, and applies the confidence threshold
 /// to optional task_family independently of valid complexity.
 pub fn gate(v: &mut Validated, policy: &Policy) -> Result<(), String> {
-    if v.confidence < policy.min_confidence {
+    if v.confidence
+        .is_some_and(|confidence| confidence < policy.min_confidence)
+    {
         return Err("confidence below the configured threshold".into());
     }
     gate_task_family(v, policy);
@@ -498,7 +502,12 @@ impl DeciderClient<'_> {
         deadline: Instant,
     ) -> Result<DeciderDecision, Failed> {
         let name = self.backend.name();
-        let payload = build_payload(model, req);
+        let clairic = self.backend == Decider::Clef && matches!(model, "clairic" | "clairic-flash");
+        let payload = if clairic {
+            crate::system_one::clairic_payload(model, req)
+        } else {
+            build_payload(model, req)
+        };
         let mut last = String::new();
         for n in 0..2 {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -518,12 +527,18 @@ impl DeciderClient<'_> {
                     let answered = data
                         .get("model")
                         .and_then(Value::as_str)
+                        .filter(|m| !m.contains(self.key))
                         .filter(|m| match self.backend {
                             Decider::Clef => m.parse::<so_core::config::ClefModel>().is_ok(),
                             Decider::Jev => !m.is_empty() && m.len() <= 200,
                         })
                         .unwrap_or(model)
                         .to_string();
+                    let validate = if clairic {
+                        crate::system_one::validate_clairic
+                    } else {
+                        validate
+                    };
                     let mut validated = validate(&data).map_err(|e| {
                         Failed::Final(DeciderFailure {
                             usage: usage.clone(),
@@ -533,11 +548,6 @@ impl DeciderClient<'_> {
                             ))
                         })
                     })?;
-                    if self.backend == Decider::Clef {
-                        validated
-                            .task_family_probabilities
-                            .retain(|key, _| key.parse::<TaskFamily>().is_ok());
-                    }
                     return match gate(&mut validated, self.policy) {
                         Ok(()) => Ok(DeciderDecision {
                             validated,
@@ -550,7 +560,7 @@ impl DeciderClient<'_> {
                             gate_task_family(&mut validated, self.policy);
                             let failure = DeciderFailure {
                                 reason: format!("{name} decision rejected: {e}"),
-                                confidence: Some(validated.confidence),
+                                confidence: validated.confidence,
                                 probabilities: validated.probabilities.clone(),
                                 usage: usage.clone(),
                                 model: Some(answered.clone()),

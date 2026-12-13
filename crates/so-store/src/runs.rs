@@ -1118,7 +1118,7 @@ impl Store {
     }
 }
 
-fn insert_run_on(conn: &Connection, r: &RunRow) -> Result<()> {
+pub(crate) fn insert_run_on(conn: &Connection, r: &RunRow) -> Result<()> {
     conn.execute(
         &format!(
             "INSERT INTO runs ({COLS}) VALUES \

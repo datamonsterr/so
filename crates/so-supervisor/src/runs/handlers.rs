@@ -106,6 +106,39 @@ pub(super) fn register(state: &Arc<SupervisorState>) {
         async move { json(m.unsubscribe_events(&ctx, params(p)?).await?) }
     });
     let m = runs.clone();
+    state
+        .router
+        .register(so_core::proto::METHOD_NATIVE_CONTROL, move |ctx, p| {
+            let m = m.clone();
+            async move {
+                use so_core::proto::NativeControl;
+                let command: NativeControl = params(p)?;
+                let run = match &command {
+                    NativeControl::Interrupt { run } | NativeControl::Decide { run, .. } => run,
+                };
+                let row = m.resolve_run(run).await?;
+                if row.id != *run || !ctx.is_operator() {
+                    return Err(RpcError::new(
+                        INVALID_REQUEST,
+                        "native control requires operator and full run id",
+                    ));
+                }
+                let control = super::lock(&m.inner.runs)
+                    .get(run)
+                    .filter(|rt| !rt.cancel_requested)
+                    .and_then(|rt| rt.live.as_ref().map(|live| live.control.clone()))
+                    .ok_or_else(|| RpcError::new(INVALID_REQUEST, "run has no live driver"))?;
+                match command {
+                    NativeControl::Interrupt { .. } => control.interrupt().await,
+                    NativeControl::Decide {
+                        request_id, allow, ..
+                    } => control.decide(&request_id, allow).await,
+                }
+                .map_err(|e| RpcError::new(INVALID_REQUEST, e.to_string()))?;
+                Ok(Value::Null)
+            }
+        });
+    let m = runs.clone();
     state.router.register(METHOD_CANCEL_AGENT, move |ctx, p| {
         let m = m.clone();
         async move {
@@ -241,7 +274,7 @@ async fn spawn_agent(m: &RunManager, ctx: ConnCtx, p: SpawnParams) -> Result<Val
         .as_ref()
         .filter(|_| wait)
         .map(|s| m.subscribe(std::slice::from_ref(s), None));
-    let (run_id, warnings) = m.spawn(&ctx, p).await?;
+    let (run_id, warnings) = m.spawn_routed(&ctx, p).await?;
     if let Some(sub) = sub.as_mut() {
         m.wait_runs(
             &ctx,

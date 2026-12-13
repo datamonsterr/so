@@ -48,6 +48,7 @@ pub fn build_args(spec: &LaunchSpec, session_id: &str) -> Vec<String> {
         "stream-json",
         "--output-format",
         "stream-json",
+        "--include-partial-messages",
         "--dangerously-skip-permissions",
     ]
     .map(String::from)
@@ -286,6 +287,9 @@ pub struct ClaudeParser {
     started: bool,
     turn_open: bool,
     tools: HashMap<String, String>,
+    stream_message_id: Option<String>,
+    stream_turn_id: Option<String>,
+    tool_blocks: HashMap<u64, String>,
     rate_limits: Option<RateLimits>,
     acks: Acks,
 }
@@ -307,6 +311,7 @@ impl ClaudeParser {
         match v["type"].as_str() {
             Some("system") if v["subtype"] == "init" => self.init(&v),
             Some("assistant") => self.assistant(&v),
+            Some("stream_event") => self.stream_event(&v),
             Some("user") => self.user(&v),
             Some("rate_limit_event") => self.rate_limit(&v),
             Some("result") => self.result(&v),
@@ -344,20 +349,117 @@ impl ClaudeParser {
             match block["type"].as_str() {
                 Some("text") => {
                     if let Some(text) = block["text"].as_str() {
-                        out.push(HarnessEvent::AssistantMessage { text: text.into() });
+                        out.push(HarnessEvent::AssistantMessageReconciled {
+                            turn_id: v["message"]["id"].as_str().map(str::to_owned),
+                            item_id: v["message"]["id"]
+                                .as_str()
+                                .unwrap_or("unknown-message")
+                                .to_owned(),
+                            text: text.into(),
+                        });
                     }
                 }
                 Some("tool_use") => {
                     let name = block["name"].as_str().unwrap_or("unknown").to_string();
-                    if let Some(id) = block["id"].as_str() {
-                        self.tools.insert(id.into(), name.clone());
+                    let id = block["id"].as_str().unwrap_or("unknown").to_owned();
+                    if id != "unknown" {
+                        self.tools.insert(id.clone(), name.clone());
                     }
-                    out.push(HarnessEvent::ToolCallStarted { name });
+                    out.push(HarnessEvent::ToolCallStarted { name: name.clone() });
+                    out.push(HarnessEvent::ToolCallDelta {
+                        turn_id: v["message"]["id"].as_str().map(str::to_owned),
+                        item_id: id,
+                        name,
+                        content: json!({"input": block["input"]}),
+                    });
                 }
                 _ => {}
             }
         }
         out
+    }
+
+    fn stream_event(&mut self, v: &Value) -> Vec<HarnessEvent> {
+        let event = &v["event"];
+        if event["type"] == "message_start" {
+            self.stream_message_id = event["message"]["id"].as_str().map(str::to_owned);
+            self.stream_turn_id = self.stream_message_id.clone();
+            self.tool_blocks.clear();
+        }
+        let turn_id = self.stream_turn_id.clone();
+        let item_id = self
+            .stream_message_id
+            .clone()
+            .unwrap_or_else(|| "unknown-message".into());
+        match event["type"].as_str() {
+            Some("content_block_delta") if event["delta"]["type"] == "text_delta" => event["delta"]
+                ["text"]
+                .as_str()
+                .map(|text| {
+                    vec![HarnessEvent::AssistantDelta {
+                        turn_id,
+                        item_id,
+                        text: text.to_owned(),
+                    }]
+                })
+                .unwrap_or_default(),
+            Some("content_block_start") if event["content_block"]["type"] == "tool_use" => {
+                let name = event["content_block"]["name"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let id = event["content_block"]["id"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let index = event["index"].as_u64().unwrap_or(0);
+                self.tool_blocks.insert(index, id.clone());
+                self.tools.insert(id.clone(), name.clone());
+                let mut out = vec![HarnessEvent::ToolCallStarted { name: name.clone() }];
+                if !event["content_block"]["input"].is_null() {
+                    out.push(HarnessEvent::ToolCallDelta {
+                        turn_id,
+                        item_id: id,
+                        name,
+                        content: json!({"input": event["content_block"]["input"]}),
+                    });
+                }
+                out
+            }
+            Some("content_block_delta") if event["delta"]["type"] == "input_json_delta" => {
+                let id = event["index"]
+                    .as_u64()
+                    .and_then(|i| self.tool_blocks.get(&i))
+                    .cloned();
+                id.map(|item_id| HarnessEvent::ToolCallDelta {
+                    turn_id,
+                    name: self
+                        .tools
+                        .get(&item_id)
+                        .cloned()
+                        .unwrap_or_else(|| "unknown".into()),
+                    item_id,
+                    content: event["delta"].clone(),
+                })
+                .into_iter()
+                .collect()
+            }
+            Some("content_block_stop") => event["index"]
+                .as_u64()
+                .and_then(|i| self.tool_blocks.remove(&i))
+                .and_then(|id| self.tools.remove(&id).map(|name| (id, name)))
+                .map(|(item_id, name)| {
+                    vec![HarnessEvent::ToolCallFinishedIdentified {
+                        turn_id,
+                        item_id,
+                        name,
+                        ok: true,
+                        result: None,
+                    }]
+                })
+                .unwrap_or_default(),
+            _ => vec![],
+        }
     }
 
     fn user(&mut self, v: &Value) -> Vec<HarnessEvent> {
@@ -366,12 +468,16 @@ impl ClaudeParser {
             .into_iter()
             .flatten()
             .filter(|b| b["type"] == "tool_result")
-            .map(|b| HarnessEvent::ToolCallFinished {
-                name: b["tool_use_id"]
-                    .as_str()
-                    .and_then(|id| self.tools.remove(id))
-                    .unwrap_or_else(|| "unknown".into()),
-                ok: !b["is_error"].as_bool().unwrap_or(false),
+            .map(|b| {
+                let id = b["tool_use_id"].as_str().unwrap_or("unknown").to_owned();
+                let name = self.tools.remove(&id).unwrap_or_else(|| "unknown".into());
+                HarnessEvent::ToolCallFinishedIdentified {
+                    turn_id: self.stream_turn_id.clone(),
+                    item_id: id,
+                    name,
+                    ok: !b["is_error"].as_bool().unwrap_or(false),
+                    result: None,
+                }
             })
             .collect()
     }
@@ -482,9 +588,10 @@ mod tests {
             .map(|e| match e {
                 SessionStarted { .. } => "start",
                 TurnStarted => "turn_start",
-                AssistantMessage { .. } => "msg",
+                AssistantMessage { .. } | AssistantMessageReconciled { .. } => "msg",
                 ToolCallStarted { .. } => "tool+",
                 ToolCallFinished { .. } => "tool-",
+                ToolCallFinishedIdentified { .. } => "tool-id",
                 Usage { .. } => "usage",
                 TurnFinished { .. } => "turn_end",
                 Error { .. } => "err",
@@ -496,8 +603,11 @@ mod tests {
             [
                 "start",
                 "turn_start",
+                "other",
+                "other",
                 "tool+",
-                "tool-",
+                "other",
+                "tool-id",
                 "msg",
                 "usage",
                 "turn_end",
@@ -514,16 +624,19 @@ mod tests {
             }
         );
         assert_eq!(
-            events[2],
+            events[4],
             ToolCallStarted {
                 name: "Bash".into()
             }
         );
         assert_eq!(
-            events[3],
-            ToolCallFinished {
+            events[6],
+            ToolCallFinishedIdentified {
+                turn_id: Some("msg_partial_1".into()),
+                item_id: "toolu_01MMMjTfoxFaHYkR7poMvrsc".into(),
                 name: "Bash".into(),
-                ok: true
+                ok: true,
+                result: None
             }
         );
         let Usage {
@@ -531,7 +644,7 @@ mod tests {
             output_tokens,
             cost,
             rate_limits,
-        } = &events[5]
+        } = &events[8]
         else {
             panic!()
         };
@@ -541,7 +654,37 @@ mod tests {
         assert_eq!(rl.five_hour_used_pct, Some(21.0));
         assert_eq!(rl.weekly_resets_at, Some(1793001600));
         assert!(
-            matches!(&events[6], TurnFinished { is_error: false, error_kind: None, result_text: Some(t), .. } if t == "done")
+            matches!(&events[9], TurnFinished { is_error: false, error_kind: None, result_text: Some(t), .. } if t == "done")
+        );
+    }
+
+    #[test]
+    fn parses_claude_partial_text_and_tool_blocks_with_ids() {
+        let mut p = ClaudeParser::default();
+        p.parse_line(
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg-2"}}}"#,
+        );
+        let text: Value = serde_json::from_str(r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"par"}}}"#).unwrap();
+        assert_eq!(
+            p.parse_line(&text.to_string()),
+            vec![HarnessEvent::AssistantDelta {
+                turn_id: Some("msg-2".into()),
+                item_id: "msg-2".into(),
+                text: "par".into()
+            }]
+        );
+        let text2: Value = serde_json::from_str(r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"tial"}}}"#).unwrap();
+        assert!(
+            matches!(&p.parse_line(&text2.to_string())[0], HarnessEvent::AssistantDelta { text, .. } if text == "tial")
+        );
+        let tool: Value = serde_json::from_str(r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tool-3","name":"Bash","input":{}}}}"#).unwrap();
+        let events = p.parse_line(&tool.to_string());
+        assert!(
+            matches!(&events[1], HarnessEvent::ToolCallDelta { item_id, .. } if item_id == "tool-3")
+        );
+        let delta: Value = serde_json::from_str(r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"x\":"}}}"#).unwrap();
+        assert!(
+            matches!(&p.parse_line(&delta.to_string())[0], HarnessEvent::ToolCallDelta { item_id, .. } if item_id == "tool-3")
         );
     }
 

@@ -87,6 +87,7 @@ export function RunTreeRow({ node, collapsedIds, expandedIds, onToggleCollapse, 
 
         {/* Harness / account / model */}
         <div className="flex min-w-0 flex-wrap items-center gap-1.5 pl-8 text-xs text-muted-foreground lg:pl-0">
+          <span>{run.machine ?? "Local"}</span>
           {run.harness && <HarnessBadge harness={run.harness} />}
           {run.account && <span className="truncate">{run.account}</span>}
           {run.model && <span className="truncate font-mono text-[11px]">{run.model}</span>}

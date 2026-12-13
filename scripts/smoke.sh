@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Real-machine smoke test of SO (SPEC 21). You run it by hand.
+# Use --mesh alone for the isolated loopback suite described in docs/guide/mesh.md.
 #
 # WARNING: this script runs real harnesses on real accounts and spends real quota. CI never
 # runs it. Use accounts you can afford to spend a few small turns on.
@@ -42,6 +43,11 @@
 # No `set -e` on purpose: a failing step is recorded and the run goes on, so the summary
 # table lists every step. Setup that guards isolation uses `die` instead.
 set -uo pipefail
+if [[ ${1:-} == --mesh ]]; then
+  [[ $# == 1 ]] || { echo "--mesh accepts no account or live options" >&2; exit 2; }
+  cd "$(dirname "$0")/.." || exit 1
+  exec cargo test --locked -p so --test mesh_join --test mesh_accounts --test mesh_account_move --test mesh_remote_run -- --test-threads=2
+fi
 
 usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 

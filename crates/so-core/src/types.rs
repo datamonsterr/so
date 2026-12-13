@@ -214,11 +214,14 @@ str_enum!(RunState, |s| CoreError::UnknownValue { kind: "run state", value: s },
 pub enum SessionKind {
     Orchestrator,
     Interactive,
+    /// A Machine's stand-in for an origin Machine's session (SPEC 22.6).
+    Remote,
 }
 
 str_enum!(SessionKind, |s| CoreError::UnknownValue { kind: "session kind", value: s }, {
     Orchestrator => "orchestrator",
     Interactive => "interactive",
+    Remote => "remote",
 });
 
 /// One routable combination of harness, model and effort (SPEC 8.2). Its text form is the
@@ -559,6 +562,11 @@ pub enum EventType {
     ToolCallStarted,
     ToolCallFinished,
     AssistantMessage,
+    AssistantDelta,
+    ApprovalRequested,
+    ApprovalResolved,
+    TurnInterrupted,
+    ToolCallDelta,
     Progress,
     MessageSent,
     QuestionAsked,
@@ -592,6 +600,11 @@ str_enum!(EventType, |s| CoreError::UnknownValue { kind: "event type", value: s 
     ToolCallStarted => "tool_call_started",
     ToolCallFinished => "tool_call_finished",
     AssistantMessage => "assistant_message",
+    AssistantDelta => "assistant_delta",
+    ApprovalRequested => "approval_requested",
+    ApprovalResolved => "approval_resolved",
+    TurnInterrupted => "turn_interrupted",
+    ToolCallDelta => "tool_call_delta",
     Progress => "progress",
     MessageSent => "message_sent",
     QuestionAsked => "question_asked",

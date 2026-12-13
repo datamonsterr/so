@@ -60,3 +60,13 @@ Delegate through `use-so-mcp`; edit setup through `so-config`.
 | Follow | `runs watch RUN`; `runs watch --workflow ID` |
 | Attach to native session | `join RUN`; `join RUN --exec` |
 | Worktrees | `worktrees list`; `worktrees prune` |
+
+## Mesh
+
+Use `so machines --json` to check connectivity and loads. If the connected MCP
+server advertises `list_machines`, use it for discovery. Pass `machine` with
+a spawn only when the tool schema supports that pin. An operator can use
+`so invite`, `so join CODE`, `so machine set NAME cap 2` and
+`so account move ACCOUNT NAME`. Keep invite credentials private. Confirm
+membership and account moves with the owner. A partition cannot establish
+exclusive login custody. See docs/guide/mesh.md.

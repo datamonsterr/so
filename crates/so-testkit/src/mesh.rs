@@ -249,6 +249,7 @@ impl MeshMachine {
             .env("SO_MESH_TEST_PEER_GATE", self.peer_gate())
             .env("SO_MESH_TEST_CLOCK", self.clock_file())
             .env("SO_MESH_TEST_MOVE_FAULT", self.move_fault())
+            .env("SO_MESH_TEST_REMOTE_FAULT", self.remote_fault())
             .env("SO_MESH_TEST_FAST_STATUS", "1")
             .env("SO_MESH_TEST_DISCOVERY", self.discovery_dir())
             .env("SO_LOG", "debug")
@@ -271,6 +272,10 @@ impl MeshMachine {
     /// A file naming a fault (`mid_transfer` or `after_install`) for the next account move.
     pub fn move_fault(&self) -> PathBuf {
         self.dir.join("move-fault")
+    }
+
+    pub fn remote_fault(&self) -> PathBuf {
+        self.dir.join("remote-fault")
     }
 
     pub fn clock_file(&self) -> PathBuf {

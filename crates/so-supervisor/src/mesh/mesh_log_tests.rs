@@ -729,9 +729,11 @@ fn one_author_may_spend_only_32_kib_on_left_entries() {
 #[test]
 fn active_members_are_capped_on_every_replica() {
     let a = SecretKey::generate();
+    let departing = SecretKey::generate();
     let mut history = History::new(a.public());
     history.append(&a, joined(&a, "a")).unwrap();
-    for index in 1..MAX_MEMBERS {
+    history.append(&a, joined(&departing, "m1")).unwrap();
+    for index in 2..MAX_MEMBERS {
         history
             .append(&a, joined(&SecretKey::generate(), &format!("m{index}")))
             .unwrap();
@@ -745,16 +747,8 @@ fn active_members_are_capped_on_every_replica() {
     stored.entries.push(signed.clone());
     assert_eq!(members_of(&stored).len(), MAX_MEMBERS);
     merge_kept_rejected(&mut history, signed);
-    // Leaving frees a slot.
-    let first = history
-        .replay()
-        .unwrap()
-        .members
-        .keys()
-        .find(|id| **id != a.public())
-        .copied()
-        .unwrap();
-    history.append(&a, left(first)).unwrap();
+    // Leaving frees a slot while the founder remains able to sign.
+    history.append(&a, left(departing.public())).unwrap();
     history.append(&a, joined(&extra, "extra")).unwrap();
 }
 
@@ -1198,6 +1192,7 @@ fn a_barred_left_does_not_take_the_honest_left_it_barred_with_it() {
     let raw = History {
         root: a.public(),
         entries: entries.clone(),
+        legacy_fences: BTreeMap::new(),
     };
     let raw_view = raw.replay().unwrap();
     assert!(!raw_view.members.contains_key(&p.public()));
@@ -1271,6 +1266,7 @@ fn a_sockpuppet_left_is_pruned_with_its_introduction() {
     let raw = History {
         root: a.public(),
         entries: entries.clone(),
+        legacy_fences: BTreeMap::new(),
     };
     let raw_view = raw.replay().unwrap();
     assert!(raw_view.rejected.contains_key(&honest.id().unwrap()));
@@ -1319,6 +1315,7 @@ fn chained_backdated_lefts_are_banned_together() {
     let raw = History {
         root: a.public(),
         entries: entries.clone(),
+        legacy_fences: BTreeMap::new(),
     };
     let raw_view = raw.replay().unwrap();
     for gone in [p, p2, r1, r2] {
@@ -1412,6 +1409,7 @@ fn account_claim(key: &SecretKey, lamport: u64) -> Signed {
             account: "shared-account".into(),
             endpoint_id: key.public(),
             epoch: 1,
+            proof: None,
         },
     )
     .unwrap()
@@ -1505,8 +1503,8 @@ fn account_holder_ties_use_the_lowest_author() {
     let a = SecretKey::generate();
     let b = SecretKey::generate();
     let mut state = AccountState::default();
-    state.claim((6, b.public(), [40; 32]), b.public(), 1);
-    state.claim((6, a.public(), [10; 32]), a.public(), 1);
+    state.claim((6, b.public(), [40; 32]), b.public(), 1, false);
+    state.claim((6, a.public(), [10; 32]), a.public(), 1, false);
     assert_eq!(state.holder(), Some(a.public().min(b.public())));
 }
 
@@ -1597,6 +1595,7 @@ fn account_removal_reclaims_a_full_authors_budget_and_converges_after_churn() {
                     account: name.into(),
                     endpoint_id: key.public(),
                     epoch: 1,
+                    proof: None,
                 },
             ));
             dropped.push(append(
@@ -1759,6 +1758,7 @@ fn holder_claim(key: &SecretKey, lamport: u64, to: &SecretKey, epoch: u64) -> Si
             account: "shared-account".into(),
             endpoint_id: to.public(),
             epoch,
+            proof: None,
         },
     )
     .unwrap()
@@ -1799,9 +1799,9 @@ fn holder_epoch_move_hands_the_account_over_and_keeps_its_definition() {
     assert_eq!(state.holder_claim(), Some((a.public(), 4)));
     assert!(state.active());
     assert_eq!(state.harness(), Some(Harness::Codex));
-    // a's later move replaces its earlier one, and its creating claim stays.
+    // A's later move must retain its earlier move as part of the authorization chain.
     entries.push(holder_claim(&a, 15, &b, 5));
-    let history = assert_converges(&a, &entries, &[&entries[entries.len() - 4].clone()]);
+    let history = assert_converges(&a, &entries, &[]);
     let state = &history.replay().unwrap().accounts["shared-account"];
     assert_eq!(state.holder_claim(), Some((b.public(), 5)));
     assert!(state.claimed_by(a.public()));
@@ -1809,63 +1809,249 @@ fn holder_epoch_move_hands_the_account_over_and_keeps_its_definition() {
 }
 
 #[test]
-fn a_stale_lower_epoch_claim_never_wins_whenever_it_arrives() {
+fn remote_signed_forced_claims_cannot_move_an_account() {
     let (a, b, c) = (
         SecretKey::generate(),
         SecretKey::generate(),
         SecretKey::generate(),
     );
-    let mut entries = moved_account_mesh(&a, &b, &c);
-    // The forced claim by b has a lower Lamport than the later epoch-2 claim by c, and the
-    // epoch-3 claim has the lowest author order, yet only the epoch decides.
-    entries.extend([
-        holder_claim(&c, 20, &c, 2),
-        holder_claim(&b, 30, &b, 3),
-        holder_claim(&a, 5_000, &c, 2),
-    ]);
-    let view = assert_converges(&a, &entries, &[]).replay().unwrap();
+    let mut history = assert_converges(&a, &moved_account_mesh(&a, &b, &c), &[]);
+    let force = Body::Holder {
+        account: "shared-account".into(),
+        endpoint_id: b.public(),
+        epoch: 2,
+        proof: None,
+    };
+    let forged = Signed::signed_by(&c, 12, force.clone())
+        .unwrap()
+        .with_body(Body::Holder {
+            account: "shared-account".into(),
+            endpoint_id: c.public(),
+            epoch: 2,
+            proof: None,
+        });
+    assert!(history.merge(vec![forged]).is_err());
+    let mut local = history.clone();
+
+    // A member's genuine signature is insufficient, including a third Machine naming
+    // the target and a former Holder trying to skip the next epoch.
+    let entries = [
+        holder_claim(&b, 13, &b, 2),
+        holder_claim(&c, 14, &b, 2),
+        holder_claim(&a, 15, &c, 3),
+        holder_claim(&b, 16, &c, 3),
+    ];
+    history.merge(entries.to_vec()).unwrap();
+    let view = history.replay().unwrap();
     assert_eq!(
         view.accounts["shared-account"].holder_claim(),
-        Some((b.public(), 3))
+        Some((a.public(), 1))
     );
+    for entry in &entries {
+        assert!(view.rejected.contains_key(&entry.id().unwrap()));
+    }
+    assert!(history.clone().checked(a.public()).is_err());
+    assert!(local.append(&b, force).is_err());
 }
 
 #[test]
-fn concurrent_claims_of_one_epoch_resolve_to_one_holder_on_every_replica() {
+fn holder_handoffs_require_predecessors_even_when_received_out_of_order() {
     let (a, b, c) = (
         SecretKey::generate(),
         SecretKey::generate(),
         SecretKey::generate(),
     );
-    let mut entries = moved_account_mesh(&a, &b, &c);
-    // b and c both force epoch 2 at the same Lamport: one winner, whatever the delivery.
-    entries.extend([holder_claim(&b, 20, &b, 2), holder_claim(&c, 20, &c, 2)]);
-    let view = assert_converges(&a, &entries, &[]).replay().unwrap();
-    let (holder, epoch) = view.accounts["shared-account"].holder_claim().unwrap();
-    assert_eq!(epoch, 2);
-    assert_eq!(holder, b.public().min(c.public()));
+    let mut history = assert_converges(&a, &moved_account_mesh(&a, &b, &c), &[]);
+    let mut source = history.clone();
+    let mut handoffs = Vec::new();
+    for (from, to, epoch) in [(&a, &b, 2), (&b, &c, 3), (&c, &a, 4), (&a, &b, 5)] {
+        source
+            .append(from, holder_claim(from, 1, to, epoch).data.body)
+            .unwrap();
+        handoffs.push(source.entries.last().unwrap().clone());
+    }
+    let to_b = handoffs.remove(0);
+    history.merge(handoffs.into_iter().rev().collect()).unwrap();
+    assert_eq!(
+        history.replay().unwrap().accounts["shared-account"].holder_claim(),
+        Some((a.public(), 1))
+    );
+
+    history.merge(vec![to_b]).unwrap();
+    let restarted: History =
+        serde_json::from_slice(&serde_json::to_vec(&history).unwrap()).unwrap();
+    assert_eq!(
+        restarted.replay().unwrap().accounts["shared-account"].holder_claim(),
+        Some((b.public(), 5))
+    );
+    let replay = restarted.shareable(&restarted.replay().unwrap()).unwrap();
+    assert_eq!(
+        replay.checked(a.public()).unwrap().digest().unwrap(),
+        history.digest().unwrap()
+    );
 }
 
 #[test]
-fn an_equal_epoch_tie_names_the_lowest_author_as_the_claim_writer() {
-    let (a, b, c) = (
-        SecretKey::generate(),
-        SecretKey::generate(),
-        SecretKey::generate(),
+fn a_later_self_claim_cannot_replace_the_creation_proof() {
+    let (a, b) = (SecretKey::generate(), SecretKey::generate());
+    let mut history = mesh_with_b(&a, &b);
+    history.append(&a, account_claim(&a, 3).data.body).unwrap();
+    history
+        .append(
+            &a,
+            account_edit_body(account_initial(so_core::Harness::Codex, 2)),
+        )
+        .unwrap();
+    history
+        .append(&a, holder_claim(&a, 1, &b, 2).data.body)
+        .unwrap();
+    history.merge(vec![account_claim(&a, 20)]).unwrap();
+    assert_eq!(
+        history.replay().unwrap().accounts["shared-account"].holder_claim(),
+        Some((b.public(), 2))
     );
-    let mut entries = moved_account_mesh(&a, &b, &c);
-    // b and c claim epoch 2 at one Lamport, each naming the other as Holder.
-    entries.extend([holder_claim(&b, 20, &c, 2), holder_claim(&c, 20, &b, 2)]);
-    let (low, high) = if b.public() < c.public() {
-        (&b, &c)
-    } else {
-        (&c, &b)
+}
+
+#[test]
+fn an_explicit_handoff_proof_must_link_the_actual_preceding_claim() {
+    let (a, b) = (SecretKey::generate(), SecretKey::generate());
+    let mut history = mesh_with_b(&a, &b);
+    history.append(&a, account_claim(&a, 3).data.body).unwrap();
+    history
+        .append(
+            &a,
+            account_edit_body(account_initial(so_core::Harness::Codex, 2)),
+        )
+        .unwrap();
+    let missing_proof = holder_claim(&a, 5, &b, 2);
+    let wrong_predecessor = Signed::signed_by(
+        &a,
+        6,
+        Body::Holder {
+            account: "shared-account".into(),
+            endpoint_id: b.public(),
+            epoch: 2,
+            proof: Some(HolderProof::Handoff {
+                previous: data_encoding::BASE32_NOPAD.encode(&[0; 32]),
+            }),
+        },
+    )
+    .unwrap();
+    let unsigned = Body::Holder {
+        account: "shared-account".into(),
+        endpoint_id: b.public(),
+        epoch: 2,
+        proof: None,
     };
-    let view = assert_converges(&a, &entries, &[]).replay().unwrap();
-    let state = &view.accounts["shared-account"];
-    assert_eq!(state.holder_author(), Some(low.public()));
-    // The winning claim is the one `low` wrote, and it names `high`.
-    assert_eq!(state.holder_claim(), Some((high.public(), 2)));
+    history
+        .merge(vec![missing_proof, wrong_predecessor])
+        .unwrap();
+    assert_eq!(
+        history.replay().unwrap().accounts["shared-account"].holder_claim(),
+        Some((a.public(), 1))
+    );
+    history.append(&a, unsigned).unwrap();
+    assert_eq!(
+        history.replay().unwrap().accounts["shared-account"].holder_claim(),
+        Some((b.public(), 2))
+    );
+}
+
+#[test]
+fn upgrade_fences_a_persisted_unproven_takeover_across_restarts() {
+    let (a, b, c) = (
+        SecretKey::generate(),
+        SecretKey::generate(),
+        SecretKey::generate(),
+    );
+    let mut old = History::new(a.public());
+    old.entries = moved_account_mesh(&a, &b, &c);
+    old.entries.push(holder_claim(&b, 12, &b, 2));
+
+    // Check the old Holder with a stale pre-crash projection and the forced target
+    // that already signed in under the old rules.
+    for (machine, local_name, holder, epoch) in [(&a, "a", "a", 1), (&b, "b", "b", 2)] {
+        assert_upgraded_projection(&old, machine, local_name, holder, epoch, ("b", 2, false));
+    }
+}
+
+#[test]
+fn upgrade_keeps_a_provable_legacy_move_and_fences_an_incomplete_chain() {
+    let (a, b, c) = (
+        SecretKey::generate(),
+        SecretKey::generate(),
+        SecretKey::generate(),
+    );
+    let mut old = History::new(a.public());
+    old.entries = moved_account_mesh(&a, &b, &c);
+    old.entries
+        .extend([holder_claim(&a, 12, &b, 2), holder_claim(&b, 13, &c, 3)]);
+    assert_upgraded_projection(&old, &c, "c", "c", 3, ("c", 3, true));
+
+    // Legacy compaction kept only A's latest move and therefore discarded epoch 2.
+    old.entries.remove(old.entries.len() - 2);
+    old.entries
+        .extend([holder_claim(&c, 14, &a, 4), holder_claim(&a, 15, &b, 5)]);
+    assert_upgraded_projection(&old, &b, "b", "b", 5, ("b", 5, false));
+}
+
+fn assert_upgraded_projection(
+    old: &History,
+    machine: &SecretKey,
+    local_name: &str,
+    holder: &str,
+    epoch: u64,
+    expected: (&str, u64, bool),
+) {
+    use so_core::{AccountFile, Config, Harness, Paths};
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::from_dir(dir.path().join("config"));
+    let mut config = Config::default();
+    config.accounts.wrapper_dir = dir.path().join("bin").display().to_string();
+    config.save(&paths).unwrap();
+    let home = dir.path().join("credential-home");
+    std::fs::create_dir(&home).unwrap();
+    let auth = home.join("auth.json");
+    let fixture = b"legacy-credential-fixture";
+    std::fs::write(&auth, fixture).unwrap();
+    let mut account = AccountFile::new(
+        "shared-account",
+        Harness::Codex,
+        home.to_str().unwrap(),
+        "codex",
+    )
+    .unwrap();
+    account.holder = Some(holder.to_owned());
+    account.holder_epoch = Some(epoch);
+    account.local_machine = Some(local_name.to_owned());
+    account.held_here = Some(true);
+    account.save(&paths).unwrap();
+
+    let store = so_store::Store::open(paths.state_db()).unwrap();
+    store
+        .write_mesh_history(&serde_json::to_string(old).unwrap(), None)
+        .unwrap();
+    for _ in 0..2 {
+        let _members = super::super::members::Members::load(
+            &paths.config_dir,
+            None,
+            [0; 32],
+            machine.clone(),
+            store.clone(),
+        )
+        .unwrap();
+        let account = AccountFile::load(&paths.account_file("shared-account")).unwrap();
+        assert_eq!(
+            (
+                account.holder.as_deref().unwrap(),
+                account.holder_epoch.unwrap(),
+                account.held_here == Some(true)
+            ),
+            expected
+        );
+        assert_eq!(std::fs::read(&auth).unwrap(), fixture);
+    }
 }
 
 #[test]
@@ -1908,19 +2094,10 @@ fn a_removed_members_move_claims_are_barred_with_the_rest_of_its_entries() {
 }
 
 #[test]
-fn a_move_claim_is_bounded_like_any_account_entry() {
+fn move_claims_are_retained_within_the_account_budget() {
     let (a, b) = (SecretKey::generate(), SecretKey::generate());
     let mut history = mesh_with_b(&a, &b);
-    history
-        .append(
-            &a,
-            Body::Holder {
-                account: "shared-account".into(),
-                endpoint_id: a.public(),
-                epoch: 1,
-            },
-        )
-        .unwrap();
+    history.append(&a, account_claim(&a, 3).data.body).unwrap();
     history
         .append(
             &a,
@@ -1929,23 +2106,12 @@ fn a_move_claim_is_bounded_like_any_account_entry() {
         .unwrap();
     let before = history.entries.len();
     for epoch in 2..40 {
+        let (from, to) = if epoch % 2 == 0 { (&a, &b) } else { (&b, &a) };
         history
-            .append(
-                &a,
-                Body::Holder {
-                    account: "shared-account".into(),
-                    endpoint_id: if epoch % 2 == 0 {
-                        b.public()
-                    } else {
-                        a.public()
-                    },
-                    epoch,
-                },
-            )
+            .append(from, holder_claim(from, 1, to, epoch).data.body)
             .unwrap();
     }
-    // Moves of one account by one author keep a single entry.
-    assert_eq!(history.entries.len(), before + 1);
+    assert_eq!(history.entries.len(), before + 38);
     assert_eq!(
         history.replay().unwrap().accounts["shared-account"].holder_claim(),
         Some((a.public(), 39))

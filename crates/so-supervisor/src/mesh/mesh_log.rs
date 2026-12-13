@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use so_core::config::valid_machine_name;
 use so_core::proto::{ACCOUNT_BUDGET, RpcError};
 
-use super::account_log::{AccountField, AccountState};
+use super::account_log::{AccountField, AccountState, LegacyFence};
 use super::{Address, invalid, unavailable};
 
 pub(super) const MAX_LOG_BYTES: usize = 512 * 1024;
@@ -38,6 +38,18 @@ type Id = [u8; 32];
 pub(super) struct History {
     pub root: EndpointId,
     pub entries: Vec<Signed>,
+    /// Local migration state. A peer can never supply it, including during a Mesh join.
+    #[serde(skip)]
+    legacy_fences: BTreeMap<String, LegacyFence>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredHistory<T> {
+    #[serde(flatten)]
+    history: T,
+    /// Absence identifies a local log persisted before handoff authorization.
+    #[serde(default)]
+    legacy_fences: Option<BTreeMap<String, LegacyFence>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -90,10 +102,20 @@ pub(super) enum Body {
         account: String,
         endpoint_id: EndpointId,
         epoch: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<HolderProof>,
     },
     Merge {
         entries: Vec<String>,
     },
+}
+
+/// Binds the Holder's signed authorization to the exact predecessor it supersedes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum HolderProof {
+    Creation,
+    Handoff { previous: String },
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -113,13 +135,8 @@ impl Body {
                 Some(Setting::Account(account, kind, subkey))
             }
             Self::AccountRemoved { account } => Some(Setting::Account(account, "removed", "")),
-            // The epoch-1 claim creates the account and stays: later claims, which can only
-            // come from a move, replace each other per author under their own setting.
-            Self::Holder { account, epoch, .. } => Some(Setting::Account(
-                account,
-                if *epoch == 1 { "holder" } else { "holder_move" },
-                "",
-            )),
+            // Keep Holder claims as a chain. Replacing even the creating self-claim
+            // would remove the signed basis of every handoff that followed it.
             _ => None,
         }
     }
@@ -372,13 +389,23 @@ impl Signed {
                 account,
                 endpoint_id,
                 epoch,
+                proof,
             } => {
-                // Epoch 1 creates the account for its author. A later epoch comes from a move
-                // (written by the old Holder) or a forced move (by the new one).
+                // Epoch 1 creates the account for its author. Replay authorizes later
+                // epochs against the previous Holder.
                 so_core::account::validate_account_name(account).is_ok()
                     && match *epoch {
-                        1 => *endpoint_id == self.data.author,
-                        2..=MAX_EPOCH => true,
+                        1 => {
+                            *endpoint_id == self.data.author
+                                && matches!(proof, None | Some(HolderProof::Creation))
+                        }
+                        2..=MAX_EPOCH => match proof {
+                            None => true,
+                            Some(HolderProof::Handoff { previous }) => {
+                                decode_id(previous).is_some()
+                            }
+                            Some(HolderProof::Creation) => false,
+                        },
                         _ => false,
                     }
             }
@@ -436,7 +463,51 @@ impl History {
         Self {
             root,
             entries: Vec::new(),
+            legacy_fences: BTreeMap::new(),
         }
+    }
+
+    pub fn decode_stored(data: &str) -> Result<(Self, bool), RpcError> {
+        let StoredHistory {
+            mut history,
+            legacy_fences,
+        } = serde_json::from_str::<StoredHistory<Self>>(data)
+            .map_err(|_| invalid("mesh_log_invalid"))?;
+        if let Some(fences) = legacy_fences {
+            history.legacy_fences = fences;
+            return Ok((history, false));
+        }
+
+        // A legacy winner that the verified replay cannot reproduce must not grant
+        // access or allow an earlier Holder to start using its old credentials again.
+        history.check_budget()?;
+        for entry in &history.entries {
+            entry.verify()?;
+        }
+        let legacy = history.replay_set(true)?;
+        let verified = history.replay()?;
+        for (name, account) in legacy.accounts {
+            if let Some(fence) = account.winning_fence()
+                && verified
+                    .accounts
+                    .get(&name)
+                    .and_then(AccountState::winning_fence)
+                    .as_ref()
+                    != Some(&fence)
+            {
+                tracing::warn!(account = %name, epoch = fence.epoch, "Legacy Mesh Holder has no verified handoff chain; account access blocked");
+                history.legacy_fences.insert(name, fence);
+            }
+        }
+        Ok((history, true))
+    }
+
+    pub fn encode_stored(&self) -> Result<String, RpcError> {
+        serde_json::to_string(&StoredHistory {
+            history: self,
+            legacy_fences: Some(self.legacy_fences.clone()),
+        })
+        .map_err(|_| unavailable("mesh_log_storage_failure"))
     }
 
     fn next_lamport(&self, left: bool) -> u64 {
@@ -450,8 +521,31 @@ impl History {
             .min(top)
     }
 
-    pub fn append(&mut self, key: &SecretKey, body: Body) -> Result<(), RpcError> {
+    pub fn append(&mut self, key: &SecretKey, mut body: Body) -> Result<(), RpcError> {
         let view = self.replay()?;
+        if let Body::Holder {
+            account,
+            epoch,
+            proof,
+            ..
+        } = &mut body
+        {
+            *proof = Some(if *epoch == 1 {
+                HolderProof::Creation
+            } else {
+                let authority = view
+                    .accounts
+                    .get(account)
+                    .and_then(AccountState::handoff_authority)
+                    .ok_or_else(|| invalid("mesh_log_invalid"))?;
+                if authority.holder != key.public() || authority.epoch + 1 != *epoch {
+                    return Err(invalid("mesh_log_invalid"));
+                }
+                HolderProof::Handoff {
+                    previous: data_encoding::BASE32_NOPAD.encode(&authority.order.2),
+                }
+            });
+        }
         let left = matches!(body, Body::Left { .. });
         let body = match body {
             Body::Left { endpoint_id, .. } => {
@@ -754,6 +848,7 @@ impl History {
         let mut candidate = History {
             root: self.root,
             entries: self.entries.iter().cloned().chain(fresh).collect(),
+            legacy_fences: self.legacy_fences.clone(),
         };
         loop {
             let reach = Self::reachable(&candidate.entries, self.root)?;
@@ -772,7 +867,7 @@ impl History {
                 kept.push(entry);
             }
             candidate.entries = kept;
-            let view = candidate.replay_set()?;
+            let view = candidate.replay_set(false)?;
             if !view.barred.is_empty() {
                 changed = true;
                 let mut kept = Vec::with_capacity(candidate.entries.len());
@@ -795,6 +890,7 @@ impl History {
         // What was stored stays; new entries fit the budget, revocations first so that
         // only they may use the headroom the other entries leave.
         let mut merged = History::new(self.root);
+        merged.legacy_fences.clone_from(&self.legacy_fences);
         let mut fresh = Vec::new();
         for entry in candidate.entries {
             if before.contains(&entry.id()?) {
@@ -960,11 +1056,12 @@ impl History {
     /// `Left` that bars others and is then barred itself is banned and the run restarts.
     pub fn replay(&self) -> Result<View, RpcError> {
         self.check_budget()?;
-        self.replay_set()
+        self.replay_set(false)
     }
 
-    /// `replay` without the size check, for a candidate set that is trimmed afterwards.
-    fn replay_set(&self) -> Result<View, RpcError> {
+    /// Replays a candidate before budget trimming. Legacy resolution is used only to
+    /// recover the previous on-disk projection during upgrade.
+    fn replay_set(&self, legacy: bool) -> Result<View, RpcError> {
         let mut stamps: BTreeMap<Id, (u64, EndpointId, bool)> = BTreeMap::new();
         let mut ids = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
@@ -1093,36 +1190,34 @@ impl History {
                 .copied()
                 .collect();
             if culprits.is_empty() {
-                return Ok(Self::finish(
-                    active,
+                let view = View {
                     fields,
-                    &items,
-                    reasons,
+                    rejected: reasons,
                     barred,
                     #[cfg(test)]
                     passes,
-                ));
+                    ..View::default()
+                };
+                return Ok(self.finish(active, &items, view, legacy));
             }
             banned.extend(culprits);
         }
     }
 
     fn finish(
+        &self,
         active: BTreeMap<EndpointId, ((u64, EndpointId, Id), Machine)>,
-        fields: BTreeMap<(EndpointId, &'static str), Field>,
         items: &[Item<'_>],
-        rejected: BTreeMap<Id, &'static str>,
-        barred: BTreeSet<Id>,
-        #[cfg(test)] passes: usize,
+        mut view: View,
+        legacy: bool,
     ) -> View {
         let mut names = BTreeSet::new();
         let mut ordered_members = active.into_iter().collect::<Vec<_>>();
         ordered_members.sort_unstable_by_key(|(_, (order, _))| *order);
-        let mut name_clashes = Vec::new();
-        let members = ordered_members
+        view.members = ordered_members
             .into_iter()
             .map(|(id, (_, mut machine))| {
-                if let Some(Field::Name(name)) = fields.get(&(id, "name")) {
+                if let Some(Field::Name(name)) = view.fields.get(&(id, "name")) {
                     machine.name.clone_from(name);
                 }
                 if !names.insert(machine.name.clone()) {
@@ -1133,7 +1228,7 @@ impl History {
                             &machine.name[..machine.name.len().min(32 - suffix.len())]
                         );
                         if names.insert(candidate.clone()) {
-                            name_clashes.push((id, candidate.clone()));
+                            view.name_clashes.push((id, candidate.clone()));
                             machine.name = candidate;
                             break;
                         }
@@ -1142,47 +1237,77 @@ impl History {
                 (id, machine)
             })
             .collect();
-        let mut accounts = BTreeMap::<String, AccountState>::new();
+        let mut present = BTreeSet::new();
         for item in items {
             let (_, _, author, id) = item.key;
-            if rejected.contains_key(&id) {
+            if view.rejected.contains_key(&id) {
                 continue;
             }
             let order = (item.lamport, author, id);
             match item.body {
-                Body::AccountSet { account, field } => accounts
+                Body::Joined { address, .. } => {
+                    present.insert(address.endpoint_id);
+                }
+                Body::Left { endpoint_id, .. } => {
+                    present.remove(endpoint_id);
+                }
+                Body::AccountSet { account, field } => view
+                    .accounts
                     .entry(account.clone())
                     .or_default()
                     .set(order, field),
-                Body::AccountRemoved { account } => {
-                    accounts.entry(account.clone()).or_default().remove(order)
-                }
+                Body::AccountRemoved { account } => view
+                    .accounts
+                    .entry(account.clone())
+                    .or_default()
+                    .remove(order),
                 Body::Holder {
                     account,
                     endpoint_id,
                     epoch,
+                    proof,
                 } => {
-                    accounts
-                        .entry(account.clone())
-                        .or_default()
-                        .claim(order, *endpoint_id, *epoch)
+                    let state = view.accounts.entry(account.clone()).or_default();
+                    let authorized = match *epoch {
+                        1 => *endpoint_id == author,
+                        _ => {
+                            *endpoint_id != author
+                                && present.contains(endpoint_id)
+                                && state.handoff_authority().is_some_and(|previous_claim| {
+                                    if previous_claim.holder != author
+                                        || previous_claim.epoch + 1 != *epoch
+                                    {
+                                        return false;
+                                    }
+                                    match proof {
+                                        Some(HolderProof::Handoff { previous }) => {
+                                            decode_id(previous) == Some(previous_claim.order.2)
+                                        }
+                                        // Original handoffs can still be verified by their
+                                        // signer and exact predecessor epoch. After an explicit
+                                        // proof starts a chain, every later move must carry one.
+                                        None => !previous_claim.has_proof,
+                                        Some(HolderProof::Creation) => false,
+                                    }
+                                })
+                        }
+                    };
+                    if legacy || authorized {
+                        state.claim(order, *endpoint_id, *epoch, proof.is_some());
+                    } else {
+                        view.rejected.insert(id, "holder_handoff");
+                    }
                 }
                 _ => {}
             }
         }
-        for account in accounts.values_mut() {
+        for (name, account) in &mut view.accounts {
             account.resolve();
+            if let Some(fence) = self.legacy_fences.get(name) {
+                account.apply_legacy_fence(fence);
+            }
         }
-        View {
-            members,
-            fields,
-            accounts,
-            name_clashes,
-            rejected,
-            barred,
-            #[cfg(test)]
-            passes,
-        }
+        view
     }
 }
 

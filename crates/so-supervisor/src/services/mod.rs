@@ -9,6 +9,8 @@ pub mod insights;
 pub mod models;
 pub mod runs;
 pub mod sessions;
+pub(crate) mod system_one;
+pub(crate) mod system_one_keys;
 pub mod usage;
 pub mod workflows;
 pub mod worktrees;

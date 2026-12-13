@@ -14,7 +14,7 @@ The person wants account definitions and the logins themselves to be available o
    - it locks the account against launches and logins, then requires that it has no active runs, interactive sessions or running login;
    - it reads that harness's auth files and sends them over the Peer channel;
    - the target writes them with mode 0600 (temporary file, fsync, rename) and acknowledges;
-   - only then does the Holder append `holder {target, epoch+1}` to the shared log;
+   - only then does the Holder sign `holder {target, epoch+1, proof}` for the shared log, identifying its preceding claim;
    - its projection of that claim deletes its own copy and releases the lock.
 
    The move is fenced by a Holder epoch (ADR-0025 §8). Until the claim is written the old Holder stays the Holder with its files intact, so any failure, a lost channel included, is a rollback with nothing to repair. A second move of the same account while one is under way fails with `move_in_progress`. The SPEC lists the auth files for each harness, and nothing else in the home is moved: no session history and no config.
@@ -31,5 +31,5 @@ The person wants account definitions and the logins themselves to be available o
 
 - Auth files cross the wire only inside the Peer channel (end-to-end encrypted QUIC). They are never logged, never written to events and never stored in `state.db`. Redaction covers the move RPC.
 - A resumed run whose native session is on an old Holder can be joined only after its account moves back. The run report names the Machine.
-- A Machine that is offline holds its accounts until it returns. `so account move <name> <machine> --force` reassigns the Holder without the files, so the person must sign in again on the target. Only an unreachable Holder is bypassed, and its login is discarded: the old Holder deletes its copy when it returns.
+- An offline Machine keeps its accounts until it can authorize a move. `so account move <name> <machine> --force` fails with `fencing_required` when the Holder is unreachable. Connecting to the Holder enables the authenticated handoff.
 - Removing a Machine from the Mesh bars its entries (ADR-0022 §4). If it was the account's creator or the Machine that handed the account over, its move claim goes with its definition, and the account then follows the claims that remain. Hand accounts over before disconnecting a Machine.

@@ -531,7 +531,7 @@ pub async fn test_decider(
                 ok: true,
                 complexity: Some(complexity),
                 level,
-                confidence: Some(d.validated.confidence),
+                confidence: d.validated.confidence,
                 model: Some(d.model),
                 latency_ms,
                 error: None,

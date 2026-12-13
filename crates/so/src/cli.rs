@@ -50,6 +50,9 @@ pub enum Command {
     Invite,
     /// List Machines in this Mesh
     Machines,
+    /// Change replicated machine settings
+    #[command(subcommand)]
+    Machine(MachineCmd),
     /// Disconnect a Machine from the Mesh
     Disconnect { name: String },
     /// Open the terminal UI: overview, accounts, runs and setup
@@ -228,7 +231,7 @@ pub struct AccountMove {
     pub name: String,
     /// The Machine that becomes the Holder
     pub machine: String,
-    /// The Holder is unreachable: take the account without its login, which is discarded
+    /// Request a takeover. A remote Holder requires verified fencing
     #[arg(long)]
     pub force: bool,
 }
@@ -375,6 +378,9 @@ pub enum RunsCmd {
         /// Include finished runs
         #[arg(long)]
         all: bool,
+        /// Only runs on this Machine
+        #[arg(long)]
+        machine: Option<String>,
     },
     /// Show one run: state, recent events, result, usage and join command
     Show {
@@ -628,4 +634,15 @@ mod tests {
         assert!(a.sub.is_none());
         assert!(matches!(route(&["eval"]).sub, Some(RouteSub::Eval { .. })));
     }
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum MachineCmd {
+    /// Set a member's cap, priority, enabled state or description
+    Set {
+        name: String,
+        field: String,
+        #[arg(allow_negative_numbers = true)]
+        value: String,
+    },
 }

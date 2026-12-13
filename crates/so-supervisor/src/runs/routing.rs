@@ -129,10 +129,12 @@ impl RunManager {
         queue_over_cap: bool,
         recovery: Option<&AtomicBool>,
     ) -> R<Routed> {
+        let mut routing = self.routing_config();
+        let config = &mut routing.config;
         let Some(outage) = recovery else {
             return self
                 .route_run_with(
-                    self.route_env(&self.inner.config, DeciderMode::Configured),
+                    self.route_env(config, DeciderMode::Configured),
                     prompt,
                     pins,
                     exclude_accounts,
@@ -141,7 +143,6 @@ impl RunManager {
                 )
                 .await;
         };
-        let mut config = self.inner.config.clone();
         config.router.jev.on_unreachable = OnUnreachable::Heuristic;
         config.router.clef.on_unreachable = OnUnreachable::Heuristic;
         let mode = if outage.load(Ordering::SeqCst) {
@@ -151,7 +152,7 @@ impl RunManager {
         };
         let routed = self
             .route_run_with(
-                self.route_env(&config, mode),
+                self.route_env(config, mode),
                 prompt,
                 pins,
                 exclude_accounts,

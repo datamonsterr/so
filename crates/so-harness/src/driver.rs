@@ -326,16 +326,50 @@ pub enum HarnessEvent {
         native_session_id: String,
     },
     TurnStarted,
+    ApprovalRequested {
+        request_id: String,
+        description: String,
+    },
+    ApprovalResolved {
+        request_id: String,
+        allowed: bool,
+    },
+    TurnInterrupted,
     /// Full assistant text; the supervisor excerpts it.
     AssistantMessage {
+        text: String,
+    },
+    /// Full assistant text reconciliation for an incremental item.
+    AssistantMessageReconciled {
+        turn_id: Option<String>,
+        item_id: String,
+        text: String,
+    },
+    /// Incremental assistant text. `turn_id` and `item_id` remain stable through the turn.
+    AssistantDelta {
+        turn_id: Option<String>,
+        item_id: String,
         text: String,
     },
     ToolCallStarted {
         name: String,
     },
+    ToolCallDelta {
+        turn_id: Option<String>,
+        item_id: String,
+        name: String,
+        content: serde_json::Value,
+    },
     ToolCallFinished {
         name: String,
         ok: bool,
+    },
+    ToolCallFinishedIdentified {
+        turn_id: Option<String>,
+        item_id: String,
+        name: String,
+        ok: bool,
+        result: Option<serde_json::Value>,
     },
     /// Input tokens include cache reads and writes.
     Usage {
@@ -404,6 +438,14 @@ pub enum RunControl {
 }
 
 impl RunControl {
+    /// Resolve an outstanding native request on its owning driver.
+    pub async fn decide(&self, request_id: &str, allow: bool) -> Result<(), DriverError> {
+        match self {
+            Self::Codex(c) => c.decide(request_id, allow).await,
+            _ => Err(DriverError::Other("native approvals unsupported".into())),
+        }
+    }
+
     /// Sends a follow-up user message.
     pub async fn send(&self, text: &str) -> Result<(), DriverError> {
         match self {

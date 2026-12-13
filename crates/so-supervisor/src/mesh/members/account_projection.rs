@@ -94,9 +94,11 @@ impl Members {
                 {
                     continue;
                 }
-                let (Some(harness), Some((holder, epoch))) =
-                    (state.harness(), state.holder_claim())
-                else {
+                let fenced = state.legacy_fence.as_ref();
+                let claim = fenced
+                    .map(|fence| (fence.holder, fence.epoch))
+                    .or_else(|| state.holder_claim());
+                let (Some(harness), Some((holder, epoch))) = (state.harness(), claim) else {
                     continue;
                 };
                 let old = accounts.iter().find(|account| account.name == *name);
@@ -107,7 +109,18 @@ impl Members {
                 // A failure here must not stop the other accounts: it is retried.
                 let mut stale_home = old.and_then(|old| old.mesh_stale_home.clone());
                 let author = state.holder_author();
-                if holder != self_id {
+                if fenced.is_some() {
+                    // Keep a legacy login on disk for recovery, but lock access before
+                    // regenerating its wrapper or applying any other projected settings.
+                    if let Some(old) = old.filter(|old| old.held_here != Some(false)) {
+                        let mut account = old.clone();
+                        account.holder = Some(holder.to_string());
+                        account.holder_epoch = Some(epoch);
+                        account.held_here = Some(false);
+                        account.mesh_moving = None;
+                        account.save(&paths).map_err(|_| storage())?;
+                    }
+                } else if holder != self_id {
                     if let Some(old) = old.filter(|old| old.held_here == Some(true)) {
                         let mut fenced = old.clone();
                         fenced.held_here = Some(false);
@@ -138,7 +151,7 @@ impl Members {
                     }
                 } else {
                     // A copy a move delivered is the login only if the Holder that sent it
-                    // wrote the claim; any other claim (a forced one) discards it.
+                    // wrote the claim. An unrelated copy is discarded.
                     stale_home = None;
                     if super::super::account_move::finish_incoming(
                         &paths, &host, name, harness, epoch, author,
@@ -163,13 +176,15 @@ impl Members {
                 };
                 // Home and binary are local overrides for the Holder. A non-Holder
                 // always gets a fresh managed home and its local harness binary.
-                let local_settings =
-                    old.filter(|account| holder == self_id && account.held_here != Some(false));
+                let local_settings = old.filter(|account| {
+                    fenced.is_some() || (holder == self_id && account.held_here != Some(false))
+                });
                 let home = local_settings.map_or(default_home.as_str(), |account| &account.home);
                 let binary = local_settings.map_or(harness.as_str(), |account| &account.binary);
                 let mut account =
                     AccountFile::new(name, harness, home, binary).map_err(|_| storage())?;
-                account.held_here = Some(holder == self_id && !settling.contains(name));
+                account.held_here =
+                    Some(fenced.is_none() && holder == self_id && !settling.contains(name));
                 account.holder = Some(
                     view.members
                         .get(&holder)
@@ -179,10 +194,16 @@ impl Members {
                 account.mesh_stale_home = stale_home;
                 // A move in progress keeps its marker while this Machine stays the Holder.
                 account.mesh_moving = old
-                    .filter(|old| holder == self_id && old.held_here == Some(true))
+                    .filter(|old| {
+                        fenced.is_none() && holder == self_id && old.held_here == Some(true)
+                    })
                     .and_then(|old| old.mesh_moving);
                 account.mesh_conflict = match old {
-                    Some(old) if holder != self_id && old.held_here != Some(false) => {
+                    Some(old)
+                        if fenced.is_none()
+                            && holder != self_id
+                            && old.held_here != Some(false) =>
+                    {
                         let conflict = stash_conflict(&paths, old)?;
                         Some(conflict.to_string_lossy().into_owned())
                     }

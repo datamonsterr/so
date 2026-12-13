@@ -374,6 +374,23 @@ impl RunManager {
     }
 
     async fn deliver(&self, row: &RunRow, msg: &MessageRow, actor: &'static str) -> R<()> {
+        // A Remote run gets its messages from its Machine, which resumes or feeds it.
+        if let Some(remote) = self.remote_of(&row.id).await? {
+            if row.state.is_terminal() {
+                return Ok(());
+            }
+            let kind = msg.kind;
+            return self
+                .deliver_claimed(msg, |text| {
+                    let (this, remote) = (self.clone(), remote.clone());
+                    async move {
+                        this.relay_message(&remote, &text, kind)
+                            .await
+                            .map_err(|e| e.message)
+                    }
+                })
+                .await;
+        }
         match row.state {
             RunState::Queued | RunState::Starting => Ok(()),
             RunState::Succeeded | RunState::Failed | RunState::PendingReview => {

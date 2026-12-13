@@ -55,7 +55,8 @@ export function RunsTreePage() {
     })
   }, [])
 
-  const runs = useMemo(() => query.data?.items ?? [], [query.data?.items])
+  const [machine, setMachine] = useState('')
+  const runs = useMemo(() => (query.data?.items ?? []).filter((r) => !machine || (r.machine ?? "Local") === machine), [query.data?.items, machine])
 
   const folders = useMemo(() => {
     const built = buildFolders(runs, now)
@@ -76,6 +77,10 @@ export function RunsTreePage() {
       <PageHeader title="Runs" description="Run trees grouped by workspace folder." />
 
       <div className="mb-4 flex flex-wrap items-center gap-3">
+        <select aria-label="Machine" value={machine} onChange={(e) => setMachine(e.target.value)}>
+          <option value="">All machines</option>
+          {Array.from(new Set(query.data?.items.map((r) => r.machine ?? "Local"))).map((name) => <option key={name}>{name}</option>)}
+        </select>
         <Input
           type="search"
           className="min-h-11 max-w-xs lg:min-h-9"

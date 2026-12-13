@@ -13,6 +13,7 @@ build = "build.rs"
 workspace = true
 
 [dependencies]
+qrcodegen = "1.8"
 so-core = { path = "../so-core" }
 so-store = { path = "../so-store" }
 so-supervisor = { path = "../so-supervisor" }

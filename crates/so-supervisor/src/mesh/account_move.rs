@@ -34,7 +34,7 @@ use crate::services::accounts::host;
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long the Machine that asked waits for the Holder to finish the whole move.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(45);
-/// How long a Holder may stay silent before `--force` treats it as unreachable.
+/// Bound the reachability probe before requesting an authenticated handoff.
 const REACHABLE_PROBE: Duration = Duration::from_secs(3);
 const MOVES_DIR: &str = "mesh/moves";
 
@@ -65,6 +65,9 @@ fn holder_reachable() -> RpcError {
 }
 fn holder_unreachable() -> RpcError {
     coded(UNAVAILABLE, "holder_unreachable")
+}
+pub(super) fn fencing_required() -> RpcError {
+    coded(UNAVAILABLE, "fencing_required")
 }
 fn target_unreachable() -> RpcError {
     coded(UNAVAILABLE, "target_unreachable")
@@ -108,6 +111,9 @@ struct AbortParams {
 #[serde(deny_unknown_fields)]
 struct AcceptParams {
     account: String,
+    /// Require the receiver to understand the signed proof before it accepts the login.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    verified_fencing: bool,
     /// The epoch the claim will carry.
     epoch: u64,
     files: Vec<WireFile>,
@@ -225,8 +231,8 @@ fn remove_marker(paths: &Paths, name: &str) -> std::io::Result<()> {
 }
 
 /// The account is now claimed for this Machine. The delivered copy stays only if the Holder
-/// that delivered it wrote this very claim; otherwise (a forced claim, or anyone else's) it
-/// may hold a token the old Holder has since rotated, and it is deleted.
+/// that delivered it wrote this claim. An unrelated copy may hold a token the old Holder
+/// has since rotated, so it is deleted.
 pub(super) fn finish_incoming(
     paths: &Paths,
     host: &HostEnv,
@@ -264,9 +270,9 @@ pub(super) fn drop_unclaimed_copy(
     Ok(())
 }
 
-/// Ends moves a stopped supervisor left half way: no account stays locked, and no
-/// temporary file of an interrupted install stays on disk.
-pub(super) fn recover(paths: &Paths) {
+/// Ends interrupted moves for accounts this Machine still holds. A stale or unproven
+/// projection must remain locked while it is brought up to date.
+pub(super) fn recover(paths: &Paths, may_unlock: impl Fn(&AccountFile) -> bool) {
     let host = HostEnv::detect().ok();
     let Ok(files) = AccountFile::files(paths) else {
         return;
@@ -275,7 +281,7 @@ pub(super) fn recover(paths: &Paths) {
         let Some(mut account) = super::members::read_local_account(&file) else {
             continue;
         };
-        if account.mesh_moving.is_some() {
+        if account.mesh_moving.is_some() && may_unlock(&account) {
             account.mesh_moving = None;
             if account.save(paths).is_err() {
                 tracing::warn!(account = %account.name, "could not unlock an account after a restart");
@@ -361,7 +367,7 @@ fn connection(mesh: &Mesh, id: EndpointId) -> Option<Connection> {
 
 impl Mesh {
     #[cfg(any(test, feature = "test-support"))]
-    fn move_fault(&self) -> Option<String> {
+    pub(super) fn move_fault(&self) -> Option<String> {
         let text = std::fs::read_to_string(self.move_fault.as_ref()?).ok()?;
         Some(text.trim().to_owned())
     }
@@ -387,28 +393,14 @@ impl Mesh {
         if snapshot.epoch >= super::mesh_log::MAX_EPOCH {
             return Err(epoch_limit());
         }
-        let forced = request.force && snapshot.holder != local;
-        let epoch = if forced {
-            // Only a Holder that cannot answer may be bypassed; the old login is discarded.
-            if self.holder_answers(snapshot.holder).await {
-                return Err(holder_reachable());
-            }
-            // A copy a move delivered here earlier may hold a token the Holder has rotated
-            // since: it must not become the login of this claim.
-            if target == local {
-                let _guard = self.moves.begin(&request.name)?;
-                self.discard_incoming(state, &request.name, snapshot.harness)
-                    .await?;
-            }
-            self.members
-                .append_claim(
-                    request.name.clone(),
-                    (snapshot.holder, snapshot.epoch),
-                    target,
-                    || Ok(()),
-                )
-                .await?
-        } else if snapshot.holder == local {
+        if request.force && snapshot.holder != local {
+            return Err(if self.holder_answers(snapshot.holder).await {
+                holder_reachable()
+            } else {
+                fencing_required()
+            });
+        }
+        let epoch = if snapshot.holder == local {
             self.release(state, request.name.clone(), target, snapshot.epoch)
                 .await?
         } else {
@@ -444,8 +436,8 @@ impl Mesh {
             name: request.name,
             machine: request.machine,
             holder_epoch: epoch,
-            forced,
-            login_required: forced,
+            forced: false,
+            login_required: false,
         })
     }
 
@@ -537,14 +529,19 @@ impl Mesh {
         }
         let params = AcceptParams {
             account: name.to_owned(),
+            verified_fencing: true,
             epoch: epoch + 1,
             files: encode(files),
         };
         self.send_accept(conn, &params).await?;
         drop(params);
+        #[cfg(any(test, feature = "test-support"))]
+        while self.move_fault().as_deref() == Some("hold_after_accept") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let claimed = self
             .members
-            .append_claim(name.to_owned(), (self.endpoint.id(), epoch), target, check)
+            .append_claim(name.to_owned(), epoch, target, check)
             .await;
         if claimed.is_err() {
             // The target holds a copy it must not keep. Best effort: it also drops the copy
@@ -810,6 +807,7 @@ mod tests {
     fn transfer_params_never_show_file_contents() {
         let params = AcceptParams {
             account: "codex-acc3".into(),
+            verified_fencing: true,
             epoch: 2,
             files: vec![WireFile {
                 path: "auth.json".into(),
@@ -960,7 +958,14 @@ mod tests {
         account.held_here = Some(true);
         account.mesh_moving = Some(true);
         account.save(&paths).unwrap();
-        recover(&paths);
+        recover(&paths, |_| false);
+        assert_eq!(
+            AccountFile::load(&paths.account_file("codex-acc3"))
+                .unwrap()
+                .mesh_moving,
+            Some(true)
+        );
+        recover(&paths, |_| true);
         let loaded = AccountFile::load(&paths.account_file("codex-acc3")).unwrap();
         assert_eq!(loaded.mesh_moving, None);
         assert_eq!(loaded.held_here, Some(true));

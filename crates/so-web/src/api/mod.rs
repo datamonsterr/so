@@ -95,6 +95,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/decider/test", post(decider::test))
         .route("/api/v1/status", get(system::status))
         .route("/api/v1/dashboard", get(system::dashboard))
+        .route("/api/v1/machines", get(machines))
+        .route("/api/v1/machines/invite", post(invite))
         .route("/api/v1/usage/daily", get(system::usage_daily))
         .route("/api/v1/doctor", get(system::doctor))
         .route("/api/v1/harnesses", get(system::harnesses))
@@ -156,4 +158,44 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/worktrees", get(system::worktrees_list))
         .route("/api/v1/worktrees/prune", post(system::worktrees_prune))
         .route("/api/v1/stream", get(get_stream))
+}
+
+async fn machines(
+    axum::extract::State(st): axum::extract::State<AppState>,
+) -> ApiResult<axum::Json<serde_json::Value>> {
+    let rows = so_supervisor::operator_machines(&st.sup)
+        .await
+        .map_err(crate::error::ApiError::from_rpc)?;
+    let mesh = &st.sup.config.mesh;
+    let relay = match mesh.relay.as_str() {
+        "none" => "none",
+        "default" => "default",
+        _ => "custom",
+    };
+    Ok(axum::Json(
+        serde_json::json!({"machines":rows,"strategy":mesh.router.strategy,"relay":relay}),
+    ))
+}
+async fn invite(
+    axum::extract::State(st): axum::extract::State<AppState>,
+) -> ApiResult<impl axum::response::IntoResponse> {
+    let ticket = so_supervisor::operator_invite(&st.sup)
+        .await
+        .map_err(crate::error::ApiError::from_rpc)?;
+    let link = ticket["link"]
+        .as_str()
+        .ok_or_else(|| crate::error::ApiError::unavailable("invite missing"))?;
+    let qr = qrcodegen::QrCode::encode_text(link, qrcodegen::QrCodeEcc::Medium)
+        .map_err(|_| crate::error::ApiError::unavailable("invite too large"))?;
+    let matrix: Vec<String> = (0..qr.size())
+        .map(|y| {
+            (0..qr.size())
+                .map(|x| if qr.get_module(x, y) { '1' } else { '0' })
+                .collect()
+        })
+        .collect();
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        axum::Json(serde_json::json!({"ticket":ticket,"matrix":matrix})),
+    ))
 }

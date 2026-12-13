@@ -91,6 +91,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
         Command::Runs(c) => cmd::runs::run(&ctx, c),
         Command::Join(a) => cmd::mesh::join(&ctx, a),
         Command::Invite => ok(cmd::mesh::invite(&ctx)),
+        Command::Machine(cli::MachineCmd::Set { name, field, value }) => {
+            ok(cmd::mesh::set(&ctx, &name, &field, &value))
+        }
         Command::Machines => ok(cmd::mesh::machines(&ctx)),
         Command::Disconnect { name } => ok(cmd::mesh::disconnect(&ctx, &name)),
         Command::Worktrees(c) => cmd::worktrees::run(&ctx, c),

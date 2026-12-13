@@ -330,7 +330,7 @@ export interface Event {
 }
 
 /** Every event type of SPEC 12. */
-export type EventType = "run_queued" | "run_started" | "state_changed" | "run_finished" | "attempt_started" | "failover" | "route_decision" | "tool_call_started" | "tool_call_finished" | "assistant_message" | "progress" | "message_sent" | "question_asked" | "question_answered" | "usage" | "user_joined" | "user_left" | "join_command_issued" | "stall_detected" | "nudge_sent" | "escalated" | "worktree_created" | "worktree_removed" | "check_result" | "review_accepted" | "review_rejected" | "report_extracted" | "advisor_requested" | "advisor_answered" | "advisor_failed";
+export type EventType = "run_queued" | "run_started" | "state_changed" | "run_finished" | "attempt_started" | "failover" | "route_decision" | "tool_call_started" | "tool_call_finished" | "assistant_message" | "assistant_delta" | "approval_requested" | "approval_resolved" | "turn_interrupted" | "tool_call_delta" | "progress" | "message_sent" | "question_asked" | "question_answered" | "usage" | "user_joined" | "user_left" | "join_command_issued" | "stall_detected" | "nudge_sent" | "escalated" | "worktree_created" | "worktree_removed" | "check_result" | "review_accepted" | "review_rejected" | "report_extracted" | "advisor_requested" | "advisor_answered" | "advisor_failed";
 
 export interface FlagRequest {
   clear?: boolean;
@@ -730,7 +730,7 @@ export interface RouteResult {
   usage?: RouteUsage;
 }
 
-export type RouteSource = "clef" | "jev" | "heuristic" | "pinned";
+export type RouteSource = "clef" | "jev" | "openrouter" | "heuristic" | "pinned";
 
 export interface RouteUsage {
   cost?: number;
@@ -746,6 +746,7 @@ export interface Router {
   levels?: Level[];
   policy?: Policy;
   priority?: Harness[];
+  system_one?: SystemOne | null;
   weights?: Weights;
 }
 
@@ -778,6 +779,7 @@ export interface RunViewPublic {
   finished_at?: string | null;
   harness?: Harness | null;
   level?: string | null;
+  machine?: string | null;
   /** Messages to and from the run, oldest first; bodies are redacted. */
   messages?: MessageView[];
   model?: string | null;
@@ -849,7 +851,7 @@ export interface SessionDetail {
 }
 
 /** What kind of connection a session is. */
-export type SessionKind = "orchestrator" | "interactive";
+export type SessionKind = "orchestrator" | "interactive" | "remote";
 
 export type SessionStatus = "active" | "escalated" | "failed" | "done";
 
@@ -943,6 +945,18 @@ export interface Suggestions {
 export interface Supervisor {
   idle_exit?: HumanDuration;
 }
+
+/** An explicit System One selection. An absent selection keeps legacy decider routing, including the legacy environment overrides and fallback chain. */
+export interface SystemOne {
+  account_id?: string | null;
+  /** Reference to a private, provider-scoped file containing the pasted credential. */
+  key_file?: string | null;
+  model: string;
+  provider: SystemOneProvider;
+}
+
+/** The API that receives the System One request and owns its bearer credential. */
+export type SystemOneProvider = "openrouter" | "cloudflare" | "typesafe";
 
 /** Typed task family classification (SPEC 8.3). */
 export type TaskFamily = "code_implementation" | "code_review" | "debugging" | "documentation" | "research" | "planning" | "ui_design" | "other";

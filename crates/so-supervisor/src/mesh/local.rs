@@ -1,3 +1,5 @@
+use super::mesh_log::Field;
+use so_core::proto::METHOD_MACHINE_SET;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,6 +28,8 @@ pub(crate) struct Lifecycle {
     operations: Arc<Semaphore>,
     startup: watch::Sender<bool>,
     tasks: Mutex<Option<JoinSet<()>>>,
+    /// Counts clearings of the Mesh; background tasks of one Mesh end when it changes.
+    epoch: watch::Sender<u64>,
     #[cfg(test)]
     pub(crate) peer_waiters: watch::Sender<usize>,
     #[cfg(test)]
@@ -44,6 +48,7 @@ impl Default for Lifecycle {
             operations: Arc::new(Semaphore::new(1)),
             startup: watch::channel(false).0,
             tasks: Mutex::new(Some(JoinSet::new())),
+            epoch: watch::channel(0).0,
             #[cfg(test)]
             peer_waiters: watch::channel(0).0,
             #[cfg(test)]
@@ -107,7 +112,7 @@ impl Lifecycle {
                 .is_some()
     }
 
-    fn current(&self) -> Option<Arc<Mesh>> {
+    pub(super) fn current(&self) -> Option<Arc<Mesh>> {
         self.active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -153,9 +158,15 @@ impl Lifecycle {
         self.operations.available_permits() == 0
     }
 
+    pub(super) fn epoch(&self) -> watch::Receiver<u64> {
+        self.epoch.subscribe()
+    }
+
     fn clear(&self) {
         let active = self.active.lock().unwrap_or_else(|e| e.into_inner()).take();
         drop(active);
+        // Tasks that served the Mesh just cleared end; the next Mesh starts its own.
+        self.epoch.send_modify(|e| *e += 1);
     }
 }
 
@@ -170,6 +181,7 @@ pub(crate) async fn handle_local(
         METHOD_MESH_INVITE
             | METHOD_MESH_JOIN
             | METHOD_MESH_MACHINES
+            | METHOD_MACHINE_SET
             | METHOD_MESH_DISCONNECT
             | METHOD_MESH_ACCOUNT
             | METHOD_MESH_ACCOUNT_MOVE
@@ -182,13 +194,18 @@ pub(crate) async fn handle_local(
             "an Operator connection is required",
         )));
     }
-    if matches!(method, METHOD_MESH_ACCOUNT | METHOD_MESH_ACCOUNT_MOVE)
-        && ctx.peer_endpoint().is_some()
+    if matches!(
+        method,
+        METHOD_MESH_ACCOUNT | METHOD_MESH_ACCOUNT_MOVE | METHOD_MACHINE_SET
+    ) && ctx.peer_endpoint().is_some()
     {
         return Some(Err(RpcError::new(
             INVALID_REQUEST,
             "a local Operator connection is required",
         )));
+    }
+    if method == METHOD_MACHINE_SET {
+        return Some(set_machine(state, params).await);
     }
     if method == METHOD_MESH_MACHINES {
         let mut shutdown = state.shutdown_signal();
@@ -313,7 +330,7 @@ async fn local_call(
                     let active = start_mesh(state).await?;
                     enable(&state.paths, None).await?;
                     let mesh = Arc::clone(&active.mesh);
-                    state.mesh.set(active);
+                    bring_up(state, active).await;
                     mesh
                 }
             };
@@ -363,7 +380,7 @@ async fn local_call(
             };
             let skipped_accounts = mesh.members.skipped_accounts();
             if let Some(mesh) = new_mesh {
-                state.mesh.set(mesh);
+                bring_up(state, mesh).await;
             }
             let mut result = json!({"name": name});
             if !skipped_accounts.is_empty() {
@@ -394,9 +411,42 @@ async fn local_call(
     }
 }
 
+async fn set_machine(state: &SupervisorState, params: &Value) -> Result<Value, RpcError> {
+    if params["field"] == "strategy" {
+        let value = params
+            .get("value")
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid("invalid machine strategy"))
+            })
+            .transpose()?;
+        let router = super::routing::router(state.paths.clone(), value).await?;
+        return Ok(json!({"strategy":router.strategy}));
+    }
+    let mesh = state.mesh.current().ok_or_else(member_required)?;
+    let name = params["machine"]
+        .as_str()
+        .ok_or_else(|| invalid("missing machine"))?;
+    let field: Field =
+        serde_json::from_value(params.clone()).map_err(|_| invalid("invalid machine setting"))?;
+    if matches!(field, Field::Name(_) | Field::Cap(0)) {
+        return Err(invalid("invalid machine setting"));
+    }
+    mesh.members.set_machine(name.to_owned(), field).await?;
+    Ok(params.clone())
+}
+
 async fn machines(state: &Arc<SupervisorState>) -> Result<Value, RpcError> {
+    serde_json::to_value(machine_rows(state).await?)
+        .map_err(|_| unavailable("could not encode Machines"))
+}
+
+pub(super) async fn machine_rows(
+    state: &Arc<SupervisorState>,
+) -> Result<Vec<MachineRow>, RpcError> {
     let Some(mesh) = state.mesh.current() else {
-        return Ok(json!([]));
+        return Ok(Vec::new());
     };
     let local = mesh.hello();
     // A failed sample must not hide the listing: fall back to the last published one.
@@ -407,6 +457,10 @@ async fn machines(state: &Arc<SupervisorState>) -> Result<Value, RpcError> {
     let now = mesh.status_now().await;
     let stale_after = super::status::STALE_AFTER.as_secs() as i64;
     let mut rows = vec![MachineRow {
+        queued: local_status.as_ref().map(|s| s.runs_queued),
+        priority: 0,
+        enabled: true,
+        description: String::new(),
         name: local.name,
         endpoint_id: local.endpoint_id.to_string(),
         is_self: true,
@@ -423,6 +477,10 @@ async fn machines(state: &Arc<SupervisorState>) -> Result<Value, RpcError> {
             .as_ref()
             .map(|(_, received_at)| now.saturating_sub(*received_at).max(0));
         MachineRow {
+            queued: remote.as_ref().map(|(s, _)| s.runs_queued),
+            priority: 0,
+            enabled: true,
+            description: String::new(),
             name: member.name,
             endpoint_id: member.address.endpoint_id.to_string(),
             is_self: false,
@@ -448,7 +506,33 @@ async fn machines(state: &Arc<SupervisorState>) -> Result<Value, RpcError> {
         }
     }));
     rows.sort_by(|a, b| a.name.cmp(&b.name));
-    serde_json::to_value(rows).map_err(|_| unavailable("could not encode Machines"))
+    if let Some(history) = mesh.members.full_history().await? {
+        let view = history.replay()?;
+        for row in &mut rows {
+            let id: EndpointId = row
+                .endpoint_id
+                .parse()
+                .map_err(|_| invalid("invalid endpoint"))?;
+            row.held_accounts = Some(
+                view.accounts
+                    .values()
+                    .filter(|a| a.holder() == Some(id))
+                    .count() as u32,
+            );
+            for ((member, _), field) in &view.fields {
+                if *member == id {
+                    match field {
+                        Field::Cap(n) => row.cap = Some(*n),
+                        Field::Priority(n) => row.priority = *n,
+                        Field::Enabled(enabled) => row.enabled = *enabled,
+                        Field::Description(text) => row.description.clone_from(text),
+                        Field::Name(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(rows)
 }
 
 const DISCONNECT_SELF_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -533,6 +617,32 @@ impl Drop for StartupGuard<'_> {
     }
 }
 
+/// Puts a started Mesh in place, however it came up, and starts what Remote runs need:
+/// leftovers of a stopped Mesh swept first, then followers for runs another Machine was
+/// running for this one, retention of results nobody collects, and the HEAD of repos with
+/// open runs kept in step on the Machines that cache them. The tasks end with the Mesh.
+async fn bring_up(state: &Arc<SupervisorState>, active: ActiveMesh) {
+    if let Ok(root) = state.runs.repo_cache_root() {
+        let _ = state
+            .runs
+            .blocking(move || super::remote::sweep_transfers(&root))
+            .await;
+    }
+    state.mesh.set(active);
+    super::origin::resume_followers(state).await;
+    // Each task is bound to this Mesh before it starts, so a `disconnect` always ends it.
+    let (background, watch) = (
+        (Arc::clone(state), super::origin::Stop::new(state)),
+        (Arc::clone(state), super::origin::Stop::new(state)),
+    );
+    state
+        .mesh
+        .spawn_task(super::remote::background(background.0, background.1));
+    state
+        .mesh
+        .spawn_task(super::origin::head_watch(watch.0, watch.1));
+}
+
 /// Starts Mesh in the background after the local socket is bound so Mesh never blocks or fails it.
 pub(crate) async fn start_background(
     state: Arc<SupervisorState>,
@@ -566,7 +676,7 @@ pub(crate) async fn start_background(
         return;
     }
     match result {
-        Ok(mesh) => state.mesh.set(mesh),
+        Ok(mesh) => bring_up(&state, mesh).await,
         Err(err) => tracing::warn!(error = %err, "could not start Mesh"),
     }
 }
@@ -596,4 +706,15 @@ pub(super) async fn enable(paths: &Paths, name: Option<String>) -> Result<(), Rp
     })
     .await
     .map_err(|_| unavailable("could not save Mesh config"))?
+}
+
+/// For authenticated local operator surfaces. No membership is created by reading status.
+pub async fn operator_machines(state: &Arc<SupervisorState>) -> Result<Vec<MachineRow>, RpcError> {
+    state.mesh.wait_startup().await;
+    machine_rows(state).await
+}
+
+/// Create a single-use invite from a local operator surface.
+pub async fn operator_invite(state: &Arc<SupervisorState>) -> Result<Value, RpcError> {
+    local_call(state, None, METHOD_MESH_INVITE, &Value::Null, None).await
 }

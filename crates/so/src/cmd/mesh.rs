@@ -104,6 +104,30 @@ pub(crate) fn join(ctx: &Ctx, args: JoinArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+pub(crate) fn set(ctx: &Ctx, name: &str, field: &str, value: &str) -> Result<()> {
+    let value = match field {
+        "priority" => json!(value.parse::<i32>()?),
+        "enabled" => json!(value.parse::<bool>()?),
+        "cap" => json!(value.parse::<u32>()?),
+        "description" => json!(value),
+        _ => bail!("expected cap, priority, enabled or description"),
+    };
+    let result: Value = runtime()?.block_on(async {
+        operator(ctx)
+            .await?
+            .call(
+                so_core::proto::METHOD_MACHINE_SET,
+                json!({"machine":name,"field":field,"value":value}),
+            )
+            .await
+            .map_err(rpc)
+    })?;
+    ctx.emit(&result, |w| {
+        writeln!(w, "Updated {name} {field}")?;
+        Ok(())
+    })
+}
+
 pub(crate) fn machines(ctx: &Ctx) -> Result<()> {
     linux()?;
     let rows: Vec<MachineRow> = runtime()?.block_on(async {

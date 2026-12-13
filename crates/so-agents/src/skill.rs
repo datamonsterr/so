@@ -36,6 +36,18 @@ description: "Delegate coding work to agents on other harnesses and accounts via
 ---
 "#;
 
+const PLUGIN_MESH: &str = r"
+## Mesh
+
+Use `so machines --json` to check connectivity and loads. If the connected MCP
+server advertises `list_machines`, use it for discovery. Pass `machine` with
+a spawn only when the tool schema supports that pin. An operator can use
+`so invite`, `so join CODE`, `so machine set NAME cap 2` and
+`so account move ACCOUNT NAME`. Keep invite credentials private. Confirm
+membership and account moves with the owner. A partition cannot establish
+exclusive login custody. See docs/guide/mesh.md.
+";
+
 const CLI_FRONT_MATTER: &str = "---\nname: so-cli\ndescription: Drive the so CLI for accounts, levels, config, models, agent profiles, workflows and runs.\n---\n";
 
 const CONFIG_FRONT_MATTER: &str = "---\nname: so-config\ndescription: Configure SO workflows, accounts, agent profiles, routing and levels.\n---\n";
@@ -130,6 +142,7 @@ pub fn render_cli_skill() -> String {
     let mut out = String::from(CLI_FRONT_MATTER);
     let _ = writeln!(out, "{MARKER}\n");
     out.push_str(CLI_BODY);
+    out.push_str(PLUGIN_MESH);
     out
 }
 
@@ -149,6 +162,7 @@ pub fn render_plugin_cli_skill() -> String {
     let mut out = String::from(CLI_FRONT_MATTER);
     out.push('\n');
     out.push_str(CLI_BODY);
+    out.push_str(PLUGIN_MESH);
     out
 }
 
@@ -163,6 +177,7 @@ pub fn render_plugin_mcp_skill() -> String {
         "Inspect setup with CLI: `so status`, `levels list`, `agent list`. Use `agent: \"<name>\"` in `spawn_agent`.\n\n",
     );
     out.push_str(BODY);
+    out.push_str(PLUGIN_MESH);
     out
 }
 
