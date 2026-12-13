@@ -1,7 +1,7 @@
 //! Event append and timeline queries.
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Row, params};
+use rusqlite::{Connection, Row, TransactionBehavior, params};
 use so_core::Event;
 
 use crate::codec::*;
@@ -25,21 +25,36 @@ fn map(r: &Row<'_>) -> rusqlite::Result<Event> {
 
 const COLS: &str = "id, session_id, run_id, ts, type, data_json";
 
+/// Appends `e` on `conn` (inside the caller's transaction) with the next event sequence
+/// number, which it returns.
+pub(crate) fn append_event_on(conn: &Connection, e: &Event) -> Result<u64> {
+    let data = serde_json::to_string(&e.data)?;
+    conn.execute("UPDATE event_seq SET last = last + 1 WHERE id = 1", [])?;
+    conn.execute(
+        &format!(
+            "INSERT INTO events ({COLS}, seq) VALUES (?1,?2,?3,?4,?5,?6, \
+             (SELECT last FROM event_seq WHERE id = 1))"
+        ),
+        params![
+            e.id,
+            e.session_id,
+            e.run_id,
+            ts_to_sql(&e.ts),
+            enum_to_sql(&e.event_type),
+            data
+        ],
+    )?;
+    let seq: i64 = conn.query_row("SELECT last FROM event_seq WHERE id = 1", [], |r| r.get(0))?;
+    Ok(u64::try_from(seq).unwrap_or(0))
+}
+
 impl Store {
     /// Appends an event and returns its id.
     pub fn append_event(&self, e: &Event) -> Result<String> {
-        let data = serde_json::to_string(&e.data)?;
-        self.conn().execute(
-            &format!("INSERT INTO events ({COLS}) VALUES (?1,?2,?3,?4,?5,?6)"),
-            params![
-                e.id,
-                e.session_id,
-                e.run_id,
-                ts_to_sql(&e.ts),
-                enum_to_sql(&e.event_type),
-                data
-            ],
-        )?;
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        append_event_on(&tx, e)?;
+        tx.commit()?;
         Ok(e.id.clone())
     }
 
@@ -48,10 +63,13 @@ impl Store {
     pub fn append_event_if_fewer(&self, e: &Event, max: u32) -> Result<Option<u32>> {
         let data = serde_json::to_string(&e.data)?;
         let ty = enum_to_sql(&e.event_type);
-        let conn = self.conn();
-        let n = conn.execute(
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("UPDATE event_seq SET last = last + 1 WHERE id = 1", [])?;
+        let n = tx.execute(
             &format!(
-                "INSERT INTO events ({COLS}) SELECT ?1,?2,?3,?4,?5,?6 WHERE \
+                "INSERT INTO events ({COLS}, seq) SELECT ?1,?2,?3,?4,?5,?6, \
+                 (SELECT last FROM event_seq WHERE id = 1) WHERE \
                  (SELECT COUNT(*) FROM events WHERE run_id = ?3 AND type = ?5) < ?7"
             ),
             params![
@@ -67,12 +85,46 @@ impl Store {
         if n == 0 {
             return Ok(None);
         }
-        let count: i64 = conn.query_row(
+        let count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM events WHERE run_id = ?1 AND type = ?2",
             params![e.run_id, ty],
             |r| r.get(0),
         )?;
+        tx.commit()?;
         Ok(Some(count as u32))
+    }
+
+    /// Events of the run tree rooted at `root` (the run and everything it spawned) with a
+    /// sequence number above `since`, oldest first, with their sequence numbers.
+    pub fn events_of_tree_after(
+        &self,
+        root: &str,
+        since: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, Event)>> {
+        let conn = self.conn();
+        let mut st = conn.prepare_cached(&format!(
+            "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT r.id FROM runs r JOIN tree t ON r.parent_run_id = t.id) \
+             SELECT {COLS}, seq FROM events WHERE run_id IN (SELECT id FROM tree) AND seq > ?2 \
+             ORDER BY seq LIMIT ?3"
+        ))?;
+        let rows = st.query_map(params![root, since as i64, limit as i64], |r| {
+            let seq: i64 = r.get(6)?;
+            Ok((u64::try_from(seq).unwrap_or(0), map(r)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The newest event sequence number of the run tree rooted at `root`, 0 when it has none.
+    pub fn last_tree_seq(&self, root: &str) -> Result<u64> {
+        let conn = self.conn();
+        let seq: Option<i64> = conn.query_row(
+            "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT r.id FROM runs r JOIN tree t ON r.parent_run_id = t.id) \
+             SELECT MAX(seq) FROM events WHERE run_id IN (SELECT id FROM tree)",
+            [root],
+            |r| r.get(0),
+        )?;
+        Ok(u64::try_from(seq.unwrap_or(0)).unwrap_or(0))
     }
 
     /// How many events of `event_type` `run_id` has.
@@ -155,9 +207,11 @@ impl Store {
 
     /// Deletes events older than `ts`; returns how many were removed.
     pub fn prune_events_before(&self, ts: DateTime<Utc>) -> Result<usize> {
-        Ok(self
-            .conn()
-            .execute("DELETE FROM events WHERE ts < ?1", [ts_to_sql(&ts)])?)
+        Ok(self.conn().execute(
+            "DELETE FROM events WHERE ts < ?1 AND (run_id IS NULL OR run_id NOT IN \
+                 (SELECT run_id FROM remote_origin WHERE result_acked = 0))",
+            [ts_to_sql(&ts)],
+        )?)
     }
 
     /// Events matching `q`; the cursor `after` is exclusive in the chosen direction.

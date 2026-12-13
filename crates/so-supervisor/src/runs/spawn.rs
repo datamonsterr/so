@@ -152,7 +152,7 @@ impl RunManager {
 
     /// Subagents resolve against their own run, never the orchestrator session directory.
     /// Missing run directory metadata fails closed instead of widening the base.
-    pub(super) async fn caller_cwd(
+    pub(crate) async fn caller_cwd(
         &self,
         ctx: &ConnCtx,
         session_cwd: Option<String>,

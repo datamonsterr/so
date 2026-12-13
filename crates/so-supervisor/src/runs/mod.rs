@@ -20,6 +20,7 @@ mod list;
 mod pump;
 mod queue;
 mod reconcile;
+pub(crate) mod remote;
 mod resume;
 mod review;
 mod routing;
@@ -196,6 +197,12 @@ struct Inner {
     gh_program: Mutex<Option<PathBuf>>,
     /// Test hook: poll interval while waiting for pending CI checks.
     ci_poll_ms: AtomicU64,
+    /// The supervisor, for runs that reach the Mesh (set once it exists).
+    supervisor: std::sync::OnceLock<std::sync::Weak<SupervisorState>>,
+    /// Mirrored runs with a follower task now.
+    followers: Mutex<HashSet<String>>,
+    /// One branch fetch at a time per mirrored run.
+    branch_fetches: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Drop for Inner {
@@ -282,6 +289,9 @@ impl RunManager {
             clairic_base_url: Mutex::default(),
             gh_program: Mutex::default(),
             ci_poll_ms: AtomicU64::new(30_000),
+            supervisor: std::sync::OnceLock::new(),
+            followers: Mutex::default(),
+            branch_fetches: Mutex::default(),
         });
         queue::spawn_drainer(&inner, drain_wake);
         reconcile::spawn_resumer(&inner, resume_rx);
@@ -520,6 +530,7 @@ impl RunManager {
 /// Registers the run tools and connects the manager to the supervisor's activity probe
 /// and reconcile hook.
 pub(crate) fn register(state: &Arc<SupervisorState>) {
+    state.runs.connect_supervisor(Arc::downgrade(state));
     handlers::register(state);
     // On shutdown the running workflows are cancelled, and with them their step runs.
     let (runs, mut down) = (state.runs.clone(), state.shutdown_signal());

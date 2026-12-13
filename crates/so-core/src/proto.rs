@@ -46,6 +46,28 @@ pub const METHOD_PEER_ACCOUNT_ACCEPT: &str = "account_accept";
 /// Peer call: the Holder tells the target to drop a copy after a move failed.
 pub const METHOD_PEER_ACCOUNT_ABORT: &str = "account_abort";
 pub const METHOD_MESH_DISCONNECT: &str = "mesh_disconnect";
+/// Peer calls for Remote runs (SPEC 22.6). Only a Mesh member may call them.
+///
+/// The origin asks what the host's Repo cache already has.
+pub const METHOD_PEER_REPO_STATE: &str = "peer_repo_state";
+/// The origin sends one chunk of a git bundle into the host's Repo cache.
+pub const METHOD_PEER_REPO_PUT: &str = "peer_repo_put";
+/// The origin starts a run on the host.
+pub const METHOD_PEER_SPAWN: &str = "peer_spawn";
+/// The origin reads the events of a Remote run (and its children) after a sequence number.
+pub const METHOD_PEER_RUN_EVENTS: &str = "peer_run_events";
+/// The origin reads a finished Remote run's result.
+pub const METHOD_PEER_RUN_RESULT: &str = "peer_run_result";
+/// The origin tells the host which events and result it has applied.
+pub const METHOD_PEER_RUN_ACK: &str = "peer_ack";
+/// The origin cancels a Remote run.
+pub const METHOD_PEER_RUN_CANCEL: &str = "peer_run_cancel";
+/// The origin sends a message to a Remote run.
+pub const METHOD_PEER_RUN_MESSAGE: &str = "peer_run_message";
+/// The origin accepts or rejects a Remote run at the review gate.
+pub const METHOD_PEER_RUN_REVIEW: &str = "peer_run_review";
+/// The origin prepares and reads a bundle of a Remote run's branch.
+pub const METHOD_PEER_RUN_BUNDLE: &str = "peer_run_bundle";
 pub const METHOD_STATUS: &str = "status";
 pub const METHOD_ROUTE: &str = "route";
 pub const METHOD_SPAWN_AGENT: &str = "spawn_agent";
@@ -630,6 +652,9 @@ pub struct SpawnParams {
     /// Short label for the UI.
     #[serde(default)]
     pub name: Option<String>,
+    /// Mesh Machine to run on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -823,6 +848,9 @@ pub struct RunView {
     /// Messages sent to or from the run, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<MessageView>,
+    /// The Mesh Machine that runs it, for a Remote run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 /// Result of `join_run`: the command a person runs to join a run. Secrets travel only in
