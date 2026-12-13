@@ -326,6 +326,15 @@ pub enum HarnessEvent {
         native_session_id: String,
     },
     TurnStarted,
+    ApprovalRequested {
+        request_id: String,
+        description: String,
+    },
+    ApprovalResolved {
+        request_id: String,
+        allowed: bool,
+    },
+    TurnInterrupted,
     /// Full assistant text; the supervisor excerpts it.
     AssistantMessage {
         text: String,
@@ -429,6 +438,14 @@ pub enum RunControl {
 }
 
 impl RunControl {
+    /// Resolve an outstanding native request on its owning driver.
+    pub async fn decide(&self, request_id: &str, allow: bool) -> Result<(), DriverError> {
+        match self {
+            Self::Codex(c) => c.decide(request_id, allow).await,
+            _ => Err(DriverError::Other("native approvals unsupported".into())),
+        }
+    }
+
     /// Sends a follow-up user message.
     pub async fn send(&self, text: &str) -> Result<(), DriverError> {
         match self {

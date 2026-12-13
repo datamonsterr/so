@@ -187,6 +187,34 @@ impl RunManager {
             }
             // Earlier stderr is not why a later exit happens.
             HarnessEvent::TurnStarted => st.stderr_tail.clear(),
+            HarnessEvent::ApprovalRequested {
+                request_id,
+                description,
+            } => {
+                self.emit_run(
+                    pc,
+                    st,
+                    EventType::ApprovalRequested,
+                    json!({ "request_id":request_id,"description":description }),
+                )
+                .await
+            }
+            HarnessEvent::ApprovalResolved {
+                request_id,
+                allowed,
+            } => {
+                self.emit_run(
+                    pc,
+                    st,
+                    EventType::ApprovalResolved,
+                    json!({ "request_id":request_id,"allowed":allowed }),
+                )
+                .await
+            }
+            HarnessEvent::TurnInterrupted => {
+                self.emit_run(pc, st, EventType::TurnInterrupted, json!({}))
+                    .await
+            }
             HarnessEvent::AssistantMessage { text } => {
                 self.emit_run(
                     pc,

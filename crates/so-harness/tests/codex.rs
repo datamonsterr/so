@@ -255,9 +255,11 @@ async fn replays_the_recorded_run_with_a_steer() {
         .map(|e| match e {
             SessionStarted { .. } => "start",
             TurnStarted => "turn_start",
-            AssistantMessage { .. } => "msg",
+            AssistantMessageReconciled { .. } => "msg",
+            AssistantDelta { .. } => "delta",
+            ToolCallDelta { .. } => "tool-data",
             ToolCallStarted { .. } => "tool+",
-            ToolCallFinished { .. } => "tool-",
+            ToolCallFinishedIdentified { .. } => "tool-",
             Usage {
                 rate_limits: None, ..
             } => "usage",
@@ -272,11 +274,13 @@ async fn replays_the_recorded_run_with_a_steer() {
             "start",
             "turn_start",
             "tool+",
+            "tool-data",
             "tool-",
             "usage",
             "limits",
             "usage",
             "limits",
+            "delta",
             "msg",
             "usage",
             "limits",
@@ -871,4 +875,36 @@ async fn effort_thinking_is_refused_before_spawn() {
             .contains("effort `thinking` is not valid for codex"),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn chat_021_native_approval_is_single_use_and_bound_to_a_turn() {
+    let rig = Rig::new();
+    let mut steps = handshake(THREAD);
+    steps.extend([
+        turn_start("turn-1"),
+        turn_started("turn-1"),
+        json!({"send":{"id":42,"method":"item/commandExecution/requestApproval",
+            "params":{"threadId":THREAD,"turnId":"turn-1","itemId":"i1","command":"ls"}}}),
+        json!({"expect_response":true}),
+        turn_completed("turn-1", "completed"),
+    ]);
+    let mut h = driver().launch(rig.spec(&steps)).await.unwrap();
+    let events = until(&mut h, |e| {
+        matches!(e, HarnessEvent::ApprovalRequested { .. })
+    })
+    .await;
+    let Some(HarnessEvent::ApprovalRequested { request_id, .. }) = events.last() else {
+        panic!("missing native request");
+    };
+    assert!(h.control.decide("unknown", true).await.is_err());
+    h.control.decide(request_id, false).await.unwrap();
+    assert!(h.control.decide(request_id, true).await.is_err());
+    until(&mut h, is_turn).await;
+    let replies: Vec<_> = rig
+        .received()
+        .into_iter()
+        .filter(|v| v["id"] == 42)
+        .collect();
+    assert_eq!(replies, [json!({"id":42,"result":{"decision":"decline"}})]);
 }

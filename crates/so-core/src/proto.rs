@@ -85,6 +85,22 @@ pub const NOTIFICATION_SUBSCRIPTION_EVENT: &str = "subscription/event";
 pub const NOTIFICATION_SUBSCRIPTION_LAGGED: &str = "subscription/lagged";
 pub const METHOD_SEND_MESSAGE: &str = "send_message";
 pub const METHOD_READ_MESSAGES: &str = "read_messages";
+pub const METHOD_NATIVE_CONTROL: &str = "native_control";
+
+/// A control targets the exact live run. Approval handles expire with their turn.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NativeControl {
+    Interrupt {
+        run: String,
+    },
+    Decide {
+        run: String,
+        request_id: String,
+        allow: bool,
+    },
+}
+
 pub const METHOD_CANCEL_AGENT: &str = "cancel_agent";
 pub const METHOD_ACCEPT_RUN: &str = "accept_run";
 pub const METHOD_REJECT_RUN: &str = "reject_run";

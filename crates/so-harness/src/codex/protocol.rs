@@ -265,7 +265,7 @@ impl CodexParser {
         }
     }
 
-    fn shared(&self) -> std::sync::MutexGuard<'_, Shared> {
+    pub(super) fn shared(&self) -> std::sync::MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -510,13 +510,18 @@ impl CodexParser {
         } else {
             None
         };
-        vec![HarnessEvent::TurnFinished {
+        let mut events = Vec::new();
+        if status == "interrupted" {
+            events.push(HarnessEvent::TurnInterrupted);
+        }
+        events.push(HarnessEvent::TurnFinished {
             result_text,
             structured,
             is_error: failed,
             error_kind,
             error_text,
-        }]
+        });
+        events
     }
 
     /// A terminal `error` notification fails the running turn (and `codex`

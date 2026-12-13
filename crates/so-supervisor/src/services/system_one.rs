@@ -116,7 +116,7 @@ pub(crate) fn set(
             .to_owned(),
         account_id: patch
             .account_id
-            .or_else(|| if same { current.account_id } else { None }),
+            .or(if same { current.account_id } else { None }),
         key_file: router
             .system_one
             .as_ref()

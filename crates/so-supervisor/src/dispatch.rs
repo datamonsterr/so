@@ -423,7 +423,12 @@ const INSPECT_METHODS: &[&str] = &[
     METHOD_DECIDER_SET,
     METHOD_DECIDER_TEST,
 ];
-const OPERATOR_RUN_METHODS: &[&str] = &[METHOD_ACCEPT_RUN, METHOD_REJECT_RUN, METHOD_SEND_MESSAGE];
+const OPERATOR_RUN_METHODS: &[&str] = &[
+    so_core::proto::METHOD_NATIVE_CONTROL,
+    METHOD_ACCEPT_RUN,
+    METHOD_REJECT_RUN,
+    METHOD_SEND_MESSAGE,
+];
 
 /// Every other method, run on a clone of the context.
 pub(crate) async fn handle_other(

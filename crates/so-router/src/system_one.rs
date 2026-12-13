@@ -96,7 +96,7 @@ pub(crate) async fn decide(
         endpoint: &endpoint,
         key,
         policy,
-        input_price_per_million: (config.provider == SystemOneProvider::Cloudflare).then(|| {
+        input_price_per_million: (config.provider == SystemOneProvider::Cloudflare).then_some({
             match config.model.as_str() {
                 "clef" => 0.24,
                 "clef-flash" => 0.038,

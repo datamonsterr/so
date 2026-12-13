@@ -219,9 +219,11 @@ async fn two_turns_events_and_first_message() {
         .map(|e| match e {
             SessionStarted { .. } => "start",
             TurnStarted => "turn_start",
-            AssistantMessage { .. } => "msg",
+            AssistantMessageReconciled { .. } => "msg",
+            AssistantDelta { .. } => "delta",
+            ToolCallDelta { .. } => "tool-data",
             ToolCallStarted { .. } => "tool+",
-            ToolCallFinished { .. } => "tool-",
+            ToolCallFinishedIdentified { .. } => "tool-",
             Usage { .. } => "usage",
             TurnFinished { .. } => "turn_end",
             Exited { .. } => "exit",
@@ -234,11 +236,17 @@ async fn two_turns_events_and_first_message() {
             "start",
             "turn_start",
             "tool+",
+            "tool-data",
             "tool-",
+            "delta",
+            "delta",
             "msg",
             "usage",
             "turn_end",
             "turn_start",
+            "delta",
+            "delta",
+            "delta",
             "msg",
             "usage",
             "turn_end",
@@ -251,7 +259,7 @@ async fn two_turns_events_and_first_message() {
             native_session_id: CONVERSATION.into()
         }
     );
-    assert!(matches!(&events[4], AssistantMessage { text } if text == "done"));
+    assert!(matches!(&events[7], AssistantMessageReconciled { text,.. } if text == "done"));
 
     // Stdin: protocol shape, addendum prepended to the first message only.
     let stdin: Vec<Value> = rig
