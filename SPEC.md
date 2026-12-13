@@ -25,7 +25,7 @@ Terms used here are defined in [CONTEXT.md](CONTEXT.md). Architectural decisions
 - tmux workers or any visible terminal driven by SO.
 - Forking or reading the orchestrator's own conversation.
 - Mid-run user input inside workflow scripts. This matches Claude Code.
-- Remote or multi-user hosting of the UI. The UI binds to loopback by default.
+- Remote or multi-user hosting of the UI. The UI binds to loopback by default. Several machines joined into a Mesh (22) are supported, each showing the others in its own loopback UI.
 - PTY-driven TUIs. All harnesses are driven through their structured interfaces.
 
 ## 2. Platform and dependencies
@@ -240,6 +240,7 @@ queued ─► starting ─► running ⇄ waiting
 | `model`, `effort` | Overrides. `model` takes a plain model name or a model ref `harness/model[/effort]` (8.2), which also sets harness and effort. |
 | `cwd` | Working directory, default the caller's cwd. For subagents, canonical resolution must remain inside the calling run's worktree/cwd. |
 | `isolation` | `worktree` (default) or `none` |
+| `machine` | Mesh Machine name; omitted for Machine routing (22.7) |
 | `output_schema` | JSON Schema for the final result |
 | `checkpoints` | Optional list of 1 to 20 `{id, text}` completion criteria. See 7.8. |
 | `prose_result` | `true` keeps the final message in free prose instead of the terse RunReport JSON |
@@ -618,6 +619,7 @@ Full transcripts are stored as files under `runs/<run_id>/transcript.jsonl`, in 
 | `accept_run`, `reject_run` | Review gate (7.5); `accept_run` with `merge: true` lands the branch |
 | `fork_agent` | Fork a finished run (9) |
 | `list_harnesses` | One short row per account and per choice, and the free models (13.1) |
+| `list_machines` | One short row per Mesh Machine: name, description, status, load/cap, Held accounts (22.8) |
 | `list_agents` | Custom agents |
 | `run_workflow`, `workflow_status` | Workflows (11) |
 
@@ -718,7 +720,13 @@ status                    accounts and headroom, active runs, supervisor state
 monitor [--session ID] [--client-pid PID] [--cwd DIR] [--window MINUTES]
                           one snapshot for the monitor mod: supervisor health, per-account
                           headroom and the state timeline of the matched session's runs
-account add [--name N] [--count K] [--login]|import|login|list|remove|enable|disable|flag
+account add [--name N] [--count K] [--login]|import|login|list|remove|enable|disable|flag|move
+invite [--json]           create a Mesh Invite: a code (same LAN) and a link (any network) (22.2)
+join <code|link> [--name N]
+                          join the Mesh of the inviting Machine
+disconnect <name> [--yes] remove a Machine from the Mesh everywhere
+machines [--json]         list Mesh members with status and load
+machine set <name> cap|priority|enabled|description <value>
 agent create|list|show|edit|remove
 models refresh|list
 levels suggest [--json] [--apply ID]
@@ -757,6 +765,8 @@ migrate [--apply]
   config.toml        defaults, limits, router, usage, worktrees, ui, notifications
   models.toml        model catalog
   accounts/<name>.toml
+  machines/<name>.toml   Mesh members, generated from the Mesh log (22.3)
+  mesh/secret.key        Machine identity (22.1)
   agents/<name>/AGENT.md
   workflows/<name>.js
   state.db
@@ -866,6 +876,8 @@ The default `min_confidence` (0.45) was tuned on 2026-10-23 against `jev-1.14-20
 | `workflow_runs` | id, name, session_id, owner_run_id, state, args_json, started_at, finished_at |
 | `workflow_steps` | id, workflow_run_id, step_index, phase, prompt_hash, run_id, state, started_at, finished_at |
 
+Mesh tables and columns are listed in 22.8.
+
 Migrations are embedded and run on open. Each table has a schema version.
 
 ## 18. Notifications
@@ -939,14 +951,189 @@ The Codex plugin is in `plugin-codex/`, separate from the Claude Code `plugin/`:
   - The boundary keeps cooperative MCP sessions and Run identities from escalating through the protocol. Processes and subagents with the same UID (or SID on Windows) and shell access can read the token file.
 - **Task text.** Task text is passed to children as argv elements or JSON, never through a shell string. It cannot change routing eligibility.
 - **Permissions.** Children run with full permissions, so worktree isolation is the default. `isolation: none` must be set explicitly per call or per agent.
-- **Destructive commands.** `account remove`, `worktrees prune` and `migrate --apply` ask for confirmation unless `--yes` is passed.
+- **Destructive commands.** `account remove`, `worktrees prune`, `migrate --apply` and `disconnect` ask for confirmation unless `--yes` is passed.
+- **Mesh.** See 22.9.
 
 ## 21. Testing
 
 - **Unit tests:** routing score, Jev response validation and gate, event normalisation per harness, account environment building, agent materialisation, worktree naming, config parsing.
 - **Driver tests** use recorded fixtures (codex app-server JSON-RPC transcripts, opencode SSE, claude and agy stream-json) and fake harness binaries that replay them. They cover live messages, cancel, resume, quota errors and failover.
 - **Store tests** use a temporary `state.db` and include a crash and reconcile of the supervisor.
+- **Mesh tests** use `so-testkit`'s `MeshHarness`: two to four supervisors with separate homes, real iroh endpoints on loopback with `mesh.relay = none`, and an injected address lookup in place of mDNS. Real LAN, relay and cross-network joins are covered by `scripts/smoke.sh --mesh`.
 - **MCP tests** drive `so mcp` over stdio with an rmcp client: tools, tasks, progress, depth and cap errors.
 - **UI tests:** API contract tests in Rust and component tests for the timeline in the frontend.
 - **CI:** GitHub Actions on Ubuntu, Arch (container) and macOS, running `cargo test`, `cargo clippy -D warnings`, `cargo fmt --check` and the frontend build. Windows CI checks all supervisor targets and runs the named pipe transport tests. CI never logs in to real accounts.
 - **Manual smoke** (`scripts/smoke.sh`): on a real machine, one task per harness and account, a live join for codex and opencode, nested spawn, failover by flagging an account, and `route eval --require-live`.
+
+## 22. Mesh
+
+A Mesh joins several Linux machines, each running its own supervisor, so that any one of them can dispatch runs to the others, move account logins between them and show all of them in one UI. Decisions: [ADR-0022](docs/adr/0022-mesh-of-machines-over-iroh.md), [ADR-0023](docs/adr/0023-account-logins-move-under-a-lease.md), [ADR-0024](docs/adr/0024-machine-routing-layer.md), [ADR-0025](docs/adr/0025-mesh-latency-and-consistency.md). macOS and Windows Machines are out of scope.
+
+### 22.1 Identity and transport
+
+- **Machine identity.**
+  - Each Machine has an ed25519 secret key in `<config dir>/mesh/secret.key` (0600 in a 0700 directory), created on first use. Its public key is the Machine's **endpoint id** and `machine_id`.
+  - `machine.name` defaults to the hostname. It matches the account name rule (`^[a-z][a-z0-9-]{1,31}$`); characters outside the rule become `-`.
+- **Transport.** It uses iroh 1.x QUIC with ALPN `so/peer/1`. The supervisor runs the endpoint while `mesh.enabled` is true. Joining or inviting sets it to true.
+  - **Address lookup:** mDNS on the LAN, plus iroh DNS lookup unless `mesh.relay = "none"`.
+  - **Relay** (`mesh.relay`): `default` uses n0's public relays; a URL names a relay the person runs; `none` means direct connections on the LAN only.
+- **Peer channel.**
+  - One QUIC connection to each member, kept open, with one bidirectional stream per call.
+  - Frames are the supervisor socket's JSON-RPC.
+  - After a dropped connection it reconnects with backoff from 1 s to 30 s.
+  - The endpoint refuses connections from endpoint ids that are not members, apart from the other side of a live Invite.
+- **Peer connection.** A Peer channel opens a connection of the Peer connection kind on the receiving supervisor. It can make every call an Operator connection can (SPEC 20), plus the `mesh_*`, `peer_*` and `account_release`/`account_accept` methods.
+- **Handshake.** The first call is `peer_hello {proto, so_version, endpoint_id, name}`. A different major `proto` is refused with `peer_version_mismatch`, and the error names both `so` versions.
+
+### 22.2 Joining
+
+- **`so invite [--json]`** (UI: Machines, Add machine). It creates an Invite that is single-use and expires after 10 minutes. It prints:
+  - **code:** `<digit>-<word>-<word>` from a fixed 2048-word list. It is for the same LAN.
+  - **link:** `so://join/<ticket>`. The ticket is base32 of `{endpoint_id, relay_url, direct_addrs, secret: 128 bits, expires}` and works from any network. The UI also shows it as a QR code.
+- **`so join <code|link> [--name N]`**:
+  - **Code:** it browses mDNS for an inviter that advertises an Invite. It then runs SPAKE2 (`spake2` crate, Ed25519 group) with the code as the password and confirms the keys before it sends any identity. Three failed confirmations on the inviter cancel the Invite.
+  - **Link:** it dials the ticket's endpoint and proves it knows `secret`.
+  - **Then:** both sides exchange `{endpoint_id, name}` and their Mesh logs (22.3), and merge them. The joiner sets `mesh.enabled = true`.
+  - **Exit status:** it exits 0 once the inviter has reached the joiner over a Peer channel. Otherwise it exits 1 with the reason: `invite_expired`, `invite_used`, `code_mismatch`, `peer_version_mismatch` or `unreachable`.
+- **Transitive membership.** One join makes every Machine of both sides a member of every other. Each Machine dials every member it knows. Joining two existing Meshes merges them.
+- **`so disconnect <name> [--yes]`** writes a `left` entry. Every member closes that Machine's channel and refuses its key from then on. A Machine that disconnects itself also clears its own member list and sets `mesh.enabled = false`.
+- **`so machines [--json]`** lists one row per member: name, endpoint id (short), `self`, status (`direct`, `relayed`, `stale`, `unreachable`), runs/cap, Held accounts, `so` version and Status age.
+
+### 22.3 Mesh log
+
+- **Entries.** All shared Mesh state is in an append-only log. Each entry is `{author: endpoint_id, lamport, kind, body, sig}`, signed by the author over the canonical JSON of the other fields. The kinds are:
+
+  | kind | body | resolves by |
+  |---|---|---|
+  | `joined` | endpoint_id, name | set membership; `left` wins over any `joined` with a lower lamport for the same id |
+  | `left` | endpoint_id | tombstone, never removed |
+  | `machine_set` | endpoint_id, field, value (`cap`, `priority`, `enabled`, `description`, `name`) | highest `(lamport, author)` per (id, field) |
+  | `account_set` | account name, the toml fields except `holder` | highest `(lamport, author)` per (account, field) |
+  | `account_removed` | account name | tombstone; a later `account_set` re-creates it |
+  | `holder` | account name, endpoint_id, epoch | highest epoch; written only by the current Holder, or by anyone with `--force` |
+
+- **Acceptance.** A Machine accepts only entries with a valid signature whose author is a member at that point in the log. The exceptions are the joiner's own `joined` entry during an Invite, and the entries received from the other Mesh in a merge (both sides vouch for them).
+- **Spreading.**
+  - A Machine with new entries pushes them to every connected member.
+  - On every channel connect, and every 60 s, the two Machines compare `(entry count, hash of the sorted entry ids)` and swap any missing entries.
+  - Applying an entry is idempotent.
+- **Name clash.** Two members with the same name: the member whose `joined` entry is later gets `-2` (then `-3`, and so on). The rename is recorded as a `machine_set name` entry.
+- **Storage.** Entries are in the `mesh_log` table. `machines/<name>.toml` and `accounts/<name>.toml` are generated from the log; a hand edit is turned into an entry by `so config` or `account` commands, never read back directly.
+
+### 22.4 Status
+
+Each Machine pushes a Status record to every member whenever it changes, at most once every 2 s. The record holds:
+- `runs_active`, `runs_queued`, `cap`;
+- headroom (6.2) for each Held account;
+- Repo cache heads per `repo_id`;
+- `so_version` and `observed_at`.
+
+The receiver keeps the latest record in memory and in `mesh_status`. A record older than 30 s marks the Machine `stale`. Machine routing and the UI read only these local copies.
+
+### 22.5 Accounts across Machines
+
+- **Definitions.** Every account mutation (`add`, `import`, `remove`, `enable`, `disable`, `flag`, sign-in state) writes an `account_set` or `account_removed` entry. Each Machine writes its own wrapper (5.3) and an empty credential home for every account.
+- **Holder.** `holder` and `holder_epoch` are added to the account record. Accounts that existed before the Mesh are held by the Machine they are on, with epoch 1. Only the Holder may launch an account. `so exec` on another Machine exits 1 with `account <name> is held by <machine>; run: so account move <name> <this-machine>`.
+- **Auth files moved:**
+
+  | Harness | Files, relative to the credential home |
+  |---|---|
+  | codex | `auth.json` |
+  | claude | `.credentials.json` |
+  | opencode | `auth.json`, `data/opencode/auth.json` (whichever exist) |
+  | agy | `.gemini/oauth_creds.json`, `.gemini/google_accounts.json` (whichever exist) |
+
+- **`so account move <name> <machine> [--force]`**. Automatic moves (22.7) use the same path.
+  1. The target calls `account_release` on the Holder. The Holder queues concurrent requests and handles one at a time. It refuses with `account_busy` while the account has an active run or interactive session. Otherwise it locks the account against launches and sends the files over the stream.
+  2. The target writes the files with 0600 into the credential home and fsyncs them, then calls `account_accept`.
+  3. The Holder writes `holder {target, epoch+1}`, deletes its own copies and releases the lock.
+
+  If the Holder dies before step 3, the move rolls back: the Holder keeps the files and the target deletes its copies. `--force` writes `holder {target, epoch+1}` without the files when the Holder is unreachable; the target then needs `so account login`.
+- **Fencing.** A Machine that applies a `holder` entry with a higher epoch than its own copy refuses new launches of the account at once and deletes any stale auth files. It checks the epoch under the same lock as the cap check.
+- **Secrets.** Auth file bytes travel only on the Peer channel stream. They never appear in logs, events, `state.db` or Debug output.
+
+### 22.6 Remote runs
+
+- **Spawn.** The origin calls `peer_spawn` on B with the run's spawn options (7.2), the origin's `{run_id, session_id}`, the `repo_id` and the base commit.
+  - B creates the run in a per-origin-session **remote session** (`sessions.kind = 'remote'`) and records `origin_machine` and `origin_run_id`. The run's `ask_parent`, `report_progress`, results and messages to its parent are relayed to the origin.
+  - B answers `admitted`, `queued` or `machine_full` (22.7) within 10 s.
+  - The origin stores a Remote run row: `runs.machine = B` and `runs.remote_run_id`.
+- **Repo.**
+  - `repo_id` is the SHA-256 of the root commit plus the canonical remote URL, or the root commit alone when there is no remote.
+  - Before `peer_spawn`, the origin sends `git bundle create --stdin` with the base commit, minus B's reported heads, into B's Repo cache (`mesh.repo_cache`, default `~/.cache/so/repos/<repo_id>.git`, bare).
+  - B makes the run worktree from the cache as in 7.3, under its own `worktrees.dir`.
+  - After each `accept_run(merge)`, and when the base checkout's HEAD moves (checked every 60 s while a remote run for that repo is open), the origin pre-warms every Machine that has the repo with an incremental bundle in the background.
+- **Checkpoints back.** After each new commit on a remote run's branch, B sends an incremental bundle to the origin into `refs/so/remote/<machine>/<branch>` in the base repo. `get_run(diff)` and `accept_run(merge)` use these refs and fetch a final bundle first. Merging works as in 7.5.
+- **Events.**
+  - The origin subscribes to each Remote run with `subscribe {run, since_seq}`. B replays events after `since_seq` from `events`, then streams live ones.
+  - The origin applies events idempotently by `(run, seq)` and keeps the highest one in `runs.remote_seq`.
+  - After a reconnect or `subscription/lagged`, the origin subscribes again from `remote_seq`.
+  - B keeps the result until the origin acknowledges it with `peer_ack`.
+- **Controls.** `cancel_agent`, `send_message`, `accept_run`, `reject_run` and `wait_agent` on a Remote run are relayed to B. `join_command` is `on <machine>: <command>`.
+- **Nesting.** A Remote run's own `spawn_agent` calls go through B's Machine routing. The origin's run tree shows them under the Remote run, read from B's events.
+
+### 22.7 Machine routing
+
+Machine routing runs before the route (8.3) for every spawn while `mesh.enabled`.
+
+1. **Eligible Machines.** Members that are `enabled`, not `unreachable`, and have `runs_active + runs_queued < cap` in their latest Status. The local Machine always uses its live state. `stale` Machines are eligible but ranked last.
+2. **Pins.**
+   - `spawn_agent(machine: NAME)` picks that Machine, or fails with `machine_unavailable`.
+   - `spawn_agent(account: A)` without `machine` picks A's Holder.
+   - Both together move A to that Machine first (22.5).
+3. **Strategy** (`mesh.router.strategy`):
+   - `fill_first` (default): highest `priority`, then the local Machine, then most free slots, then name.
+   - `round_robin`: the next eligible Machine after the last pick, in name order. The cursor is per origin and in memory.
+   - `agent`: a `machine` pin from the caller; without one, the local Machine. `list_machines` gives the agent the inputs.
+   - `decider`: `POST /api/alpha/decisions` with `questions.machine = {type: "choice", instructions: mesh.router.instruction, criteria: {<name>: "<description> (load <active>/<cap>)"}}` and `state.task_content` (trimmed as in 8.3). It uses the key, models, timeout and fallback chain of 8.3. The answer is accepted when `choice` is an eligible name and `confidence ≥ mesh.router.min_confidence` (default 0.5); otherwise `fill_first` is used.
+4. **Accounts.** On the chosen Machine, the route (8.3) counts accounts held there, plus accounts held elsewhere whose Holder reports them idle. Held accounts are preferred. Picking an account held elsewhere moves it first.
+5. **Admission.** The target checks its cap under its run lock. `machine_full` sends the run to the next Machine in `fill_first` order, and it does not count as a failure. A dispatch that is not acknowledged within 10 s is retried on the next Machine. When no Machine is eligible, the run is queued locally as with `global_cap`.
+6. **Mid-run loss.** If a Remote run's Machine has been `unreachable` for `mesh.failover.unreachable_after` (default `10m`) and `mesh.failover.mode = "redispatch"` (default):
+   - The origin starts a new attempt (`attempts` row with `machine`) on the next eligible Machine, using only accounts not held by the lost Machine.
+   - The attempt starts from the newest `refs/so/remote/...` checkpoint, or from the base commit, with the original prompt plus a note that work continues from a checkpoint.
+   - The parent gets `state_changed {reason: "machine_unreachable"}`. If the lost Machine returns, its attempt is cancelled and its result is stored with `outcome = superseded`. Only one result is delivered.
+   - `mode = "wait"` keeps waiting instead.
+7. **Explain.** `route --explain` and the run report include `machine: {strategy, picked, candidates: [{name, load, eligible, why}], attempts}`.
+
+### 22.8 Surfaces
+
+- **MCP.**
+  - `spawn_agent` and `route` take `machine`.
+  - A new `list_machines` tool returns one short row per member: name, description, status, load/cap and Held accounts, without account usage.
+  - `get_run` adds `machine` and `attempts[].machine`.
+- **CLI:** `invite`, `join`, `disconnect`, `machines`, `machine set <name> cap|priority|enabled|description <value>`, `account move`. `runs list` gains a `MACHINE` column; `--machine` filters by it.
+- **Web UI.**
+  - A **Machines** page: rows as in `so machines`, plus strategy and relay mode, and **Add machine**, which shows the code, the link and a QR code.
+  - Runs and the Dashboard get a Machine column and filter, and Remote run detail and timeline are proxied over the Peer channel.
+  - An unreachable Machine renders as a degraded row and never fails the page.
+  - The UI still binds to loopback (14).
+- **Config:**
+
+  ```toml not-config
+  [machine]
+  name = "gpu-box"
+
+  [mesh]
+  enabled = false
+  relay = "default"            # default | none | https://relay.example
+  repo_cache = "~/.cache/so/repos"
+
+  [mesh.router]
+  strategy = "fill_first"      # fill_first | round_robin | agent | decider
+  instruction = "Prefer the GPU box for ML work; keep small edits local."
+  min_confidence = 0.5
+
+  [mesh.failover]
+  mode = "redispatch"          # redispatch | wait
+  unreachable_after = "10m"
+  ```
+
+  The `not-config` tag on this block is removed once `Config::parse` accepts these keys (US-01).
+- **Data model:** new tables `mesh_log` (id, author, lamport, kind, body_json, sig) and `mesh_status` (endpoint_id, record_json, observed_at). `runs` gains `machine`, `remote_run_id`, `remote_seq`, `origin_machine` and `origin_run_id`; `attempts` gains `machine`; `sessions.kind` gains `remote`; accounts gain `holder` and `holder_epoch`.
+
+### 22.9 Security
+
+- **Trust.** Membership is the trust boundary. Every member has Operator rights on every other member, and any member can admit a new one. `so disconnect` revokes a member everywhere.
+- **Invites.** An Invite is single-use, lasts 10 minutes and is cancelled after three failed codes. The code is checked with SPAKE2, so it cannot be tested offline. The link carries a 128-bit secret and should be treated like a password until it expires.
+- **On the wire.** Traffic is end-to-end encrypted (QUIC TLS 1.3 with raw public keys). With `mesh.relay = default`, n0's relays see endpoint ids and IP addresses but not traffic.
+- **Credentials.** The secret key, the Operator token, Run identity tokens and auth file bytes never appear in logs, events, `state.db` rows (apart from `mesh_log` signatures), results or Debug output.
